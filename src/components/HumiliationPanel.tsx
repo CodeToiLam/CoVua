@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { MoveClassification, PositionAnalysis } from '../engine/chessCore';
-import { HumiliationLevel } from '../engine/humiliationEngine';
+import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
-import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles } from 'lucide-react';
+import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock } from 'lucide-react';
 
 export interface ChatEntry {
   id: string;
@@ -29,6 +29,8 @@ interface HumiliationPanelProps {
   emotion: EmotionState;
   humiliationLevel: HumiliationLevel;
   onChangeHumiliationLevel: (lvl: HumiliationLevel) => void;
+  chatLang: ChatLanguage;
+  onChangeChatLang: (lang: ChatLanguage) => void;
   crueltyMeter: number; // 0..100
   chatMessages: ChatEntry[];
   isBotTypingChat: boolean;
@@ -36,6 +38,7 @@ interface HumiliationPanelProps {
   thinkingLabel: string;
   lastDecisionMeta: {
     pacingTagVi: string;
+    delayFactors: string[];
     isBlunderDoubleTake: boolean;
     isPredatorMode: boolean;
     disrespectLabel: string | null;
@@ -53,6 +56,8 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
   emotion,
   humiliationLevel,
   onChangeHumiliationLevel,
+  chatLang,
+  onChangeChatLang,
   crueltyMeter,
   chatMessages,
   isBotTypingChat,
@@ -84,7 +89,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
 
   return (
     <aside className="w-full lg:w-[410px] xl:w-[440px] shrink-0 flex flex-col rounded-2xl bg-[#131720] border border-[#EDEAE4]/10 overflow-hidden h-[640px] lg:h-[calc(100vh-116px)] max-h-[760px]">
-      {/* Tab Switcher (Interactive segmented buttons) */}
+      {/* Tab Switcher */}
       <div className="p-2 border-b border-[#EDEAE4]/8 flex items-center gap-1 bg-[#0F1219]" role="tablist" aria-label="Bảng phân tích và sỉ nhục">
         <button
           type="button"
@@ -120,6 +125,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
           type="button"
           role="tab"
           aria-selected={activeTab === 'mimicry'}
+          data-testid="tab-mimicry-btn"
           onClick={() => setActiveTab('mimicry')}
           className={`flex-1 min-w-0 flex items-center justify-center gap-1 py-2 px-1.5 sm:px-2.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
             activeTab === 'mimicry'
@@ -135,13 +141,26 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
       {/* TAB 1: HUMILIATION & PSYCHOLOGICAL CHAT */}
       {activeTab === 'humiliate' && (
         <div className="flex-1 flex flex-col min-h-0">
-          {/* Intensity & Cruelty Header */}
+          {/* Intensity, Language & Cruelty Header */}
           <div className="px-4 py-3.5 border-b border-[#EDEAE4]/8 flex flex-col gap-3">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex items-center justify-between text-xs gap-2">
               <span className="text-[#A39E93]">Chế độ trừng phạt</span>
-              <span className="font-mono-num font-semibold text-[#FCA5A5]">
-                Độ tàn nhẫn {crueltyMeter}/100
-              </span>
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Ngôn ngữ chat cà khịa"
+                  data-testid="arena-chat-lang-select"
+                  value={chatLang}
+                  onChange={(e) => onChangeChatLang(e.target.value as ChatLanguage)}
+                  className="h-6 px-2 rounded-md bg-[#0F1219] border border-[#EDEAE4]/14 text-[11px] font-semibold text-[#E6C384] cursor-pointer"
+                >
+                  <option value="en">EN Gen-Z</option>
+                  <option value="vi">Tiếng Việt</option>
+                  <option value="mix">Song ngữ</option>
+                </select>
+                <span className="font-mono-num font-semibold text-[#FCA5A5]">
+                  {crueltyMeter}/100
+                </span>
+              </div>
             </div>
 
             {/* Cruelty progress bar */}
@@ -180,7 +199,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
               ))}
             </div>
 
-            {/* Live Predator / Emotion readout as clean unboxed metadata */}
+            {/* Live Predator / Emotion readout */}
             <div className="text-xs text-[#A39E93] flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="text-[#EDEAE4] font-medium">{emotion.moodLabelVi}</span>
               <span aria-hidden="true">·</span>
@@ -233,7 +252,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             {isBotTypingChat && (
               <div className="text-xs text-[#C89B54] flex items-center gap-2 py-1">
                 <MessageSquareWarning className="w-3.5 h-3.5" />
-                <span>{persona.name} đang gõ tin nhắn...</span>
+                <span>{persona.name} đang gõ tin nhắn theo nhịp WPM người thật...</span>
               </div>
             )}
           </div>
@@ -257,7 +276,6 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
       {/* TAB 2: TACTICAL ANALYSIS & MOVE REVIEW */}
       {activeTab === 'analysis' && (
         <div className="flex-1 flex flex-col min-h-0">
-          {/* Top Candidates & Tactical Motifs */}
           <div className="px-4 py-3.5 border-b border-[#EDEAE4]/8 space-y-2.5">
             <div className="flex items-center justify-between text-xs">
               <span className="text-[#A39E93]">
@@ -304,7 +322,6 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             </div>
           </div>
 
-          {/* Move History Table with WintrCat classification */}
           <div className="flex-1 overflow-y-auto px-4 py-3">
             {movePairs.length === 0 ? (
               <div className="text-xs text-[#7D786F] text-center py-8">Chưa có nước đi nào.</div>
@@ -385,7 +402,28 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             </div>
           </div>
 
-          {/* Think-Time Distribution Chart (SVG bars) */}
+          {/* Cognitive Delay v3.1 Factors Readout */}
+          <div className="p-3.5 rounded-xl bg-[#0F1219] border border-[#EDEAE4]/10 space-y-2" data-testid="delay-factors-panel">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#D6D0C4] inline-flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[#C89B54]" />
+                <span>Bộ điều chế Delay nhận thức v3.1</span>
+              </span>
+              <span className="font-mono-num text-[11px] text-[#A39E93]">
+                {lastDecisionMeta ? lastDecisionMeta.pacingTagVi : 'Đang chờ mẫu'}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#8E99AD] leading-relaxed">
+              Kết hợp Out-of-Book Cliff, Wake-Up Latency (trễ định thần khi đối thủ nghĩ lâu), đồng bộ nhịp Tempo, quét khoảng cách quân &amp; kiểm tra chống hòa Pat.
+            </p>
+            <div className="text-xs font-mono-num text-[#E6C384]">
+              {lastDecisionMeta && lastDecisionMeta.delayFactors.length > 0
+                ? lastDecisionMeta.delayFactors.join(' · ')
+                : 'BookFlow · Ex-Gauss + Lognormal · JitterFloor'}
+            </div>
+          </div>
+
+          {/* Think-Time Distribution Chart */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-[#D6D0C4]">Biểu đồ thời gian suy nghĩ (Ex-Gauss + Lognormal)</span>
@@ -417,7 +455,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             </div>
             <div className="text-[11px] text-[#7D786F] flex justify-between">
               <span>Cột vàng: Phản xạ / Tính nhanh</span>
-              <span>Cột đỏ: Blunder Double-Take / Ngâm sâu</span>
+              <span>Cột đỏ: Blunder Double-Take / Thoát sách / Ngâm sâu</span>
             </div>
           </div>
 

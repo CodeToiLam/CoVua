@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-local_upgrade_bridge.py — Module nâng cấp thả thẳng vào cạnh chess_assistant.py
-Tự động nhận diện:
-  • stockfish-windows-x86-64-universal.exe (Stockfish Universal local)
-  • UofTCSSLab__Maia3-23M (Maia-3 23M checkpoint offline)
-  • Kích hoạt chế độ HUMILIATE + Blunder Double-Take Hover + Bảng Sỉ Nhục trong PyQt6 Overlay.
-
-HƯỚNG DẪN TÍCH HỢP NHANH VÀO chess_assistant.py (Chỉ cần 3 dòng):
-  1. Đặt file này + human_logic.py (v3.0) cùng thư mục với chess_assistant.py
-  2. Trong chess_assistant.py, sửa ELO_PRESETS = ["HUMILIATE", "HUMAN", "BOT"]
-  3. Gọi apply_local_upgrades(...) ở đầu file hoặc dùng trực tiếp lớp LocalHybridBrain bên dưới!
+local_upgrade_bridge.py (v3.2) — Module nang cap tha thang vao canh chess_assistant.py
+Tu dong nhan dien:
+  - stockfish-windows-x86-64-universal.exe (Stockfish Universal local)
+  - UofTCSSLab__Maia3-23M (Maia-3 23M checkpoint offline)
+  - Dong co chuot Ballistic Inertia v3.2 (Quan tinh bac 2 + Fitts's Law + 1ms High-Res Timer)
+  - Motor-Budget Subtraction & Fast-Path Opening/Obvious Move Optimization
+  - Tu dong tim o Chat thong minh 4 tang (Browser HWND -> Windows UIA Edit/Document -> Tu mo Tab Chat -> OpenCV 3 vung + ghim toa do tuong doi)
+  - Go phim nguoi that voi Digraph rhythm + 12% loi chinh ta tu xoa Backspace + Chat 2 nhip
+  - Cử chi suy nghi gia lap (Candidate Hover #2 + Micro-Fidget + Blunder Double-Take Hover)
+  - Tu dong tao & gan Icon Phantom Chess cho Windows Taskbar + Cua so PyQt6
 """
 
 import os
 import sys
 import glob
+import math
 import time
 import ctypes
 import random
@@ -71,6 +72,20 @@ class _KB_INPUT(ctypes.Structure):
     ]
 
 
+_QWERTY_NEIGHBORS = {
+    "a": "sqwz", "b": "vghn", "c": "xdfv", "d": "serfcx", "e": "wsdr",
+    "f": "drtgvc", "g": "ftyhbv", "h": "gyujnb", "i": "ujko", "j": "huikmn",
+    "k": "jiolm", "l": "kop", "m": "njk", "n": "bhjm", "o": "iklp",
+    "p": "ol", "q": "wa", "r": "edft", "s": "awedxz", "t": "rfgy",
+    "u": "yhji", "v": "cfgb", "w": "qase", "x": "zsdc", "y": "tghu", "z": "asx",
+}
+
+_FAST_DIGRAPHS = {
+    "th", "he", "in", "er", "an", "re", "on", "at", "en", "nd",
+    "ou", "st", "ng", "te", "to", "ro", "br", "gg", "oo", "ee",
+}
+
+
 def _send_key_event(vk: int = 0, scan: int = 0, flags: int = 0):
     if os.name != "nt":
         return
@@ -86,115 +101,266 @@ def _send_unicode_char(ch: str):
     for i in range(0, len(raw), 2):
         code_unit = int.from_bytes(raw[i : i + 2], "little")
         _send_key_event(vk=0, scan=code_unit, flags=0x0004)  # KEYEVENTF_UNICODE
-        time.sleep(random.uniform(0.008, 0.018))
+        time.sleep(random.uniform(0.009, 0.022))
         _send_key_event(vk=0, scan=code_unit, flags=0x0006)  # KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
 
 
+def _send_vk(vk_code: int):
+    _send_key_event(vk=vk_code, scan=0, flags=0)
+    time.sleep(random.uniform(0.022, 0.052))
+    _send_key_event(vk=vk_code, scan=0, flags=0x0002)  # KEYEVENTF_KEYUP
+
+
 def _send_vk_enter():
-    _send_key_event(vk=0x0D, scan=0, flags=0)  # VK_RETURN down
-    time.sleep(random.uniform(0.025, 0.055))
-    _send_key_event(vk=0x0D, scan=0, flags=0x0002)  # KEYEVENTF_KEYUP
+    _send_vk(0x0D)  # VK_RETURN
 
 
-def type_human_text_and_enter(text: str, abort_check=None) -> bool:
-    """Go tung ky tu bang Win32 SendInput voi nhip tay nguoi that roi nhan Enter."""
+def _send_vk_backspace():
+    _send_vk(0x08)  # VK_BACK
+
+
+def type_human_text_and_enter(text: str, abort_check=None, wpm: float = 78.0) -> bool:
+    """
+    Go tung ky tu bang Win32 SendInput voi nhip tay nguoi that:
+      - Toc do theo WPM nhan cach + digraph nhanh (th, he, in, ng...)
+      - 12% xac suat go nham 1 phim lan can tren ban phim QWERTY -> khang lai -> bam Backspace sua lai!
+      - Nghi nhip nhe sau dau cau / khoang trang roi bam Enter.
+    """
     if os.name != "nt" or not text:
         return False
-    for ch in text:
+
+    base_char_s = 60.0 / max(42.0, min(115.0, float(wpm))) / 5.0  # ~0.12s..0.28s scaled
+    base_char_s *= 0.42  # blitz gamer fast rhythm (~40..95ms)
+
+    # Quyet dinh co chen 1 loi go phim + Backspace tu nhien khong
+    typo_idx = -1
+    if len(text) >= 12 and random.random() < 0.13:
+        eligible = [i for i, ch in enumerate(text[:-2]) if ch in _QWERTY_NEIGHBORS and i >= 2]
+        if eligible:
+            typo_idx = random.choice(eligible)
+
+    prev_ch = ""
+    for i, ch in enumerate(text):
         if abort_check and abort_check():
             return False
+
+        if i == typo_idx and ch in _QWERTY_NEIGHBORS:
+            wrong_ch = random.choice(_QWERTY_NEIGHBORS[ch])
+            _send_unicode_char(wrong_ch)
+            time.sleep(random.uniform(0.10, 0.22))  # Nhan ra go nham
+            if abort_check and abort_check():
+                return False
+            _send_vk_backspace()
+            time.sleep(random.uniform(0.055, 0.115))
+
         _send_unicode_char(ch)
+
+        pair = (prev_ch + ch).lower()
         if ch in (" ", ".", ",", "!", "?"):
-            time.sleep(random.uniform(0.045, 0.115))
+            delay = random.uniform(base_char_s * 1.15, base_char_s * 2.45)
+        elif pair in _FAST_DIGRAPHS:
+            delay = random.uniform(base_char_s * 0.48, base_char_s * 0.92)
         else:
-            time.sleep(random.uniform(0.024, 0.068))
-        if random.random() < 0.06:
-            time.sleep(random.uniform(0.07, 0.16))
+            delay = random.uniform(base_char_s * 0.68, base_char_s * 1.48)
+
+        if random.random() < 0.055:
+            delay += random.uniform(0.075, 0.175)
+        time.sleep(delay)
+        prev_ch = ch
+
     if abort_check and abort_check():
         return False
-    time.sleep(random.uniform(0.08, 0.17))
+    time.sleep(random.uniform(0.09, 0.21))
     _send_vk_enter()
     return True
 
 
-def _find_chat_box_via_uia(board_roi: dict, hwnd: int = 0) -> tuple[int, int, str] | None:
-    """Tim chinh xac o nhap chat (ControlType.Edit) cua Chess.com / Lichess qua Windows UIA."""
+def _find_chess_browser_hwnd(board_roi: dict) -> int:
+    """
+    Tim chinh xac cua so trinh duyet (Chrome/Edge/Brave/Firefox) nam ben duoi ban co,
+    tranh loi GetForegroundWindow() trung vao chinh cua so Overlay!
+    """
     if os.name != "nt":
-        return None
-    if not hwnd:
-        hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-    if not hwnd:
-        return None
+        return 0
+    user32 = ctypes.windll.user32
     bl = int(board_roi.get("left", 0))
     bt = int(board_roi.get("top", 0))
     bw = int(board_roi.get("width", 0))
     bh = int(board_roi.get("height", 0))
+    cx = bl + bw // 2
+    cy = bt + bh // 2
+
+    browser_classes = ("chrome_widgetwin", "mozillawindowclass", "applicationframewindow")
+    chess_hints = ("chess.com", "lichess", "play chess", "cờ vua", "chess")
+
+    candidates = []
+    EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 420 or h < 320:
+            return True
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        cls_l = cls_buf.value.lower()
+        ttl_buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, ttl_buf, 256)
+        ttl_l = ttl_buf.value.lower()
+        if "chessassistant" in ttl_l or "phantom" in ttl_l or "qt6" in cls_l:
+            return True
+
+        score = 0
+        if any(bc in cls_l for bc in browser_classes):
+            score += 4
+        if any(hk in ttl_l for hk in chess_hints):
+            score += 10
+        if bw > 0 and bh > 0 and (rect.left <= cx <= rect.right) and (rect.top <= cy <= rect.bottom):
+            score += 8
+        if score >= 8:
+            candidates.append((score, int(hwnd)))
+        return True
+
+    try:
+        user32.EnumWindows(EnumWindowsProc(_cb), 0)
+    except Exception:
+        pass
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        return candidates[0][1]
+    return int(user32.GetForegroundWindow() or 0)
+
+
+def _run_uia_chat_scan(board_roi: dict, hwnd: int) -> tuple[tuple[int, int, str] | None, tuple[int, int] | None]:
+    """
+    Quet Windows UIA tim:
+      1. O nhap chat (ControlType.Edit HOAC ControlType.Document contenteditable)
+      2. Nut/Tab 'Chat' / 'Trò chuyện' (phong truong hop Chess.com dang o tab Moves nen an o chat!)
+    Tra ve (chat_input_pt, chat_tab_pt).
+    """
+    if os.name != "nt" or not hwnd:
+        return None, None
+    bl = int(board_roi.get("left", 0))
+    bt = int(board_roi.get("top", 0))
+    bw = int(board_roi.get("width", 0))
+    bh = int(board_roi.get("height", 0))
+
     ps_script = (
         "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
         f"$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); "
         "if ($el) { "
         "$wr = $el.Current.BoundingRectangle; "
-        "$cond = New-Object System.Windows.Automation.PropertyCondition("
-        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
-        "[System.Windows.Automation.ControlType]::Edit); "
-        "$edits = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
+        "$cEdit = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit); "
+        "$cDoc = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document); "
+        "$cTab = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem); "
+        "$cBtn = New-Object System.Windows.Automation.PropertyCondition("
+        "[System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button); "
+        "$cOr1 = New-Object System.Windows.Automation.OrCondition($cEdit, $cDoc); "
+        "$edits = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cOr1); "
         "foreach ($e in $edits) { "
-        "if ($e.Current.IsOffscreen) { continue } "
+        "if ($e.Current.IsOffscreen -or -not $e.Current.IsEnabled) { continue } "
         "$r = $e.Current.BoundingRectangle; "
-        "if ($r.Width -lt 100 -or $r.Height -lt 18 -or $r.Height -gt 95) { continue } "
-        "if ($r.Top -le ($wr.Top + 100)) { continue } "
-        "$cx = [int]($r.Left + $r.Width / 2); "
-        "$cy = [int]($r.Top + $r.Height / 2); "
-        "$nm = (($e.Current.Name + ' ' + $e.Current.HelpText + ' ' + $e.Current.AutomationId) -replace '[\\r\\n]+',' '); "
-        "Write-Output \"$cx|$cy|$([int]$r.Width)|$([int]$r.Height)|$nm\" "
-        "} }"
+        "if ($r.Width -lt 95 -or $r.Width -gt 680 -or $r.Height -lt 18 -or $r.Height -gt 96) { continue } "
+        "if ($r.Top -le ($wr.Top + 105)) { continue } "
+        "$cx = [int]($r.Left + $r.Width / 2); $cy = [int]($r.Top + $r.Height / 2); "
+        "$nm = (($e.Current.Name + ' ' + $e.Current.HelpText + ' ' + $e.Current.AutomationId + ' ' + $e.Current.ClassName) -replace '[\\r\\n|]+',' '); "
+        "Write-Output \"INPUT|$cx|$cy|$([int]$r.Width)|$([int]$r.Height)|$nm\" "
+        "} "
+        "$cOr2 = New-Object System.Windows.Automation.OrCondition($cTab, $cBtn); "
+        "$tabs = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cOr2); "
+        "foreach ($t in $tabs) { "
+        "if ($t.Current.IsOffscreen -or -not $t.Current.IsEnabled) { continue } "
+        "$tn = (($t.Current.Name + ' ' + $t.Current.AutomationId) -replace '[\\r\\n|]+',' ').Trim(); "
+        "if ($tn -match '^(Chat|Chat room|Trò chuyện|Nhắn tin)$' -or $tn -match 'chat-tab|tab-chat') { "
+        "$tr = $t.Current.BoundingRectangle; "
+        "if ($tr.Width -ge 28 -and $tr.Width -le 220 -and $tr.Height -ge 16 -and $tr.Height -le 64 -and $tr.Top -gt ($wr.Top + 70)) { "
+        "$tx = [int]($tr.Left + $tr.Width / 2); $ty = [int]($tr.Top + $tr.Height / 2); "
+        "Write-Output \"TAB|$tx|$ty|$([int]$tr.Width)|$([int]$tr.Height)|$tn\" "
+        "} } } }"
     )
     try:
         out = subprocess.check_output(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=1.6,
+            timeout=3.6,
             stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="ignore",
         )
     except Exception:
-        return None
+        return None, None
 
     best_score = -1.0
-    best_pt = None
-    chat_kws = ("chat", "message", "send", "nice", "say", "write", "type", "comment", "nhắn", "trò chuyện")
+    best_input = None
+    best_tab = None
+    best_tab_score = -1.0
+
+    chat_kws = (
+        "chat", "message", "send", "nice", "say", "write", "type",
+        "comment", "mchat", "talk", "nhắn", "trò chuyện", "please be nice",
+    )
+    bad_kws = ("search", "url", "address", "find", "pgn", "fen", "username", "password", "tìm kiếm")
+
     for line in (out or "").splitlines():
-        parts = line.strip().split("|", 4)
-        if len(parts) < 5:
+        parts = line.strip().split("|", 5)
+        if len(parts) < 6:
             continue
+        kind = parts[0]
         try:
-            cx, cy, ew, eh = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+            cx, cy, ew, eh = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
         except ValueError:
             continue
-        meta = parts[4].lower()
-        # Bo qua neu nam ben trong ban co
+        meta = parts[5].lower()
+
         if bw > 0 and bh > 0 and (bl <= cx <= bl + bw) and (bt <= cy <= bt + bh):
             continue
-        # Bo qua thanh dia chi hoac thanh tim kiem top header
-        if bw > 0 and cy < bt + int(bh * 0.28):
+
+        if kind == "TAB":
+            t_sc = 2.0
+            if bw > 0 and (cx > bl + bw or cx < bl):
+                t_sc += 4.0
+            if "chat" in meta or "trò chuyện" in meta:
+                t_sc += 5.0
+            if t_sc > best_tab_score:
+                best_tab_score = t_sc
+                best_tab = (cx, cy)
             continue
+
+        if any(bk in meta for bk in bad_kws):
+            continue
+        if bw > 0 and cy < bt + int(bh * 0.24):
+            continue
+
         score = 1.0
         if any(k in meta for k in chat_kws):
-            score += 10.0
-        if ew >= 140 and eh <= 56:
-            score += 2.0
+            score += 12.0
+        if 130 <= ew <= 480 and 22 <= eh <= 58:
+            score += 2.5
         if bh > 0 and cy >= bt + int(bh * 0.55):
-            score += 1.5
+            score += 2.0
+        # Uu tien o nam ngay ben phai (Chess.com) hoac ben trai (Lichess) ban co
+        if bw > 0 and (bl + bw <= cx <= bl + bw + 520 or max(0, bl - 480) <= cx <= bl):
+            score += 2.5
+
         if score > best_score:
             best_score = score
-            best_pt = (cx, cy, "UIA")
-    return best_pt
+            best_input = (cx, cy, "UIA")
+
+    return best_input, best_tab
 
 
 def _find_chat_box_via_cv2(board_roi: dict) -> tuple[int, int, str] | None:
-    """Fallback bang OpenCV quet khung Sidebar Phai (Chess.com), Trai (Lichess) & Duoi tim o input ngang."""
+    """Fallback bang OpenCV quet 3 vung: Sidebar Phai (Chess.com), Sidebar Trai (Lichess) & Dai Duoi."""
     try:
         import mss
         import cv2
@@ -213,19 +379,29 @@ def _find_chat_box_via_cv2(board_roi: dict) -> tuple[int, int, str] | None:
     sh = int(ctypes.windll.user32.GetSystemMetrics(1)) if os.name == "nt" else 1080
 
     candidates = [
-        # Sidebar phai (Chess.com)
+        # 1. Sidebar phai (Chess.com)
         {
             "left": bl + bw + 6,
-            "top": bt + int(bh * 0.42),
-            "width": max(0, min(460, sw - (bl + bw + 6))),
-            "height": max(0, min(sh - (bt + int(bh * 0.42)), int(bh * 0.65) + 90)),
+            "top": bt + int(bh * 0.38),
+            "width": max(0, min(480, sw - (bl + bw + 6))),
+            "height": max(0, min(sh - (bt + int(bh * 0.38)), int(bh * 0.72) + 95)),
+            "zone_bonus": 1.2,
         },
-        # Sidebar trai (Lichess)
+        # 2. Sidebar trai (Lichess)
         {
-            "left": max(0, bl - 440),
-            "top": bt + int(bh * 0.35),
-            "width": max(0, min(432, bl)),
-            "height": max(0, min(sh - (bt + int(bh * 0.35)), int(bh * 0.70) + 70)),
+            "left": max(0, bl - 450),
+            "top": bt + int(bh * 0.32),
+            "width": max(0, min(442, bl)),
+            "height": max(0, min(sh - (bt + int(bh * 0.32)), int(bh * 0.74) + 75)),
+            "zone_bonus": 1.0,
+        },
+        # 3. Dai ben duoi ban co (cua so hep / layout doc)
+        {
+            "left": max(0, bl - 40),
+            "top": min(sh - 40, bt + bh + 6),
+            "width": max(0, min(bw + 160, sw - max(0, bl - 40))),
+            "height": max(0, min(220, sh - (bt + bh + 6))),
+            "zone_bonus": 0.6,
         },
     ]
 
@@ -235,31 +411,35 @@ def _find_chat_box_via_cv2(board_roi: dict) -> tuple[int, int, str] | None:
     try:
         with mss.mss() as sct:
             for reg in candidates:
-                if reg["width"] < 150 or reg["height"] < 80:
+                if reg["width"] < 140 or reg["height"] < 55:
                     continue
-                raw = np.array(sct.grab(reg))
+                grab_box = {k: reg[k] for k in ("left", "top", "width", "height")}
+                raw = np.array(sct.grab(grab_box))
                 if raw.size == 0:
                     continue
                 gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
-                edges = cv2.Canny(gray, 25, 90)
+                edges = cv2.Canny(gray, 22, 85)
                 closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
                 cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 for c in cnts:
                     x, y, w, h = cv2.boundingRect(c)
-                    if not (120 <= w <= int(reg["width"] * 0.96) and 22 <= h <= 54):
+                    if not (125 <= w <= int(reg["width"] * 0.96) and 24 <= h <= 56):
                         continue
                     aspect = w / float(max(1, h))
-                    if aspect < 3.2:
+                    if aspect < 3.0 or aspect > 18.0:
                         continue
                     patch = gray[y + 3 : y + h - 3, x + 6 : x + w - 6]
                     if patch.size == 0:
                         continue
                     std_val = float(np.std(patch))
-                    if std_val > 24.0:
+                    if std_val > 26.0:
                         continue
-                    # O chat thuong nam o phia duoi panel & co do rong hop ly
+                    # O chat thuong co chu mo (placeholder) o nua ben trai va khoang trong ben phai
+                    left_half = edges[y + 4 : y + h - 4, x + 6 : x + int(w * 0.55)]
+                    right_half = edges[y + 4 : y + h - 4, x + int(w * 0.55) : x + w - 6]
+                    ph_bonus = 1.4 if (left_half.size and right_half.size and float(np.mean(left_half)) > float(np.mean(right_half)) * 1.4 + 1.5) else 0.0
                     y_norm = (y + h * 0.5) / float(reg["height"])
-                    sc = y_norm * 4.0 + min(3.0, w / 120.0) - std_val * 0.05
+                    sc = reg["zone_bonus"] + y_norm * 4.2 + min(3.0, w / 120.0) + ph_bonus - std_val * 0.045
                     if sc > best_score:
                         best_score = sc
                         best_pt = (reg["left"] + x + w // 2, reg["top"] + y + h // 2, "CV2")
@@ -268,12 +448,72 @@ def _find_chat_box_via_cv2(board_roi: dict) -> tuple[int, int, str] | None:
     return best_pt
 
 
-def find_chat_input_box(board_roi: dict, hwnd: int = 0) -> tuple[int, int, str] | None:
-    """Tu dong tim o chat tren man hinh: Uu tien Windows UIA, fallback sang OpenCV."""
-    pt = _find_chat_box_via_uia(board_roi, hwnd=hwnd)
+def find_chat_input_box(
+    board_roi: dict,
+    hwnd: int = 0,
+    auto_player_cls=None,
+    allow_tab_switch: bool = True,
+    abort_check=None,
+) -> tuple[int, int, str] | None:
+    """
+    Tu dong tim o chat tren man hinh theo chien luoc 4 tang:
+      1. Xac dinh dung HWND trinh duyet chua ban co
+      2. Quet Windows UIA (Edit + Document contenteditable)
+      3. Neu Chess.com dang an o chat trong Tab 'Chat' -> Tu click mo Tab Chat roi quet lai!
+      4. Fallback sang OpenCV quet 3 vung (Phai / Trai / Duoi)
+    """
+    target_hwnd = hwnd or _find_chess_browser_hwnd(board_roi)
+    pt, chat_tab = _run_uia_chat_scan(board_roi, target_hwnd)
     if pt is not None:
         return pt
+
+    # Tang 3: Tu dong chuyen sang Tab "Chat" neu phat hien nut Chat bi thu gon
+    if allow_tab_switch and chat_tab is not None and auto_player_cls is not None:
+        if not (abort_check and abort_check()):
+            tx, ty = chat_tab
+            auto_player_cls.smooth_move_to(tx, ty, random.uniform(0.18, 0.30), abort_check)
+            auto_player_cls.mouse_click_at(tx, ty, hold_sec=random.uniform(0.045, 0.08))
+            time.sleep(random.uniform(0.24, 0.38))
+            pt2, _ = _run_uia_chat_scan(board_roi, target_hwnd)
+            if pt2 is not None:
+                return (pt2[0], pt2[1], "UIA+Tab")
+
     return _find_chat_box_via_cv2(board_roi)
+
+
+def pack_relative_chat_box(box: tuple, board_roi: dict) -> dict:
+    """Luu toa do o chat tuong doi theo mep ban co de tu thich nghi khi cua so dich chuyen nhe."""
+    cx, cy, method = int(box[0]), int(box[1]), str(box[2])
+    bl = int(board_roi.get("left", 0))
+    bt = int(board_roi.get("top", 0))
+    bw = int(board_roi.get("width", 0))
+    bh = int(board_roi.get("height", 0))
+    return {
+        "dx": cx - bl,
+        "dy": cy - bt,
+        "bw": bw,
+        "bh": bh,
+        "abs_x": cx,
+        "abs_y": cy,
+        "method": method,
+    }
+
+
+def resolve_cached_chat_box(cached, board_roi: dict) -> tuple[int, int, str] | None:
+    if not cached:
+        return None
+    if isinstance(cached, tuple) and len(cached) >= 3:
+        return (int(cached[0]), int(cached[1]), str(cached[2]))
+    if isinstance(cached, dict) and "dx" in cached and "dy" in cached:
+        bw = int(board_roi.get("width", 0))
+        bh = int(board_roi.get("height", 0))
+        # Neu kich thuoc ban co thay doi qua 18% thi quet lai cho chuan
+        if cached.get("bw", 0) > 0 and abs(bw - cached["bw"]) > max(40, int(cached["bw"] * 0.18)):
+            return None
+        cx = int(board_roi.get("left", 0)) + int(cached["dx"])
+        cy = int(board_roi.get("top", 0)) + int(cached["dy"])
+        return (cx, cy, str(cached.get("method", "PIN")))
+    return None
 
 
 def send_human_chat_taunt(
@@ -281,54 +521,367 @@ def send_human_chat_taunt(
     text: str,
     board_roi: dict,
     is_context_ok=None,
-    cached_box: tuple | None = None,
+    cached_box=None,
     abort_check=None,
-) -> tuple[bool, tuple | None, str]:
+    followup_text: str = "",
+    wpm: float = 78.0,
+) -> tuple[bool, dict | None, str]:
     """
-    Click vao o chat tu nhan dien -> go cau tieng Anh Gen-Z theo nhip nguoi -> bam Enter.
-    Tra ve (ok, detected_box, log_msg).
+    Click vao o chat tu nhan dien -> go cau ca khia theo nhip nguoi (co typo+Backspace) -> Enter.
+    Ho tro tin nhan 2 nhip (followup_text). Tra ve (ok, relative_box_dict, log_msg).
     """
     msg = (text or "").strip()
+    follow = (followup_text or "").strip()
     if os.name != "nt" or not msg:
-        return False, cached_box, ""
+        return False, cached_box if isinstance(cached_box, dict) else None, ""
     if is_context_ok and not is_context_ok():
-        return False, cached_box, "Bo qua chat (khong o cua so co vua)"
+        return False, cached_box if isinstance(cached_box, dict) else None, "Bỏ qua chat (không ở cửa sổ cờ vua)"
 
-    box = cached_box or find_chat_input_box(board_roi)
-    if not box:
-        return False, None, "Chua tim thay o chat tren man hinh"
-
-    cx, cy, method = int(box[0]), int(box[1]), str(box[2])
-    acquired = auto_player_cls._mouse_lock.acquire(timeout=1.2)
+    resolved = resolve_cached_chat_box(cached_box, board_roi)
+    acquired = auto_player_cls._mouse_lock.acquire(timeout=1.4)
     if not acquired:
-        return False, box, "Chuot dang ban, bo qua luot chat"
+        return False, cached_box if isinstance(cached_box, dict) else None, "Chuột đang bận, bỏ qua lượt chat"
     try:
         if (abort_check and abort_check()) or (is_context_ok and not is_context_ok()):
-            return False, box, "Huy chat vi da doi cua so"
-        tx = cx + random.randint(-18, 18)
+            return False, cached_box if isinstance(cached_box, dict) else None, "Hủy chat vì đã đổi cửa sổ"
+
+        if resolved is None:
+            resolved = find_chat_input_box(
+                board_roi,
+                auto_player_cls=auto_player_cls,
+                allow_tab_switch=True,
+                abort_check=abort_check,
+            )
+        if not resolved:
+            return False, None, "Chưa tìm thấy ô chat (Bấm Alt+7 để ghim thủ công ô chat)"
+
+        cx, cy, method = resolved
+        packed = pack_relative_chat_box(resolved, board_roi)
+
+        tx = cx + random.randint(-20, 20)
         ty = cy + random.randint(-4, 4)
-        auto_player_cls.smooth_move_to(tx, ty, random.uniform(0.22, 0.38), abort_check)
+        auto_player_cls.smooth_move_to(tx, ty, random.uniform(0.20, 0.36), abort_check)
         if (abort_check and abort_check()) or (is_context_ok and not is_context_ok()):
-            return False, box, "Huy chat truoc khi click"
-        auto_player_cls.mouse_click_at(tx, ty, hold_sec=random.uniform(0.05, 0.085))
-        time.sleep(random.uniform(0.12, 0.24))
+            return False, packed, "Hủy chat trước khi click"
+        auto_player_cls.mouse_click_at(tx, ty, hold_sec=random.uniform(0.048, 0.082))
+        time.sleep(random.uniform(0.11, 0.22))
         if (abort_check and abort_check()) or (is_context_ok and not is_context_ok()):
-            return False, box, "Huy chat truoc khi go phim"
-        ok = type_human_text_and_enter(msg, abort_check=abort_check)
+            return False, packed, "Hủy chat trước khi gõ phím"
+
+        ok = type_human_text_and_enter(msg, abort_check=abort_check, wpm=wpm)
+        if ok and follow and not (abort_check and abort_check()):
+            time.sleep(random.uniform(0.75, 1.35))
+            if not (abort_check and abort_check()) and (not is_context_ok or is_context_ok()):
+                type_human_text_and_enter(follow, abort_check=abort_check, wpm=wpm * 1.05)
+
         if ok and board_roi.get("width", 0) >= 160:
-            # Re nhe chuot ve gan mep ban co cho tu nhien
-            bx = int(board_roi["left"] + board_roi["width"] * random.uniform(0.65, 0.92))
-            by = int(board_roi["top"] + board_roi["height"] * random.uniform(0.35, 0.75))
+            bx = int(board_roi["left"] + board_roi["width"] * random.uniform(0.62, 0.92))
+            by = int(board_roi["top"] + board_roi["height"] * random.uniform(0.32, 0.78))
             auto_player_cls.smooth_move_to(bx, by, random.uniform(0.18, 0.32), abort_check)
-        return ok, box, (f"Da chat ({method}): \"{msg}\"" if ok else "Bi huy khi dang go")
+
+        full_log = f"{msg} -> {follow}" if follow else msg
+        return ok, packed, (f"Đã chat ({method}): \"{full_log}\"" if ok else "Bị hủy khi đang gõ")
     finally:
         auto_player_cls._mouse_lock.release()
+
+
+def execute_thinking_micro_behaviors(
+    auto_player_cls,
+    alt_move: chess.Move | None,
+    roi: dict,
+    flipped: bool,
+    abort_check=None,
+):
+    """
+    Mo phong cu chi tay nguoi that khi dang suy nghi lau (>= 1.8s):
+      - Neu co nuoc #2 hop ly -> re chuot luot qua quan #2 nhu dang can nhac (Candidate Hover)
+      - Hoac dich chuyen nhe con tro 6..16px (Micro-fidget) tranh chuot dung im nhu tuong!
+    """
+    if roi.get("width", 0) < 120:
+        return
+    if not auto_player_cls._mouse_lock.acquire(blocking=False):
+        return
+    try:
+        if abort_check and abort_check():
+            return
+        if alt_move is not None and random.random() < 0.62:
+            ax, ay = auto_player_cls.square_to_screen_xy(alt_move.from_square, roi, flipped, jitter=0.22)
+            cx, cy = auto_player_cls.get_cursor_pos()
+            d = math.hypot(ax - cx, ay - cy)
+            dur = (
+                auto_player_cls.estimate_fitts_duration(d, urgency=0.95)
+                if hasattr(auto_player_cls, "estimate_fitts_duration")
+                else random.uniform(0.18, 0.30)
+            )
+            auto_player_cls.smooth_move_to(ax, ay, dur, abort_check)
+            time.sleep(random.uniform(0.14, 0.32))
+        else:
+            pt = wintypes.POINT()
+            if os.name == "nt" and ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                dx = random.randint(-16, 16)
+                dy = random.randint(-12, 12)
+                if abs(dx) >= 4 or abs(dy) >= 4:
+                    auto_player_cls.smooth_move_to(pt.x + dx, pt.y + dy, random.uniform(0.09, 0.17), abort_check)
+    finally:
+        auto_player_cls._mouse_lock.release()
+
+
+def execute_blunder_double_take_hover(auto_player_cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None):
+    """
+    Gia lap cu chi con nguoi khi thay doi thu treo quan (Blunder Double-Take):
+    Chay TRONG cua so cho (khong cong don delay!) -> luot nhanh qua o quan dich dang treo -> khang lai 0.16..0.28s.
+    """
+    if not move or roi.get("width", 0) < 120:
+        return
+    if not auto_player_cls._mouse_lock.acquire(blocking=False):
+        return
+    try:
+        tx, ty = auto_player_cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.18)
+        cx, cy = auto_player_cls.get_cursor_pos()
+        d = math.hypot(tx - cx, ty - cy)
+        dur = (
+            auto_player_cls.estimate_fitts_duration(d, urgency=1.18)
+            if hasattr(auto_player_cls, "estimate_fitts_duration")
+            else random.uniform(0.14, 0.24)
+        )
+        auto_player_cls.smooth_move_to(tx, ty, dur, abort_check)
+        time.sleep(random.uniform(0.16, 0.28))
+    finally:
+        auto_player_cls._mouse_lock.release()
+
+
+def install_ballistic_mouse_upgrade(auto_player_cls):
+    """
+    Nang cap HumanAutoPlayer cua cac ban chess_assistant.py cu len Ballistic Inertia v3.2:
+    - 1ms High-Res timer (winmm.timeBeginPeriod(1)) chong loi Windows 15.6ms
+    - Fitts's Law + 2nd-Order Spring-Damper inertia + Velocity carry-over
+    """
+    if hasattr(auto_player_cls, "estimate_move_motor_sec"):
+        return
+
+    auto_player_cls._vel_x = 0.0
+    auto_player_cls._vel_y = 0.0
+    auto_player_cls._last_move_ts = 0.0
+
+    def _begin_hi():
+        if os.name != "nt":
+            return False
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            return True
+        except Exception:
+            return False
+
+    def _end_hi(active):
+        if active and os.name == "nt":
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+    def _prec_sleep(target_t):
+        while True:
+            rem = target_t - time.perf_counter()
+            if rem <= 0.0:
+                break
+            if rem > 0.0028:
+                time.sleep(min(rem - 0.0018, 0.010))
+            elif rem > 0.0005:
+                time.sleep(0)
+
+    @classmethod
+    def estimate_fitts_duration(cls, dist_px: float, urgency: float = 1.15, is_drag: bool = False) -> float:
+        d = max(0.0, float(dist_px))
+        if d < 5.0:
+            return 0.025
+        spd = max(0.85, min(1.85, float(urgency)))
+        w_eff = 74.0 if is_drag else 66.0
+        base_s = (0.048 + 0.056 * math.log2(1.0 + d / w_eff)) * (1.07 if is_drag else 1.0)
+        return max(0.055, min(0.36, (base_s * cls._rng.uniform(0.90, 1.11)) / (spd ** 0.72)))
+
+    @classmethod
+    def estimate_move_motor_sec(cls, move: chess.Move, roi: dict, flipped: bool, urgency: float = 1.15) -> float:
+        if not move or roi.get("width", 0) < 120:
+            return 0.24
+        x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=0.0)
+        x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.0)
+        cx, cy = cls.get_cursor_pos()
+        spd = max(0.85, min(1.85, float(urgency)))
+        t1 = (0.048 + 0.056 * math.log2(1.0 + math.hypot(x1 - cx, y1 - cy) / 66.0)) / (spd ** 0.72)
+        t2 = (0.052 + 0.058 * math.log2(1.0 + math.hypot(x2 - x1, y2 - y1) / 74.0)) / (spd ** 0.72)
+        return max(0.14, min(0.68, t1 + t2 + 0.068 / (spd ** 0.35)))
+
+    @classmethod
+    def _gen_ballistic(cls, sx, sy, tx, ty, gravity=9.5, wind=3.2, max_step=16.0, target_area=14.0, duration=0.18, init_vel=(0.0, 0.0), allow_overshoot=True):
+        dx, dy = float(tx - sx), float(ty - sy)
+        dist = math.hypot(dx, dy)
+        if dist < 2.0:
+            cls._vel_x, cls._vel_y = 0.0, 0.0
+            return [(int(tx), int(ty))]
+        dur = max(0.055, min(0.48, float(duration)))
+        nx, ny = -dy / dist, dx / dist
+        n_steps = max(12, min(68, int(round(dur / 0.0052))))
+        dt = dur / float(n_steps)
+        vx, vy = float(init_vel[0]), float(init_vel[1])
+        v0_mag = math.hypot(vx, vy)
+        max_v0 = min(1400.0, dist / max(0.08, dur) * 0.75)
+        if v0_mag > max_v0 and v0_mag > 1e-3:
+            vx *= max_v0 / v0_mag
+            vy *= max_v0 / v0_mag
+        do_over = allow_overshoot and (dist >= 150.0) and (cls._rng.random() < (0.48 if dist >= 280.0 else 0.30))
+        zeta = cls._rng.uniform(0.70, 0.83) if do_over else cls._rng.uniform(0.92, 1.06)
+        omega_n = (5.4 if do_over else 6.1) / dur
+        arc_dir = 1.0 if cls._rng.random() < 0.54 else -1.0
+        arc_amp = arc_dir * cls._rng.uniform(0.022, 0.068) * min(dist, 560.0) * (wind / 3.2)
+        arc_skew = cls._rng.uniform(0.36, 0.58)
+        ou_x = ou_y = 0.0
+        sigma_ou = min(1.35, dist * 0.0045)
+        x, y = float(sx), float(sy)
+        pts, end_vx, end_vy = [], 0.0, 0.0
+        for i in range(1, n_steps + 1):
+            u = i / float(n_steps)
+            arc_env = math.sin(math.pi * (u ** arc_skew)) ** 1.15
+            lead = min(1.0, (u / 0.76) ** 0.82)
+            gx = sx + dx * lead + nx * (arc_amp * arc_env)
+            gy = sy + dy * lead + ny * (arc_amp * arc_env)
+            vx += ((omega_n * omega_n) * (gx - x) - (2.0 * zeta * omega_n) * vx) * dt
+            vy += ((omega_n * omega_n) * (gy - y) - (2.0 * zeta * omega_n) * vy) * dt
+            x += vx * dt
+            y += vy * dt
+            ou_x += -0.34 * ou_x + sigma_ou * cls._rng.gauss(0.0, 1.0)
+            ou_y += -0.34 * ou_y + sigma_ou * cls._rng.gauss(0.0, 1.0)
+            damp_end = max(0.0, 1.0 - (u ** 1.6))
+            if u > 0.86:
+                pull = ((u - 0.86) / 0.14) ** 2
+                rx = x * (1.0 - pull) + tx * pull + ou_x * damp_end * 0.4
+                ry = y * (1.0 - pull) + ty * pull + ou_y * damp_end * 0.4
+            else:
+                rx, ry = x + ou_x * damp_end, y + ou_y * damp_end
+            pts.append((int(round(rx)), int(round(ry))))
+            if i == n_steps - 2:
+                end_vx, end_vy = vx, vy
+        pts[-1] = (int(tx), int(ty))
+        cls._vel_x, cls._vel_y = end_vx, end_vy
+        return pts
+
+    @classmethod
+    def smooth_move_v32(cls, tx: int, ty: int, duration: float, abort_check=None, carry_inertia: bool = True, allow_overshoot: bool = True) -> bool:
+        if os.name != "nt":
+            return False
+        sx, sy = cls.get_cursor_pos()
+        dist = math.hypot(tx - sx, ty - sy)
+        if dist < 3.0:
+            cls.set_cursor_pos(tx, ty)
+            cls._vel_x = cls._vel_y = 0.0
+            cls._last_move_ts = time.perf_counter()
+            return True
+        dur = max(0.055, min(0.48, float(duration)))
+        now_t = time.perf_counter()
+        init_vel = (0.0, 0.0)
+        if carry_inertia and (now_t - cls._last_move_ts) < 0.45:
+            decay = math.exp(-(now_t - cls._last_move_ts) / 0.16)
+            init_vel = (cls._vel_x * decay, cls._vel_y * decay)
+        pts = cls._generate_windmouse_path(sx, sy, tx, ty, wind=max(1.8, min(4.2, dist * 0.011)), duration=dur, init_vel=init_vel, allow_overshoot=allow_overshoot)
+        dt_step = dur / float(max(1, len(pts)))
+        t_hi = _begin_hi()
+        try:
+            t0, last_exp = time.perf_counter(), (sx, sy)
+            for idx, (ix, iy) in enumerate(pts):
+                if abort_check and abort_check():
+                    return False
+                if (idx & 3) == 0:
+                    cx, cy = cls.get_cursor_pos()
+                    if math.hypot(cx - last_exp[0], cy - last_exp[1]) > 145:
+                        return False
+                if (ix, iy) != last_exp:
+                    cls.set_cursor_pos(ix, iy)
+                    last_exp = (ix, iy)
+                _prec_sleep(t0 + (idx + 1) * dt_step)
+            cls.set_cursor_pos(tx, ty)
+            cls._last_move_ts = time.perf_counter()
+            return True
+        finally:
+            _end_hi(t_hi)
+
+    @classmethod
+    def execute_premove_v33(cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None) -> bool:
+        if os.name != "nt" or not move or roi.get("width", 0) < 120 or (abort_check and abort_check()):
+            return False
+        if not cls._mouse_lock.acquire(blocking=False):
+            return False
+        try:
+            x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=0.07)
+            x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.07)
+            cx, cy = cls.get_cursor_pos()
+            d1 = cls.estimate_fitts_duration(math.hypot(x1 - cx, y1 - cy), urgency=1.78, is_drag=False)
+            if not cls.smooth_move_to(x1, y1, d1, abort_check, carry_inertia=True, allow_overshoot=False):
+                return False
+            d2 = cls.estimate_fitts_duration(math.hypot(x2 - x1, y2 - y1), urgency=1.80, is_drag=True)
+            t_hi = _begin_hi()
+            try:
+                _prec_sleep(time.perf_counter() + cls._rng.uniform(0.010, 0.022))
+                cls._send_mouse_input(0x0002)
+                _prec_sleep(time.perf_counter() + cls._rng.uniform(0.010, 0.020))
+                ok_drag = cls.smooth_move_to(x2, y2, d2, abort_check, carry_inertia=True, allow_overshoot=False)
+                _prec_sleep(time.perf_counter() + cls._rng.uniform(0.012, 0.024))
+                cls._send_mouse_input(0x0004)
+                return bool(ok_drag)
+            finally:
+                _end_hi(t_hi)
+        finally:
+            cls._mouse_lock.release()
+
+    auto_player_cls.estimate_fitts_duration = estimate_fitts_duration
+    auto_player_cls.estimate_move_motor_sec = estimate_move_motor_sec
+    auto_player_cls._generate_windmouse_path = _gen_ballistic
+    auto_player_cls.smooth_move_to = smooth_move_v32
+    auto_player_cls.execute_premove = execute_premove_v33
+
+
+def ensure_phantom_icon_path() -> str:
+    """Tim hoac tu dong tao file phantom_chess.ico cho Taskbar va cua so PyQt6."""
+    meipass = getattr(sys, "_MEIPASS", "")
+    candidates = [
+        os.path.join(meipass, "phantom_chess.ico") if meipass else "",
+        os.path.join(BASE_DIR, "phantom_chess.ico"),
+        os.path.join(os.getcwd(), "phantom_chess.ico"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return p
+    try:
+        import generate_phantom_icon
+        target = os.path.join(BASE_DIR, "phantom_chess.ico")
+        return generate_phantom_icon.generate_phantom_ico(target)
+    except Exception:
+        return ""
+
+
+def apply_phantom_app_icon(qt_app, *windows):
+    """Gan AppUserModelID cua Windows + QIcon Phantom Chess cho Taskbar va moi cua so PyQt6."""
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhantomChess.Assistant.v3")
+        except Exception:
+            pass
+    try:
+        from PyQt6.QtGui import QIcon
+        ico_path = ensure_phantom_icon_path()
+        if ico_path and os.path.isfile(ico_path):
+            icon = QIcon(ico_path)
+            if not icon.isNull():
+                if qt_app is not None:
+                    qt_app.setWindowIcon(icon)
+                for w in windows:
+                    if w is not None:
+                        w.setWindowIcon(icon)
+    except Exception:
+        pass
 
 
 def find_stockfish_universal(saved_path: str = "") -> str:
     """Uu tien tim chinh xac stockfish-windows-x86-64-universal.exe tren may local."""
     priority_names = (
-        "stockfish-windows-x86-64-universal.exe",
         "stockfish-windows-x86-64-universal.exe",
         "stockfish-windows-x86-64-avx2.exe",
         "stockfish.exe",
@@ -381,23 +934,6 @@ def resolve_local_maia3_23m_dir() -> str:
     return os.path.join(BASE_DIR, "maia3_models")
 
 
-def execute_blunder_double_take_hover(auto_player_cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None):
-    """
-    Gia lap cu chi con nguoi khi thay doi thu treo quan (Blunder Double-Take):
-    Re chuot luong lu qua o quan dich dang treo -> dung lai 0.35s kiem tra -> roi moi cam quan an!
-    """
-    if not move or roi.get("width", 0) < 120:
-        return
-    if not auto_player_cls._mouse_lock.acquire(blocking=False):
-        return
-    try:
-        tx, ty = auto_player_cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.20)
-        auto_player_cls.smooth_move_to(tx, ty, random.uniform(0.24, 0.42), abort_check)
-        time.sleep(random.uniform(0.28, 0.52))
-    finally:
-        auto_player_cls._mouse_lock.release()
-
-
 def select_humiliate_move_for_chess_assistant(
     human_logic: HumanLogicEngine,
     board: chess.Board,
@@ -410,11 +946,8 @@ def select_humiliate_move_for_chess_assistant(
     match_total_secs: float = 180.0,
     book_ucis: list = None,
     humiliation_level: str = "humiliate",
+    opp_think_s: float | None = None,
 ) -> HumanDecision | None:
-    """
-    Goi truc tiep tu ChessBrain.analyze() trong chess_assistant.py:
-    Truyen Stockfish MultiPV + Maia3-23M logits + Muc sai lam doi thu vao HumanLogicEngine v3.0.
-    """
     sign = 1.0 if board.turn == chess.WHITE else -1.0
     sf_eval_map = {}
     for c in sf_candidates:
@@ -433,6 +966,7 @@ def select_humiliate_move_for_chess_assistant(
         sf_eval_map=sf_eval_map,
         opp_ep_loss=opp_ep_loss,
         opp_move_sym=opp_move_sym,
+        opp_think_s=opp_think_s,
         humiliation_level=humiliation_level,
     )
 
@@ -441,3 +975,4 @@ if __name__ == "__main__":
     print("=== KIEM TRA MOI TRUONG LOCAL ===")
     print("Stockfish Universal :", find_stockfish_universal() or "[CHUA TIM THAY]")
     print("Maia3-23M Folder    :", resolve_local_maia3_23m_dir())
+    print("Phantom Icon        :", ensure_phantom_icon_path() or "[CHUA CO]")

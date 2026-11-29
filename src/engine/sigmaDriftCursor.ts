@@ -37,62 +37,208 @@ export function squareToBoardXY(
   };
 }
 
+export interface BallisticPathOptions {
+  initialVx?: number;
+  initialVy?: number;
+  urgency?: number;
+  isDrag?: boolean;
+  allowOvershoot?: boolean;
+  durationMs?: number;
+}
+
+export interface BallisticPathResult {
+  points: CursorPoint[];
+  endVx: number;
+  endVy: number;
+  durationMs: number;
+  overshot: boolean;
+}
+
 /**
- * TypeScript port of HumanAutoPlayer._generate_windmouse_path (SigmaDrift: Sigma-Lognormal velocity + Ornstein-Uhlenbeck drift)
+ * Fitts's Law duration estimator in 800x800 board SVG space (1 square = 100px).
+ * T = (a + b * log2(1 + D / W)) / urgency^0.72
  */
-export function generateSigmaDriftPath(
+export function estimateFittsDurationMs(
+  distPx: number,
+  urgency = 1.15,
+  isDrag = false,
+  rng: () => number = Math.random
+): number {
+  const d = Math.max(0, distPx);
+  if (d < 5) return 30;
+  const spd = clamp(urgency, 0.85, 1.85);
+  const wEff = isDrag ? 88 : 78;
+  const fittsId = Math.log2(1 + d / wEff);
+  const baseMs = (54 + 62 * fittsId) * (isDrag ? 1.07 : 1.0);
+  const jitter = 0.92 + rng() * 0.16;
+  return Math.round(clamp((baseMs * jitter) / spd ** 0.72, 65, 340));
+}
+
+/**
+ * 2nd-Order Ballistic Inertia / Spring-Damper mouse path generator (v3.2):
+ * - Carries over wrist velocity (initialVx, initialVy) between consecutive segments
+ * - Produces smooth curved underdamped inertial overshoot & micro-settle on medium/long flicks
+ * - Includes asymmetric wrist arc + Ornstein-Uhlenbeck micro-tremor
+ */
+export function generateBallisticInertiaPath(
   sx: number,
   sy: number,
   tx: number,
   ty: number,
-  rng: () => number = Math.random
-): CursorPoint[] {
+  rng: () => number = Math.random,
+  options: BallisticPathOptions = {}
+): BallisticPathResult {
   const dx = tx - sx;
   const dy = ty - sy;
   const dist = Math.hypot(dx, dy);
   if (dist < 2) {
-    return [{ x: tx, y: ty, tNorm: 1 }];
+    return {
+      points: [{ x: clamp(tx, 4, 796), y: clamp(ty, 4, 796), tNorm: 1 }],
+      endVx: 0,
+      endVy: 0,
+      durationMs: 25,
+      overshot: false,
+    };
   }
+
+  const urgency = options.urgency ?? 1.15;
+  const isDrag = options.isDrag ?? false;
+  const durationMs = options.durationMs ?? estimateFittsDurationMs(dist, urgency, isDrag, rng);
+  const durSec = clamp(durationMs / 1000, 0.06, 0.45);
 
   const ux = dx / dist;
   const uy = dy / dist;
   const nx = -uy;
   const ny = ux;
 
-  const nSteps = Math.round(clamp(dist / 10, 18, 56));
-  const sigmaLn = 0.38 + rng() * 0.14;
-  const muLn = -0.22 + rng() * 0.17;
-  const wind = clamp(dist * 0.012, 1.8, 4.6);
-  const arcAmp = gaussRand(rng) * Math.min(28, dist * 0.055) * (wind / 3.2);
+  const nSteps = Math.round(clamp(durSec / 0.006, 14, 62));
+  const dt = durSec / nSteps;
+
+  // Residual velocity carry-over clamped for stability
+  let vx = options.initialVx ?? 0;
+  let vy = options.initialVy ?? 0;
+  const v0Mag = Math.hypot(vx, vy);
+  const maxV0 = Math.min(1600, (dist / Math.max(0.08, durSec)) * 0.75);
+  if (v0Mag > maxV0 && v0Mag > 1e-3) {
+    const s0 = maxV0 / v0Mag;
+    vx *= s0;
+    vy *= s0;
+  }
+
+  const allowOvershoot = options.allowOvershoot ?? true;
+  const doOver = allowOvershoot && dist >= 165 && rng() < (dist >= 320 ? 0.5 : 0.3);
+  const zeta = doOver ? 0.71 + rng() * 0.12 : 0.92 + rng() * 0.14;
+  const omegaN = (doOver ? 5.4 : 6.1) / durSec;
+
+  const arcDir = rng() < 0.54 ? 1 : -1;
+  const arcAmp = arcDir * (0.024 + rng() * 0.048) * Math.min(dist, 560);
+  const arcSkew = 0.36 + rng() * 0.22;
 
   let ouX = 0;
   let ouY = 0;
-  const thetaOu = 0.28;
-  const sigmaOu = Math.min(2.6, dist * 0.0085);
+  const thetaOu = 0.34;
+  const sigmaOu = Math.min(1.5, dist * 0.0045);
 
-  const cdf: number[] = [];
-  let acc = 0;
+  let x = sx;
+  let y = sy;
+  let endVx = 0;
+  let endVy = 0;
+  let overshot = false;
+
+  const pts: CursorPoint[] = [{ x: clamp(sx, 4, 796), y: clamp(sy, 4, 796), tNorm: 0 }];
   for (let i = 1; i <= nSteps; i++) {
-    const t = Math.max(0.02, (i / nSteps) * 2.4);
-    const vLog = (1 / (t * sigmaLn)) * Math.exp(-((Math.log(t) - muLn) ** 2) / (2 * sigmaLn * sigmaLn));
-    acc += vLog;
-    cdf.push(acc);
-  }
+    const u = i / nSteps;
+    const arcEnv = Math.sin(Math.PI * u ** arcSkew) ** 1.15;
+    const lead = Math.min(1, (u / 0.76) ** 0.82);
+    const gx = sx + dx * lead + nx * (arcAmp * arcEnv);
+    const gy = sy + dy * lead + ny * (arcAmp * arcEnv);
 
-  const pts: CursorPoint[] = [{ x: sx, y: sy, tNorm: 0 }];
-  for (let i = 0; i < cdf.length; i++) {
-    const sNorm = cdf[i] / (acc || 1);
-    const env = Math.sin(Math.PI * sNorm) ** 1.15;
+    const ax = omegaN * omegaN * (gx - x) - 2 * zeta * omegaN * vx;
+    const ay = omegaN * omegaN * (gy - y) - 2 * zeta * omegaN * vy;
+
+    vx += ax * dt;
+    vy += ay * dt;
+    x += vx * dt;
+    y += vy * dt;
+
+    // Detect if inertial momentum naturally carried cursor past target plane
+    const proj = (x - sx) * ux + (y - sy) * uy;
+    if (proj > dist + 1.5) overshot = true;
+
     ouX += -thetaOu * ouX + sigmaOu * gaussRand(rng);
     ouY += -thetaOu * ouY + sigmaOu * gaussRand(rng);
-    const lat = arcAmp * env + ouX * (1 - sNorm * 0.85);
-    const lon = dist * sNorm + ouY * (1 - sNorm) * 0.38;
-    const px = clamp(sx + ux * lon + nx * lat, 4, 796);
-    const py = clamp(sy + uy * lon + ny * lat, 4, 796);
-    pts.push({ x: px, y: py, tNorm: (i + 1) / cdf.length });
+    const dampEnd = Math.max(0, 1 - u ** 1.6);
+
+    let rx = x + ouX * dampEnd;
+    let ry = y + ouY * dampEnd;
+    if (u > 0.86) {
+      const pull = ((u - 0.86) / 0.14) ** 2;
+      rx = x * (1 - pull) + tx * pull + ouX * dampEnd * 0.35;
+      ry = y * (1 - pull) + ty * pull + ouY * dampEnd * 0.35;
+    }
+
+    pts.push({
+      x: clamp(rx, 4, 796),
+      y: clamp(ry, 4, 796),
+      tNorm: u,
+    });
+
+    if (i === nSteps - 2) {
+      endVx = vx;
+      endVy = vy;
+    }
   }
-  pts[pts.length - 1] = { x: tx, y: ty, tNorm: 1 };
+
+  pts[pts.length - 1] = { x: clamp(tx, 4, 796), y: clamp(ty, 4, 796), tNorm: 1 };
+  return { points: pts, endVx, endVy, durationMs, overshot };
+}
+
+/**
+ * Subtle post-release inertial wrist follow-through glide (3..12px along arrival tangent).
+ */
+export function generateReleaseGlidePath(
+  x: number,
+  y: number,
+  dirX: number,
+  dirY: number,
+  distPx: number,
+  rng: () => number = Math.random
+): CursorPoint[] {
+  const mag = Math.hypot(dirX, dirY);
+  if (mag < 1e-3 || distPx < 70) {
+    return [{ x: clamp(x, 4, 796), y: clamp(y, 4, 796), tNorm: 1 }];
+  }
+  const ux = dirX / mag;
+  const uy = dirY / mag;
+  const glidePx = (4 + rng() * 8.5) * Math.min(1.3, distPx / 220);
+  const gx = clamp(x + ux * glidePx + gaussRand(rng) * 2.2, 6, 794);
+  const gy = clamp(y + uy * glidePx + gaussRand(rng) * 2.2, 6, 794);
+  const steps = 6;
+  const pts: CursorPoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const ease = 1 - (1 - u) ** 2.2;
+    pts.push({
+      x: clamp(x + (gx - x) * ease, 6, 794),
+      y: clamp(y + (gy - y) * ease, 6, 794),
+      tNorm: u,
+    });
+  }
   return pts;
+}
+
+/**
+ * Backward-compatible wrapper returning CursorPoint[] powered by Ballistic Inertia v3.2
+ */
+export function generateSigmaDriftPath(
+  sx: number,
+  sy: number,
+  tx: number,
+  ty: number,
+  rng: () => number = Math.random,
+  options?: BallisticPathOptions
+): CursorPoint[] {
+  return generateBallisticInertiaPath(sx, sy, tx, ty, rng, options).points;
 }
 
 /**

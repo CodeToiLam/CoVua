@@ -1,16 +1,17 @@
-import { Chess, Move } from 'chess.js';
+import { Chess } from 'chess.js';
 import {
   EngineCandidate,
-  GamePhase,
   MoveClassification,
   PositionAnalysis,
-  PIECE_VALUES,
   clamp,
   scorePositionalPrior,
 } from './chessCore';
 import {
+  ChatLanguage,
+  HumanChatPacingState,
   HumiliationLevel,
   HumiliationTaunt,
+  createHumanChatPacingState,
   generateHumiliationTaunt,
   scoreHumiliationMove,
 } from './humiliationEngine';
@@ -45,11 +46,16 @@ export interface EmotionState {
 export interface CognitiveDecision {
   candidate: EngineCandidate;
   thinkMs: number;
+  rawHumanSec: number;
   pacingTagVi: string;
+  delayFactors: string[];
   isBlunderDoubleTake: boolean;
+  isFastReflex: boolean;
+  mouseUrgency: number;
   isBookMove: boolean;
   isPredatorMode: boolean;
   disrespectLabel: string | null;
+  altHoverUci: string | null;
   entropy: number;
   taunt: HumiliationTaunt | null;
   emotion: EmotionState;
@@ -146,6 +152,14 @@ function gaussRand(rng: () => number): number {
   return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
 }
 
+function squareDistance(fromSq: string, toSq: string): number {
+  const f1 = fromSq.charCodeAt(0) - 97;
+  const r1 = parseInt(fromSq[1], 10);
+  const f2 = toSq.charCodeAt(0) - 97;
+  const r2 = parseInt(toSq[1], 10);
+  return Math.hypot(f2 - f1, r2 - r1);
+}
+
 export function createContinuousPersona(archetypeId: string, elo: number, rng: () => number = Math.random): HumanPersona {
   const arch = PERSONA_ARCHETYPES.find((a) => a.id === archetypeId) || PERSONA_ARCHETYPES[0];
   const spd = softBound(arch.baseSpeed * Math.exp(gaussRand(rng) * 0.14), 0.68, 1.45);
@@ -177,17 +191,23 @@ export class HumanMimicrySession {
   private planChainLeft = 0;
   private usedTauntIds = new Set<string>();
   private lastTauntMove = -10;
+  private chatPacing: HumanChatPacingState;
+  private wasInOpeningFlow = true;
+  private didOutOfBookPause = false;
+  private oppTempoEma = 2.6;
   private rng: () => number;
 
   // Telemetry for Anti-Detection Audit
   public thinkHistorySec: number[] = [];
   public cpLossHistory: number[] = [];
+  public lastDelayFactors: string[] = [];
   public top1Matches = 0;
   public totalBotMoves = 0;
 
   constructor(archetypeId: string, elo: number, rng: () => number = Math.random) {
     this.rng = rng;
     this.persona = createContinuousPersona(archetypeId, elo, rng);
+    this.chatPacing = createHumanChatPacingState('humiliate', rng);
     this.emotion = {
       smugness: 18,
       tilt: 0,
@@ -197,15 +217,20 @@ export class HumanMimicrySession {
     };
   }
 
-  public reset(archetypeId: string, elo: number) {
+  public reset(archetypeId: string, elo: number, intensity: HumiliationLevel = 'humiliate') {
     this.persona = createContinuousPersona(archetypeId, elo, this.rng);
     this.prevThinkSec = 0.8 + this.rng() * 0.6;
     this.prevMyEval = 0;
     this.planChainLeft = 0;
     this.usedTauntIds.clear();
     this.lastTauntMove = -10;
+    this.chatPacing = createHumanChatPacingState(intensity, this.rng);
+    this.wasInOpeningFlow = true;
+    this.didOutOfBookPause = false;
+    this.oppTempoEma = 2.6;
     this.thinkHistorySec = [];
     this.cpLossHistory = [];
+    this.lastDelayFactors = [];
     this.top1Matches = 0;
     this.totalBotMoves = 0;
     this.emotion = {
@@ -274,8 +299,17 @@ export class HumanMimicrySession {
     totalSecs: number;
     isBook: boolean;
     oppBlundered: boolean;
+    oppThinkSec?: number;
     fastDemoScale?: number;
-  }): { thinkMs: number; pacingTagVi: string; isBlunderDoubleTake: boolean } {
+  }): {
+    thinkMs: number;
+    rawHumanSec: number;
+    pacingTagVi: string;
+    isBlunderDoubleTake: boolean;
+    isFastReflex: boolean;
+    mouseUrgency: number;
+    delayFactors: string[];
+  } {
     const {
       chess,
       chosen,
@@ -285,7 +319,8 @@ export class HumanMimicrySession {
       totalSecs,
       isBook,
       oppBlundered,
-      fastDemoScale = 0.52, // Scaled pleasantly for interactive web play while keeping realistic cognitive curve
+      oppThinkSec,
+      fastDemoScale = 0.52,
     } = params;
 
     const p = this.persona;
@@ -294,69 +329,193 @@ export class HumanMimicrySession {
     const history = chess.history({ verbose: true });
     const lastMove = history.length > 0 ? history[history.length - 1] : null;
     const isRecapture = Boolean(lastMove && chosen.move.to === lastMove.to && chosen.move.captured);
+    const isEarlyOpening = mvNum <= 2 && !oppBlundered && !chess.inCheck();
+    const isEarlyCastle =
+      mvNum <= 10 &&
+      (chosen.move.flags.includes('k') || chosen.move.flags.includes('q')) &&
+      !oppBlundered &&
+      !chess.inCheck();
+    const isMateIn1 = chosen.myMate === 1;
+    const isClearObvious = top1Prob >= 0.8 && entropy < 0.45 && !oppBlundered;
+    const piecesLeft = chess
+      .board()
+      .flat()
+      .filter((c) => c !== null).length;
 
     const sLeft = Math.max(1, secsLeft);
     const tTot = Math.max(60, totalSecs);
     const pressureMult = 0.14 + 0.86 / (1.0 + Math.exp(-(sLeft - 18) / 8.0));
     const tcScale = clamp((sLeft / tTot) ** 0.25, 0.45, 1.12) * (0.45 + 0.55 * pressureMult);
 
+    const factors: string[] = [];
     let rawSec = 1.2;
     let pacingTagVi = 'Tính biến';
     let isBlunderDoubleTake = false;
+    let isFastReflex = false;
+    let mouseUrgency = 1.16;
+
+    // Update opponent tempo EMA for social rhythm entrainment
+    if (oppThinkSec !== undefined && oppThinkSec >= 0.15) {
+      this.oppTempoEma = 0.72 * this.oppTempoEma + 0.28 * clamp(oppThinkSec, 0.25, 16.0);
+    }
+
+    // Check Out-of-Book Cognitive Cliff (first move leaving familiar opening book)
+    const isOutOfBookCliff =
+      this.wasInOpeningFlow &&
+      !this.didOutOfBookPause &&
+      !isBook &&
+      !isEarlyOpening &&
+      !isRecapture &&
+      !isEarlyCastle &&
+      mvNum >= 4 &&
+      mvNum <= 11;
+    if ((isBook || isEarlyOpening) && mvNum <= 7) {
+      this.wasInOpeningFlow = true;
+    } else if (mvNum > 7) {
+      this.wasInOpeningFlow = false;
+    }
 
     // 1. BLUNDER DOUBLE-TAKE ("Ơ kìa? Có bẫy không?" pause!)
-    // Real humans hesitate 1.3s-3.0s in disbelief when opponent hangs a big piece instead of snapping it in 0.2s like Stockfish!
-    if (oppBlundered && legalCount > 1 && sLeft >= 15) {
-      const shockMean = 1.75 * p.speedFactor * tcScale;
-      rawSec = this.sampleLogNorm(shockMean, 0.28);
-      rawSec = clamp(rawSec, 1.15, 3.4);
+    if (oppBlundered && legalCount > 1 && !isMateIn1 && sLeft >= 15) {
+      const shockMean = 1.78 * p.speedFactor * tcScale;
+      rawSec = clamp(this.sampleLogNorm(shockMean, 0.28), 1.1, 3.4);
       pacingTagVi = 'Ơ kìa? Kiểm tra bẫy';
       isBlunderDoubleTake = true;
+      mouseUrgency = 1.22;
+      factors.push('DoubleTake');
+    } else if (sLeft < 12) {
+      rawSec = this.sampleExGauss(0.28 * p.speedFactor);
+      pacingTagVi = 'Cạn giờ siêu tốc';
+      isFastReflex = true;
+      mouseUrgency = 1.72;
+      factors.push('TimeScramble');
     } else if (legalCount === 1) {
-      rawSec = this.sampleExGauss(0.45 * p.speedFactor);
-      pacingTagVi = 'Nước bắt buộc';
-    } else if (isBook && mvNum <= 6) {
-      rawSec = this.sampleExGauss(0.58 * p.speedFactor);
-      pacingTagVi = 'Khai cuộc quen tay';
-    } else if (isRecapture && top1Prob >= 0.65) {
-      rawSec = this.sampleExGauss(0.62 * p.speedFactor * tcScale);
-      pacingTagVi = 'Phản xạ ăn lại';
+      rawSec = this.sampleExGauss(0.3 * p.speedFactor);
+      pacingTagVi = 'Bắt buộc siêu nhanh';
+      isFastReflex = true;
+      mouseUrgency = 1.62;
+      factors.push('ForcedFast');
+    } else if (isMateIn1) {
+      rawSec = this.sampleExGauss(0.34 * p.speedFactor);
+      pacingTagVi = 'Chốt chiếu bí tức thì';
+      isFastReflex = true;
+      mouseUrgency = 1.68;
+      factors.push('Mate1Snap');
+    } else if (isEarlyOpening || (isBook && mvNum <= 6)) {
+      const opMean = (mvNum <= 2 ? 0.36 : 0.46) * p.speedFactor;
+      rawSec = this.sampleExGauss(opMean);
+      pacingTagVi = mvNum <= 2 ? 'Mở đầu quen tay' : 'Khai cuộc mượt';
+      isFastReflex = true;
+      mouseUrgency = mvNum <= 2 ? 1.56 : 1.44;
+      factors.push('FastOpening');
+    } else if ((isRecapture && top1Prob >= 0.62) || isEarlyCastle || isClearObvious) {
+      const obMean = (isRecapture ? 0.4 : 0.46) * p.speedFactor * clamp(tcScale ** 0.45, 0.55, 1.05);
+      rawSec = this.sampleExGauss(obMean);
+      pacingTagVi = isRecapture ? 'Phản xạ ăn lại' : isEarlyCastle ? 'Nhập thành nhanh' : 'Nước hiển nhiên';
+      isFastReflex = true;
+      mouseUrgency = isRecapture ? 1.54 : 1.42;
+      factors.push('ObviousReflex');
+    } else if (isOutOfBookCliff && sLeft >= 20) {
+      this.didOutOfBookPause = true;
+      this.wasInOpeningFlow = false;
+      const cliffMean = 2.05 * p.speedFactor * tcScale * clamp(0.75 + 0.38 * entropy, 0.75, 1.65);
+      rawSec = clamp(this.sampleLogNorm(cliffMean, 0.3), 1.2, 4.8);
+      pacingTagVi = 'Thoát sách khai cuộc';
+      mouseUrgency = 1.06;
+      factors.push('OutOfBookCliff');
     } else if (this.planChainLeft > 0 && !chess.inCheck() && entropy < 1.2) {
       this.planChainLeft--;
-      rawSec = this.sampleExGauss(0.82 * p.speedFactor * tcScale);
+      rawSec = this.sampleExGauss(0.76 * p.speedFactor * tcScale);
       pacingTagVi = 'Theo kế hoạch sẵn';
-    } else if (sLeft < 12) {
-      rawSec = this.sampleExGauss(0.32 * p.speedFactor);
-      pacingTagVi = 'Cạn giờ siêu tốc';
+      mouseUrgency = 1.3;
+      factors.push('PlanChain');
     } else {
       // System 2: Heavy-tailed lognormal driven by Shannon entropy & middlegame U-curve
       const phaseCurve = 0.72 + 1.12 * Math.exp(-((mvNum - p.peakMove) ** 2) / (2 * p.peakWidth * p.peakWidth));
       const entMult = clamp(0.52 + 0.72 * entropy, 0.55, 2.4);
-      const meanS2 = 1.38 * phaseCurve * entMult * tcScale * p.speedFactor * (1 - 0.1 * (this.emotion.tilt / 100));
+      const meanS2 = 1.38 * phaseCurve * entMult * tcScale * p.speedFactor;
       rawSec = this.sampleLogNorm(meanS2, p.sigmaS2);
       pacingTagVi = entropy >= 1.15 ? 'Cân nhắc nhiều nhánh' : 'Tính biến chiến thuật';
+      mouseUrgency = entropy >= 1.15 ? 1.06 : 1.18;
 
       if (entropy >= 1.15 && sLeft >= 35 && this.rng() < p.tankProb) {
         rawSec *= 1.35 + this.rng() * 0.75;
         this.planChainLeft = 1 + Math.floor(this.rng() * 3);
         pacingTagVi = 'Ngâm sâu bước ngoặt';
+        mouseUrgency = 1.02;
+        factors.push('DeepTank');
       }
     }
 
-    const blended = p.arMomentum * this.prevThinkSec + (1 - p.arMomentum) * rawSec;
-    const bounded = softBound(blended, sLeft < 10 ? 0.22 : 0.36, Math.min(9.5, Math.max(1.4, sLeft * 0.12)));
+    // 2. Wake-Up Latency (Attention Drift): scaled down on obvious/fast opening reflexes
+    if (oppThinkSec !== undefined && oppThinkSec >= 7.0 && sLeft >= 15) {
+      const wakeScale = isFastReflex ? 0.35 : 1.0;
+      const wakeSec = clamp((0.28 + (oppThinkSec - 7.0) * 0.045 + this.rng() * 0.34) * wakeScale, 0.1, 0.9);
+      rawSec += wakeSec;
+      factors.push(`WakeUp+${wakeSec.toFixed(1)}s`);
+    }
+
+    // 3. Opponent Tempo Entrainment (social mirroring of blitz vs slow opponents)
+    if (sLeft >= 15 && !isBlunderDoubleTake) {
+      if (this.oppTempoEma <= 1.25) {
+        rawSec *= 0.88 + this.rng() * 0.06;
+        mouseUrgency = clamp(mouseUrgency + 0.08, 0.9, 1.8);
+        factors.push('TempoFast');
+      } else if (this.oppTempoEma >= 5.2 && !isFastReflex) {
+        rawSec *= 1.08 + this.rng() * 0.09;
+        factors.push('TempoSlow');
+      }
+    }
+
+    // 4. Move-Geometry & Safety Verification costs (SKIP on Fast-Path opening/obvious reflexes!)
+    if (!isFastReflex && sLeft >= 15) {
+      const dist = squareDistance(chosen.move.from, chosen.move.to);
+      if (dist >= 4.2 && !isRecapture) {
+        rawSec += 0.16 + this.rng() * 0.24;
+        factors.push('ScanGeo');
+      }
+      if (chosen.san.includes('+') && !chosen.san.includes('#') && !isBook) {
+        rawSec += 0.12 + this.rng() * 0.22;
+        factors.push('CheckVerify');
+      }
+      if (piecesLeft <= 7 && chosen.myEval >= 4.5 && sLeft >= 18) {
+        rawSec += 0.26 + this.rng() * 0.38;
+        factors.push('AntiStalemate');
+      }
+    }
+
+    // 5. Emotion-Coupled Modulation (Tilt -> impulsive/faster; Smugness -> savoring on non-fast moves)
+    if (this.emotion.tilt >= 42) {
+      rawSec *= clamp(1.0 - (this.emotion.tilt - 35) * 0.0024, 0.84, 1.0);
+      mouseUrgency = clamp(mouseUrgency + 0.08, 0.9, 1.8);
+      factors.push('TiltRush');
+    } else if (this.emotion.smugness >= 70 && !isFastReflex && !isBook && sLeft >= 20) {
+      rawSec *= 1.06 + this.rng() * 0.08;
+      factors.push('SmugSavor');
+    }
+
+    // Fast-Path AR(1) bypass: prevent prior DeepTank from dragging down obvious recaptures / openings!
+    const arEff = isFastReflex ? 0.03 : p.arMomentum;
+    const blended = arEff * this.prevThinkSec + (1 - arEff) * rawSec;
+    const loJitter = (isFastReflex ? 0.15 : sLeft < 10 ? 0.2 : 0.32) + this.rng() * (isFastReflex ? 0.05 : 0.08);
+    const bounded = softBound(blended, loJitter, Math.min(10.5, Math.max(1.4, sLeft * 0.13)));
     this.prevThinkSec = bounded;
 
-    // Record simulated human seconds for the Anti-Detection histogram
     this.thinkHistorySec.push(Number(bounded.toFixed(2)));
     if (this.thinkHistorySec.length > 40) this.thinkHistorySec.shift();
+    this.lastDelayFactors = factors.slice(0, 4);
 
-    // Web interactive delay stays snappy (420ms..2900ms) while preserving relative timing shape
-    const interactiveMs = Math.round(clamp(bounded * 1000 * fastDemoScale, 420, 2900));
+    // Web interactive delay stays snappy (210ms on fast reflexes up to 2850ms on deep tanks)
+    const minInteractive = isFastReflex ? 210 : 380;
+    const interactiveMs = Math.round(clamp(bounded * 1000 * fastDemoScale, minInteractive, 2850));
     return {
       thinkMs: interactiveMs,
+      rawHumanSec: Number(bounded.toFixed(2)),
       pacingTagVi: `${pacingTagVi} · ${bounded.toFixed(1)}s`,
       isBlunderDoubleTake,
+      isFastReflex,
+      mouseUrgency: Number(clamp(mouseUrgency, 0.9, 1.8).toFixed(2)),
+      delayFactors: this.lastDelayFactors,
     };
   }
 
@@ -367,6 +526,8 @@ export class HumanMimicrySession {
     oppLastClassification: MoveClassification | null;
     secsLeft: number;
     totalSecs: number;
+    oppThinkSec?: number;
+    chatLang?: ChatLanguage;
     fastDemoScale?: number;
   }): CognitiveDecision | null {
     const {
@@ -376,6 +537,8 @@ export class HumanMimicrySession {
       oppLastClassification,
       secsLeft,
       totalSecs,
+      oppThinkSec,
+      chatLang = 'vi',
       fastDemoScale = 0.52,
     } = params;
 
@@ -433,8 +596,6 @@ export class HumanMimicrySession {
 
     // 2. Hybrid Human Policy + Humiliate Predator Scoring + Anti-Engine Signature Protection
     const eloNorm = clamp((this.persona.elo - 1100) / 1400, 0.05, 1.0);
-    // In calm positions, allow human-like micro-imperfection so ACPL isn't a suspicious 0.00!
-    // When opponent blunders (Predator Mode), sharpen ruthlessly!
     const calmInaccuracyBudget = oppBlundered
       ? 0.22
       : clamp(0.65 - eloNorm * 0.42 + (this.emotion.fatigue / 100) * 0.14, 0.14, 0.65);
@@ -470,10 +631,8 @@ export class HumanMimicrySession {
       if (c.leavesHanging && cpLoss > 0.25) logit -= 2.8;
       if (cpLoss > calmInaccuracyBudget && i > 0) logit -= 3.5;
 
-      // Apply Ruthless / Humiliate Predator bias
       logit += pred.crueltyScore * this.persona.crueltyBias;
 
-      // Persona attack/solid flavor
       if (c.move.captured || c.san.includes('+')) logit += this.persona.attackBias;
       if (c.move.flags.includes('k') || c.move.flags.includes('q')) logit += this.persona.solidBias;
 
@@ -489,7 +648,6 @@ export class HumanMimicrySession {
     const top1Prob = Math.max(...probs);
 
     if (!chosen) {
-      // Anti-Engine Streak Breaker: if calm & not blunder-punishing & last 5 moves were all exact #1, nudge #2 if within budget
       const tooRoboticStreak =
         !oppBlundered &&
         this.totalBotMoves >= 5 &&
@@ -502,7 +660,6 @@ export class HumanMimicrySession {
       if (tooRoboticStreak && this.rng() < 0.55) {
         chosen = cands[1];
       } else {
-        // Nucleus (top-p = 0.88) sampling
         const order = probs.map((pr, idx) => ({ pr, idx })).sort((a, b) => b.pr - a.pr);
         const nuc: { pr: number; idx: number }[] = [];
         let cum = 0;
@@ -531,7 +688,10 @@ export class HumanMimicrySession {
     isPredatorMode = chosenPred.predatorActive;
     disrespectLabel = chosenPred.disrespectLabel;
 
-    // Track anti-detection telemetry
+    // Candidate #2 hover target for realistic hesitation micro-behavior during longer thinks
+    const altCand = cands.find((c) => c.uci !== chosen!.uci && best.myEval - c.myEval <= 0.8) || null;
+    const altHoverUci = altCand ? altCand.uci : null;
+
     this.totalBotMoves++;
     if (chosen.uci === best.uci) this.top1Matches++;
     this.cpLossHistory.push(Math.max(0, Number(((best.myEval - chosen.myEval) * 100).toFixed(0))));
@@ -546,6 +706,7 @@ export class HumanMimicrySession {
       totalSecs,
       isBook: isBookMove,
       oppBlundered,
+      oppThinkSec,
       fastDemoScale,
     });
 
@@ -557,6 +718,10 @@ export class HumanMimicrySession {
       moveNumber: mvNum,
       usedIds: this.usedTauntIds,
       lastTauntMoveNumber: this.lastTauntMove,
+      lang: chatLang,
+      oppThinkSec,
+      secsLeft,
+      pacingState: this.chatPacing,
       rng: this.rng,
     });
 
@@ -568,11 +733,16 @@ export class HumanMimicrySession {
     return {
       candidate: chosen,
       thinkMs: timing.thinkMs,
+      rawHumanSec: timing.rawHumanSec,
       pacingTagVi: timing.pacingTagVi,
+      delayFactors: timing.delayFactors,
       isBlunderDoubleTake: timing.isBlunderDoubleTake,
+      isFastReflex: timing.isFastReflex,
+      mouseUrgency: timing.mouseUrgency,
       isBookMove,
       isPredatorMode,
       disrespectLabel,
+      altHoverUci,
       entropy,
       taunt,
       emotion: { ...this.emotion },
@@ -591,19 +761,16 @@ export class HumanMimicrySession {
       };
     }
 
-    // 1. Think-time standard deviation & coefficient of variation (humans have CV ~ 0.45..1.10; bots have CV < 0.15)
     const times = this.thinkHistorySec;
     const meanT = times.reduce((a, b) => a + b, 0) / times.length;
     const varT = times.reduce((a, b) => a + (b - meanT) ** 2, 0) / times.length;
     const cvT = Math.sqrt(varT) / Math.max(0.1, meanT);
     const timingRealism = Math.round(clamp(72 + Math.min(1, cvT / 0.55) * 26, 58, 99));
 
-    // 2. Top-1 engine agreement (real 1800-2300 humans match Stockfish top-1 around 48-74%; 98% looks robotic)
     const t1Rate = this.top1Matches / Math.max(1, this.totalBotMoves);
     const distFromIdeal = Math.abs(t1Rate - 0.64);
     const moveNaturalness = Math.round(clamp(98 - distFromIdeal * 55, 65, 99));
 
-    // 3. ACPL variance
     const avgCpLoss = this.cpLossHistory.reduce((a, b) => a + b, 0) / Math.max(1, this.cpLossHistory.length);
     const acplVariance = Math.round(clamp(97 - Math.abs(avgCpLoss - 18) * 0.45, 68, 98));
 
@@ -626,3 +793,76 @@ export class HumanMimicrySession {
     };
   }
 }
+
+export interface SafePremoveResult {
+  from: string;
+  to: string;
+  uci: string;
+  reason: 'RecaptureAutoCancel' | 'UltraLowClockSafe' | 'UltraLowClockDefended';
+}
+
+/**
+ * GM-style Safe Premove filter during low-clock time scramble (<= 10s):
+ *  1. RecaptureAutoCancel (<= 10s): Opponent's predicted move captures our piece on square S,
+ *     and our reply recaptures on S. If opponent doesn't play it, our own piece stays on S so
+ *     Chess.com/Lichess auto-cancels the premove with 0% blunder risk.
+ *  2. UltraLowClockSafe (<= 6s): Safe King/Pawn move or defended piece move onto an unattacked square.
+ */
+export function selectSafePremove(
+  fen: string,
+  predictedOppUci: string | null | undefined,
+  myReplyUci: string | null | undefined,
+  secsLeft: number
+): SafePremoveResult | null {
+  if (secsLeft > 10.0 || !predictedOppUci || !myReplyUci) return null;
+  if (predictedOppUci.length < 4 || myReplyUci.length < 4) return null;
+  if (myReplyUci.length > 4) return null; // Never premove promotion blindly
+
+  const board = new Chess(fen);
+  const them = board.turn();
+  const us = them === 'w' ? 'b' : 'w';
+
+  const oppFrom = predictedOppUci.slice(0, 2);
+  const oppTo = predictedOppUci.slice(2, 4);
+  const oppPromo = predictedOppUci.length > 4 ? predictedOppUci[4] : undefined;
+
+  const oppLegal = board
+    .moves({ verbose: true })
+    .find((m) => m.from === oppFrom && m.to === oppTo && (!oppPromo || m.promotion === oppPromo));
+  if (!oppLegal) return null;
+
+  const victimBefore = board.get(oppTo as Parameters<Chess['get']>[0]);
+
+  const bAfter = new Chess(fen);
+  bAfter.move({ from: oppFrom, to: oppTo, promotion: oppPromo });
+  if (bAfter.isGameOver()) return null;
+
+  const myFrom = myReplyUci.slice(0, 2);
+  const myTo = myReplyUci.slice(2, 4);
+  const myLegal = bAfter.moves({ verbose: true }).find((m) => m.from === myFrom && m.to === myTo);
+  if (!myLegal) return null;
+
+  // Case 1: Zero-Risk Auto-Cancel Recapture Premove
+  if (victimBefore && victimBefore.color === us && myTo === oppTo) {
+    return { from: myFrom, to: myTo, uci: `${myFrom}${myTo}`, reason: 'RecaptureAutoCancel' };
+  }
+
+  // Case 2: Ultra-Low-Clock Safe Premove (<= 6s)
+  if (secsLeft <= 6.0) {
+    const mover = board.get(myFrom as Parameters<Chess['get']>[0]);
+    if (!mover || mover.color !== us || myFrom === oppTo) return null;
+    const sqTarget = myTo as Parameters<Chess['isAttacked']>[0];
+    if (board.isAttacked(sqTarget, them) || bAfter.isAttacked(sqTarget, them)) {
+      return null;
+    }
+    if (mover.type === 'k' || mover.type === 'p') {
+      return { from: myFrom, to: myTo, uci: `${myFrom}${myTo}`, reason: 'UltraLowClockSafe' };
+    }
+    if (board.isAttacked(sqTarget, us)) {
+      return { from: myFrom, to: myTo, uci: `${myFrom}${myTo}`, reason: 'UltraLowClockDefended' };
+    }
+  }
+
+  return null;
+}
+

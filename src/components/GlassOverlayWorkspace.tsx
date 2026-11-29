@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Color, PieceSymbol, Square } from 'chess.js';
 import { PositionAnalysis, MoveClassification } from '../engine/chessCore';
-import { HumiliationLevel } from '../engine/humiliationEngine';
+import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
 import {
   AdaptiveMemoryData,
@@ -21,15 +21,25 @@ import {
   FileText,
   Flame,
   Lock,
+  MessageSquare,
   Pause,
   Play,
   RefreshCw,
+  ScanSearch,
+  Send,
   Trash2,
   Unlock,
   Zap,
 } from 'lucide-react';
 
 export type OverlayPreset = 'HUMAN' | 'HUMILIATE' | 'BOT';
+export type ChatBoxLockStatus = 'idle' | 'scanning' | 'locked';
+
+export interface LiveTypingState {
+  text: string;
+  isTypo: boolean;
+  wpm: number;
+}
 
 export interface AutoClickVisualState {
   active: boolean;
@@ -47,6 +57,7 @@ interface GlassOverlayWorkspaceProps {
   isPlayerTurn: boolean;
   isBotThinking: boolean;
   thinkingLabel: string;
+  delayFactors: string[];
   lastMove: { from: Square; to: Square } | null;
   lastMoveBadge: { square: Square; classification: MoveClassification } | null;
   evalWhite: number;
@@ -66,6 +77,15 @@ interface GlassOverlayWorkspaceProps {
   autoClickEnabled: boolean;
   onToggleAutoClick: () => void;
   autoClickVisual: AutoClickVisualState;
+  autoChatEnabled: boolean;
+  onToggleAutoChat: () => void;
+  chatLang: ChatLanguage;
+  onChangeChatLang: (lang: ChatLanguage) => void;
+  chatBoxStatus: ChatBoxLockStatus;
+  chatBoxMethod: string;
+  onLocateChatBox: () => void;
+  onQuickTaunt: () => void;
+  liveTypingState: LiveTypingState | null;
   onSyncBoard: () => void;
   onPlayerMove: (from: Square, to: Square, promotion?: PieceSymbol) => void;
   moveHistory: MoveRecord[];
@@ -86,6 +106,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   isPlayerTurn,
   isBotThinking,
   thinkingLabel,
+  delayFactors,
   lastMove,
   lastMoveBadge,
   evalWhite,
@@ -105,6 +126,15 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   autoClickEnabled,
   onToggleAutoClick,
   autoClickVisual,
+  autoChatEnabled,
+  onToggleAutoChat,
+  chatLang,
+  onChangeChatLang,
+  chatBoxStatus,
+  chatBoxMethod,
+  onLocateChatBox,
+  onQuickTaunt,
+  liveTypingState,
   onSyncBoard,
   onPlayerMove,
   moveHistory,
@@ -176,7 +206,6 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
     window.setTimeout(() => setCopiedKey(null), 1800);
   };
 
-  // Compute perspective eval for GlassFrame eval chip
   const myEvalPersp = playerColor === 'w' ? evalWhite : -evalWhite;
   const evalChipClass =
     myEvalPersp >= 0.45
@@ -190,21 +219,23 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
       ? `${mate > 0 ? '+' : '-'}M${Math.abs(mate)}`
       : `${evalWhite >= 0 ? '+' : ''}${evalWhite.toFixed(2)}`;
 
-  const latestBotTaunt = [...chatMessages].reverse().find((m) => m.sender === 'bot');
+  const botTaunts = useMemo(() => chatMessages.filter((m) => m.sender === 'bot'), [chatMessages]);
+  const latestBotTaunt = botTaunts[botTaunts.length - 1];
   const topCand = analysis?.candidates[0] || null;
   const statusHeadline = autoClickVisual.active
     ? autoClickVisual.statusText
-    : isBotThinking
-      ? `${persona.name}: ${thinkingLabel}`
-      : latestBotTaunt && moveHistory.length > 0 && moveHistory[moveHistory.length - 1].color !== playerColor
-        ? `${persona.name}: "${latestBotTaunt.text}"`
-        : topCand
-          ? `Gợi ý #1: ${topCand.san}${topCand.motifs[0] ? ` · ${topCand.motifs[0].labelVi}` : ''} (PV: ${topCand.pv.slice(0, 3).join(' ')})`
-          : 'Bấm [Snap 8×8] → [Sync] hoặc bật [Auto] để tự đi quân.';
+    : liveTypingState
+      ? `Đang gõ vào ô chat (${liveTypingState.wpm} WPM): "${liveTypingState.text}"`
+      : isBotThinking
+        ? `${persona.name}: ${thinkingLabel}`
+        : latestBotTaunt && moveHistory.length > 0 && moveHistory[moveHistory.length - 1].color !== playerColor
+          ? `${persona.name}: "${latestBotTaunt.text}"`
+          : topCand
+            ? `Gợi ý #1: ${topCand.san}${topCand.motifs[0] ? ` · ${topCand.motifs[0].labelVi}` : ''} (PV: ${topCand.pv.slice(0, 3).join(' ')})`
+            : 'Bấm [Tìm ô chat] → [Sync] hoặc bật [Auto] để tự đi quân.';
 
   const overlaySvg = (
     <>
-      {/* 8x8 Auto-Snap Calibration Grid Overlay */}
       {showSnapGrid && (
         <svg viewBox="0 0 800 800" className="pointer-events-none absolute inset-0 w-full h-full z-30">
           <rect
@@ -225,7 +256,6 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
         </svg>
       )}
 
-      {/* Live SigmaDrift / WindMouse Auto-Click Cursor & Trajectory Overlay */}
       {autoClickVisual.active && autoClickVisual.cursor && (
         <svg
           viewBox="0 0 800 800"
@@ -256,7 +286,6 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             />
           )}
 
-          {/* Crisp pointer cursor */}
           <g transform={`translate(${autoClickVisual.cursor.x.toFixed(1)}, ${autoClickVisual.cursor.y.toFixed(1)})`}>
             <path
               d="M0,0 L0,38 L10,28 L18,44 L24,41 L16,25 L30,25 Z"
@@ -276,23 +305,22 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
       className="flex-1 w-full max-w-[1360px] mx-auto px-3 sm:px-5 py-4 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-5"
       data-testid="glass-overlay-workspace"
     >
-      {/* LEFT / CENTER: GLASS FRAME WINDOW (Faithful & Upgraded Original UI) */}
+      {/* LEFT / CENTER: GLASS FRAME WINDOW */}
       <section
         className={`w-full max-w-[646px] rounded-2xl bg-[#101521] border transition-colors shadow-[0_24px_65px_rgba(0,0,0,0.65)] overflow-hidden ${
           frameLocked ? 'border-[#C89B54]/70' : 'border-[#38BDF8]/35'
         }`}
       >
-        {/* TopBarContainer (Tầng 1 + Tầng 2 exact layout from GlassFrameWindow) */}
         <div className="bg-[#0D121D] border-b border-[#EDEAE4]/10 p-2.5 sm:p-3 space-y-2">
           {/* Tầng 1: Compact Pro Toolbar */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               onClick={onSyncBoard}
               title="Đồng bộ bàn cờ / Bắt đầu ván mới (Alt+3)"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#059669] hover:bg-[#10B981] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2 h-7 rounded-lg bg-[#059669] hover:bg-[#10B981] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
             >
-              <Zap className="w-3.5 h-3.5" />
+              <Zap className="w-3 h-3" />
               <span>Sync</span>
             </button>
 
@@ -300,7 +328,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               aria-label="Chọn chế độ Engine hoặc Nhân cách"
               value={overlayPreset}
               onChange={(e) => onChangeOverlayPreset(e.target.value as OverlayPreset)}
-              className="h-7 px-2 rounded-lg bg-[#1A2233] border border-[#6366F1]/50 text-[#E0E7FF] text-xs font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+              className="h-7 px-1.5 rounded-lg bg-[#1A2233] border border-[#6366F1]/50 text-[#E0E7FF] text-[11px] font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C89B54]"
             >
               <option value="HUMILIATE">Humiliate 2300</option>
               <option value="HUMAN">Human 2300</option>
@@ -311,7 +339,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               aria-label="Chọn thời gian ván cờ"
               value={timeControlMins}
               onChange={(e) => onChangeTimeControlMins(Number(e.target.value))}
-              className="h-7 px-2 rounded-lg bg-[#112A2E] border border-[#2DD4BF]/45 text-[#99F6E4] text-xs font-mono-num font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+              className="h-7 px-1.5 rounded-lg bg-[#112A2E] border border-[#2DD4BF]/45 text-[#99F6E4] text-[11px] font-mono-num font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C89B54]"
             >
               <option value={3}>3p</option>
               <option value={5}>5p</option>
@@ -324,14 +352,46 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               data-testid="toggle-autoclick-btn"
               onClick={onToggleAutoClick}
               title="Bật/Tắt tự động đi quân SigmaDrift (Alt+1)"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
                 autoClickEnabled
                   ? 'bg-[#6D28D9] border-[#C4B5FD] text-white'
                   : 'bg-[#1A2233] hover:bg-[#253047] border-[#EDEAE4]/15 text-[#E2E8F0]'
               }`}
             >
-              {autoClickEnabled ? <Flame className="w-3.5 h-3.5 text-[#FDE68A]" /> : <Bot className="w-3.5 h-3.5 text-[#94A3B8]" />}
+              {autoClickEnabled ? <Flame className="w-3 h-3 text-[#FDE68A]" /> : <Bot className="w-3 h-3 text-[#94A3B8]" />}
               <span>{autoClickEnabled ? 'Auto ON' : 'Auto'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-autochat-btn"
+              onClick={onToggleAutoChat}
+              title="Bật/Tắt tự động gõ chat trêu đối thủ (Alt+6)"
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                autoChatEnabled
+                  ? 'bg-[#991B1B] border-[#FCA5A5]/70 text-[#FEF2F2]'
+                  : 'bg-[#1A2233] hover:bg-[#253047] border-[#EDEAE4]/15 text-[#94A3B8]'
+              }`}
+            >
+              <MessageSquare className="w-3 h-3" />
+              <span>{autoChatEnabled ? 'Chat ON' : 'Chat'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="locate-chatbox-btn"
+              onClick={onLocateChatBox}
+              title="Tự tìm ô chat 4 tầng: HWND -> UIA -> Tab Chat -> OpenCV (Alt+7)"
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                chatBoxStatus === 'locked'
+                  ? 'bg-[#0C3128] border-[#10B981]/60 text-[#6EE7B7]'
+                  : chatBoxStatus === 'scanning'
+                    ? 'bg-[#0C2942] border-[#38BDF8] text-[#BAE6FD]'
+                    : 'bg-[#141D2E] hover:bg-[#1E2E47] border-[#38BDF8]/40 text-[#BAE6FD]'
+              }`}
+            >
+              <ScanSearch className="w-3 h-3" />
+              <span>{chatBoxStatus === 'scanning' ? 'Quét...' : chatBoxStatus === 'locked' ? 'Khóa chat' : 'Tìm chat'}</span>
             </button>
 
             <button
@@ -354,13 +414,13 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               onClick={() => setDrawerOpen((o) => !o)}
               title="Mở / Đóng Bảng Điều Khiển 3 Tab (Live / PGN / Tự học)"
               aria-label="Mở hoặc đóng bảng điều khiển"
-              className={`inline-flex items-center gap-1 px-2.5 h-7 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                 drawerOpen
                   ? 'bg-[#0284C7] border-[#7DD3FC] text-white'
                   : 'bg-[#1A2233] hover:bg-[#253047] border-[#EDEAE4]/15 text-[#E2E8F0]'
               }`}
             >
-              <BarChart3 className="w-3.5 h-3.5" />
+              <BarChart3 className="w-3 h-3" />
               <span>Bảng</span>
             </button>
 
@@ -385,7 +445,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </button>
           </div>
 
-          {/* Tầng 2: Dual HUD Status Bar (Left: Status/PV/Taunt | Right: Threat + Eval/Clock) */}
+          {/* Tầng 2: Dual HUD Status Bar */}
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
             <div className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#090D16] border border-[#38BDF8]/22 text-xs font-medium text-[#BAE6FD] truncate">
               {statusHeadline}
@@ -423,23 +483,23 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
         </div>
 
         {/* Bottom Glass Frame Strip */}
-        <div className="px-3 py-1.5 bg-[#0D121D] border-t border-[#EDEAE4]/8 flex items-center justify-between text-[11px] text-[#8E99AD]">
+        <div className="px-3 py-1.5 bg-[#0D121D] border-t border-[#EDEAE4]/8 flex items-center justify-between text-[11px] text-[#8E99AD] gap-2">
           <span className="truncate">
-            Khung 8×8 · {overlayPreset === 'HUMILIATE' ? `Humiliate (${humiliationLevel})` : overlayPreset} · Auto-Click SigmaDrift {autoClickEnabled ? 'Đang chạy' : 'Tắt'}
+            Inertia v3.4 · {delayFactors.length > 0 ? delayFactors.join(' + ') : 'Retry + Premove ≤10s'}
           </span>
-          <span className="font-mono-num text-[#C89B54] shrink-0 ml-2">
-            Alt+1 Auto · Alt+3 Sync
+          <span className="font-mono-num text-[#C89B54] shrink-0">
+            Alt+1 Auto · Alt+6 Chat · Alt+7 Tìm ô · Alt+8 Trêu
           </span>
         </div>
       </section>
 
-      {/* RIGHT: SLIDE-OUT LOG DRAWER WINDOW ("BẢNG ĐIỀU KHIỂN & PHÂN TÍCH" — 3 TABS) */}
+      {/* RIGHT: SLIDE-OUT LOG DRAWER WINDOW */}
       {drawerOpen && (
         <aside
           data-testid="log-drawer-window"
-          className="w-full lg:w-[450px] xl:w-[470px] shrink-0 rounded-2xl bg-[#0F1420] border border-[#38BDF8]/30 shadow-[0_20px_55px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden h-[640px] lg:h-[718px]"
+          className="w-full lg:w-[450px] xl:w-[470px] shrink-0 rounded-2xl bg-[#0F1420] border border-[#38BDF8]/30 shadow-[0_20px_55px_rgba(0,0,0,0.6)] flex flex-col overflow-hidden h-[660px] lg:h-[726px]"
         >
-          {/* Drawer Header (Exact controls from LogDrawerWindow) */}
+          {/* Drawer Header */}
           <div className="px-3.5 py-2.5 border-b border-[#EDEAE4]/10 bg-[#0B101A] flex items-center justify-between gap-2">
             <h2 className="text-xs font-extrabold tracking-wide text-[#38BDF8] uppercase truncate">
               Bảng Điều Khiển &amp; Phân Tích
@@ -485,7 +545,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* 3-Tab Switcher (Live / PGN / Tự học) */}
+          {/* 3-Tab Switcher */}
           <div className="px-3 pt-2.5 pb-2 border-b border-[#EDEAE4]/8 bg-[#0D121D] flex items-center gap-1.5" role="tablist">
             <button
               type="button"
@@ -536,29 +596,123 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </button>
           </div>
 
-          {/* TAB 1: LIVE DIAGNOSTICS + ASCII CAMERA VS FEN + LOGS */}
+          {/* TAB 1: LIVE DIAGNOSTICS + SIMULATED OPPONENT CHAT BOX + ASCII + LOGS */}
           {drawerTab === 'live' && (
-            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2 overflow-hidden">
               {/* Metrics Strip */}
-              <div className="rounded-lg bg-[#0B1220] border border-[#38BDF8]/25 px-3 py-2 font-mono-num text-[11px] text-[#7DD3FC] leading-relaxed shrink-0">
+              <div className="rounded-lg bg-[#0B1220] border border-[#38BDF8]/25 px-3 py-1.5 font-mono-num text-[11px] text-[#7DD3FC] leading-relaxed shrink-0">
                 <div>
-                  FPS: 60 · Preset: {overlayPreset} · Auto-Click: {autoClickEnabled ? 'BẬT (SigmaDrift)' : 'TẮT'}
+                  Turing: <strong className="text-[#6EE7B7]">{audit.overallScore}%</strong> · Tâm lý: {emotion.moodLabelVi}
                 </div>
-                <div className="text-[#A7F3D0]">
-                  Turing: {audit.overallScore}% ({audit.antiDetectionGrade}) · Tâm lý: {emotion.moodLabelVi}
+                <div className="text-[#CBD5E1] truncate">
+                  Delay: {delayFactors.length > 0 ? delayFactors.join(' · ') : 'Ex-Gauss + OutOfBookCliff + WakeUp'}
+                </div>
+              </div>
+
+              {/* Simulated Opponent Chat Box (Auto-Find Target + Realistic Human Typing Animator) */}
+              <div
+                data-testid="simulated-chat-box"
+                className={`rounded-lg border p-2.5 space-y-2 shrink-0 transition-all ${
+                  chatBoxStatus === 'scanning'
+                    ? 'bg-[#0B1A2A] border-[#38BDF8] shadow-[0_0_0_2px_rgba(56,189,248,0.28)]'
+                    : chatBoxStatus === 'locked'
+                      ? 'bg-[#0B161B] border-[#10B981]/55'
+                      : 'bg-[#090D16] border-[#EDEAE4]/12'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-bold text-[#E2E8F0] flex items-center gap-1.5 min-w-0">
+                    <span className="truncate">Ô Chat Đối Thủ</span>
+                    <span
+                      data-testid="chatbox-lock-badge"
+                      className={`font-mono-num text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                        chatBoxStatus === 'locked'
+                          ? 'bg-[#092920] text-[#6EE7B7]'
+                          : chatBoxStatus === 'scanning'
+                            ? 'bg-[#0C2942] text-[#7DD3FC]'
+                            : 'bg-[#1E2534] text-[#94A3B8]'
+                      }`}
+                    >
+                      {chatBoxStatus === 'locked'
+                        ? `Khóa ${chatBoxMethod}`
+                        : chatBoxStatus === 'scanning'
+                          ? 'Đang quét 4 tầng...'
+                          : 'Chưa khóa'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <select
+                      aria-label="Ngôn ngữ cà khịa"
+                      data-testid="overlay-chat-lang-select"
+                      value={chatLang}
+                      onChange={(e) => onChangeChatLang(e.target.value as ChatLanguage)}
+                      className="h-6 px-1.5 rounded bg-[#151D2C] border border-[#EDEAE4]/14 text-[10.5px] font-semibold text-[#E6C384] cursor-pointer"
+                    >
+                      <option value="en">EN Gen-Z</option>
+                      <option value="vi">VN</option>
+                      <option value="mix">Mix</option>
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="quick-taunt-btn"
+                      onClick={onQuickTaunt}
+                      title="Gửi câu trêu nhanh vào ô chat (Alt+8)"
+                      className="inline-flex items-center gap-1 px-2 h-6 rounded bg-[#7F1D1D] hover:bg-[#991B1B] text-[10.5px] font-bold text-[#FEF2F2] cursor-pointer whitespace-nowrap"
+                    >
+                      <Send className="w-2.5 h-2.5" />
+                      <span>Trêu</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Recent 2 sent chat lines */}
+                {botTaunts.length > 0 && (
+                  <div className="space-y-1 max-h-14 overflow-y-auto text-[11px]" data-testid="overlay-chat-feed">
+                    {botTaunts.slice(-2).map((m) => (
+                      <div key={m.id} className="text-[#FDE2E2] truncate">
+                        <span className="text-[#C89B54] font-semibold">{persona.handle}:</span> {m.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Live simulated input box */}
+                <div
+                  data-testid="simulated-chat-input"
+                  className={`h-7 px-2.5 rounded-md border flex items-center justify-between text-xs font-mono-num ${
+                    liveTypingState
+                      ? liveTypingState.isTypo
+                        ? 'bg-[#251317] border-[#F59E0B] text-[#FDE68A]'
+                        : 'bg-[#0F1724] border-[#C89B54]/70 text-[#F8FAFC]'
+                      : 'bg-[#070A12] border-[#EDEAE4]/10 text-[#64748B]'
+                  }`}
+                >
+                  <span className="truncate">
+                    {liveTypingState
+                      ? `${liveTypingState.text}▍`
+                      : chatBoxStatus === 'locked'
+                        ? 'Send a message... (Sẵn sàng tự gõ WPM + sửa typo)'
+                        : 'Bấm [Tìm ô chat] (Alt+7) để khóa ô nhập tin nhắn...'}
+                  </span>
+                  {liveTypingState && (
+                    <span className="text-[10px] text-[#C89B54] shrink-0 ml-2">
+                      {liveTypingState.isTypo ? 'Sửa typo ⌫' : `${liveTypingState.wpm} WPM`}
+                    </span>
+                  )}
                 </div>
               </div>
 
               {/* Side-by-Side ASCII Camera Vision vs Internal FEN */}
               <pre
                 data-testid="ascii-vision-board"
-                className="rounded-lg bg-[#070A12] border border-[#94A3B8]/18 px-3 py-2 font-mono-num text-[10.5px] leading-[1.35] text-[#94A3B8] overflow-x-auto shrink-0"
+                className="rounded-lg bg-[#070A12] border border-[#94A3B8]/18 px-3 py-1.5 font-mono-num text-[10px] leading-[1.3] text-[#94A3B8] overflow-x-auto shrink-0"
               >
                 {asciiBoard}
               </pre>
 
               {/* Live Console Log */}
-              <div className="flex-1 min-h-0 rounded-lg bg-[#070A12] border border-[#94A3B8]/18 p-2.5 overflow-y-auto font-mono-num text-[11px] text-[#CBD5E1] space-y-1">
+              <div className="flex-1 min-h-0 rounded-lg bg-[#070A12] border border-[#94A3B8]/18 p-2 overflow-y-auto font-mono-num text-[11px] text-[#CBD5E1] space-y-1">
                 {displayedLogs.length === 0 ? (
                   <div className="text-[#64748B]">[SYSTEM] Đang chờ nước đi hoặc kích hoạt Auto-Click...</div>
                 ) : (
@@ -566,7 +720,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                     <div
                       key={idx}
                       className={
-                        line.includes('[HUMILIATE]')
+                        line.includes('[HUMILIATE]') || line.includes('[CHAT]')
                           ? 'text-[#FCA5A5]'
                           : line.includes('[AUTOCLICK]')
                             ? 'text-[#C4B5FD]'
@@ -594,22 +748,20 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                 {pgn || 'Biên bản PGN ván đấu hiện tại sẽ tự cập nhật tại đây...'}
               </div>
 
-              {chatMessages.filter((m) => m.sender === 'bot').length > 0 && (
+              {botTaunts.length > 0 && (
                 <div className="rounded-lg bg-[#1C1015] border border-[#DC2626]/35 p-2.5 max-h-36 overflow-y-auto space-y-1.5">
                   <div className="text-[11px] font-bold text-[#FCA5A5]">Lịch sử sỉ nhục ván này:</div>
-                  {chatMessages
-                    .filter((m) => m.sender === 'bot')
-                    .map((m) => (
-                      <div key={m.id} className="text-xs text-[#FDE2E2]">
-                        <span className="font-mono-num text-[#C89B54]">[Nước {m.moveNum}]</span> {m.text}
-                      </div>
-                    ))}
+                  {botTaunts.map((m) => (
+                    <div key={m.id} className="text-xs text-[#FDE2E2]">
+                      <span className="font-mono-num text-[#C89B54]">[Nước {m.moveNum}]</span> {m.text}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
           )}
 
-          {/* TAB 3: BỘ NHỚ TỰ HỌC (memory.db) */}
+          {/* TAB 3: BỘ NHỚ TỰ HỌC */}
           {drawerTab === 'memory' && (
             <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
               <div className="flex items-center gap-2">

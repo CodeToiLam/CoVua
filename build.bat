@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title Dong Goi Chess Assistant v3 (Humiliate + Maia3-23M + Stockfish Universal)
+title Dong Goi Chess Assistant v3.1 (Phantom Icon + Humiliate + Maia3-23M + Stockfish Universal)
 
 cd /d "%~dp0"
 
 echo ======================================================================
-echo     DONG GOI CHESS ASSISTANT v3 (HUMILIATE + HUMAN MIMICRY .EXE)
+echo   DONG GOI CHESS ASSISTANT v3.1 (PHANTOM ICON + HUMAN DELAY + CHAT)
 echo ======================================================================
 echo.
 
@@ -48,9 +48,25 @@ if not exist "chess_assistant.py" (
 )
 
 if not exist "human_logic.py" (
-    echo [LOI] Khong tim thay human_logic.py v3.0!
+    echo [LOI] Khong tim thay human_logic.py v3.1!
     pause
     exit /b 1
+)
+
+:: 3. Tu dong tao file icon phantom_chess.ico da do phan giai (16..256px) neu chua co!
+if not exist "phantom_chess.ico" (
+    if exist "generate_phantom_icon.py" (
+        echo [ICON] Dang tao file icon phantom_chess.ico chuan Windows...
+        %PY_CMD% generate_phantom_icon.py phantom_chess.ico
+    )
+)
+
+set "ICON_ARGS="
+if exist "phantom_chess.ico" (
+    echo [OK] Da nap bieu tuong ung dung: phantom_chess.ico
+    set "ICON_ARGS=--icon "%~dp0phantom_chess.ico" --add-data "%~dp0phantom_chess.ico;.""
+) else (
+    echo [CANH BAO] Khong tim thay phantom_chess.ico - Hay de generate_phantom_icon.py chung thu muc!
 )
 
 %PY_CMD% -m PyInstaller --version >nul 2>nul
@@ -62,13 +78,14 @@ if %errorlevel% neq 0 (
 taskkill /F /IM "ChessAssistant.exe" >nul 2>nul
 
 echo.
-echo [DONG GOI] Dang bien dich ChessAssistant.exe (bao gom human_logic + local_upgrade_bridge)...
+echo [DONG GOI] Dang bien dich ChessAssistant.exe (Kem icon Phantom Chess + human_logic v3.1 + Auto-Chat)...
 %PY_CMD% -m PyInstaller ^
     --noconfirm ^
     --clean ^
     --onefile ^
     --windowed ^
     --name "ChessAssistant" ^
+    %ICON_ARGS% ^
     --distpath "." ^
     --workpath "build_tmp" ^
     --specpath "build_tmp" ^
@@ -83,6 +100,7 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (bao gom human_logic + local_u
     --hidden-import "numpy" ^
     --hidden-import "human_logic" ^
     --hidden-import "local_upgrade_bridge" ^
+    --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
     --exclude-module "torch" ^
     --exclude-module "torchvision" ^
@@ -102,9 +120,12 @@ if %errorlevel% neq 0 (
 )
 
 if exist "build_tmp" rmdir /s /q "build_tmp"
+:: Lam moi Icon Cache cua Windows Explorer de thay icon moi ngay lap tuc
+ie4uinit.exe -show >nul 2>nul
 echo.
 echo ======================================================================
-echo   [THANH CONG] Da tao ChessAssistant.exe (v3.0 Humiliate + Maia3-23M)
+echo   [THANH CONG] Da tao ChessAssistant.exe (v3.1 + Phantom Chess Icon!)
+echo   Meo: Neu Windows chua doi icon ngay, hay F5 hoac copy exe ra thu muc khac
 echo ======================================================================
 set /p RUN_NOW="Chay thu ChessAssistant.exe ngay bay gio? (Y/N): "
 if /i "%RUN_NOW%"=="Y" start "" "%~dp0ChessAssistant.exe"

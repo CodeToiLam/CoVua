@@ -195,37 +195,17 @@ def main():
         applied,
     )
 
-    # 9. Nang cap HumanAutoPlayer: them Overshoot nhe tren duong keo xa + Blunder Double-Take Hover truoc khi an quan treo
+    # 9. Nang cap HumanAutoPlayer len Ballistic Inertia v3.2 (Fitts's Law + Quan tinh bac 2 + 1ms High-Res Timer)
     src = apply_patch_once(
         src,
-        '        if not pts or pts[-1] != (int(tx), int(ty)):\n'
-        '            pts.append((int(tx), int(ty)))\n'
-        '        return pts',
-        '        if dist > 220.0 and cls._rng.random() < 0.42:\n'
-        '            _ov = cls._rng.uniform(4.0, 10.5)\n'
-        '            _ox = int(round(tx + ux * _ov + nx * cls._rng.gauss(0.0, 3.0)))\n'
-        '            _oy = int(round(ty + uy * _ov + ny * cls._rng.gauss(0.0, 3.0)))\n'
-        '            pts.append((_ox, _oy))\n'
-        '            for _k in range(1, 5):\n'
-        '                _f = _k / 4.0\n'
-        '                pts.append((int(round(_ox + (tx - _ox) * _f)), int(round(_oy + (ty - _oy) * _f))))\n'
-        '        if not pts or pts[-1] != (int(tx), int(ty)):\n'
-        '            pts.append((int(tx), int(ty)))\n'
-        '        return pts',
-        "Nang cap quy dao chuot SigmaDrift voi Overshoot & Micro-Correction",
-        applied,
-    )
-
-    src = apply_patch_once(
-        src,
-        '                                ok_mv = HumanAutoPlayer.execute_human_move(',
-        '                                if _phantom_bridge is not None and getattr(self.analyzer, "last_blunder_double_take", False):\n'
-        '                                    _phantom_bridge.execute_blunder_double_take_hover(\n'
-        '                                        HumanAutoPlayer, m, roi_now, self.flipped,\n'
-        '                                        lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported\n'
-        '                                    )\n'
-        '                                ok_mv = HumanAutoPlayer.execute_human_move(',
-        "Kich hoat pha re chuot Blunder Double-Take truoc khi an quan treo",
+        '    frame = GlassFrameWindow(canvas, log_drawer)\n    frame.show()',
+        '    if _phantom_bridge is not None and hasattr(_phantom_bridge, "install_ballistic_mouse_upgrade"):\n'
+        '        _phantom_bridge.install_ballistic_mouse_upgrade(HumanAutoPlayer)\n'
+        '    frame = GlassFrameWindow(canvas, log_drawer)\n'
+        '    if _phantom_bridge is not None and hasattr(_phantom_bridge, "apply_phantom_app_icon"):\n'
+        '        _phantom_bridge.apply_phantom_app_icon(app, frame, log_drawer)\n'
+        '    frame.show()',
+        "Kich hoat Ballistic Inertia v3.2 & gan bieu tuong Phantom Chess cho Taskbar + PyQt6",
         applied,
     )
 

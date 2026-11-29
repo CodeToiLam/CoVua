@@ -7,14 +7,22 @@ import {
   PIECE_VALUES,
   PositionAnalysis,
 } from './engine/chessCore';
-import { HumiliationLevel } from './engine/humiliationEngine';
-import { HumanMimicrySession } from './engine/humanMimicry';
+import {
+  buildHumanTypingPlan,
+  ChatLanguage,
+  generateQuickTaunt,
+  HumiliationLevel,
+  HumiliationTaunt,
+} from './engine/humiliationEngine';
+import { HumanMimicrySession, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
 import { TitleScreen, WorkspaceMode } from './components/TitleScreen';
 import { BoardArrow, ChessBoardView } from './components/ChessBoardView';
 import { ChatEntry, HumiliationPanel, MoveRecord } from './components/HumiliationPanel';
 import {
   AutoClickVisualState,
+  ChatBoxLockStatus,
   GlassOverlayWorkspace,
+  LiveTypingState,
   OverlayPreset,
 } from './components/GlassOverlayWorkspace';
 import { LocalExportModal } from './components/LocalExportModal';
@@ -23,7 +31,9 @@ import { PhantomCrestSvg } from './components/ChessPieces';
 import {
   AdaptiveMemoryData,
   clearAdaptiveMemory,
-  generateSigmaDriftPath,
+  estimateFittsDurationMs,
+  generateBallisticInertiaPath,
+  generateReleaseGlidePath,
   loadAdaptiveMemory,
   saveAdaptiveGame,
   squareToBoardXY,
@@ -81,6 +91,11 @@ export default function App() {
   const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>('HUMILIATE');
   const [timeControlMins, setTimeControlMins] = useState<number>(5);
   const [autoClickEnabled, setAutoClickEnabled] = useState<boolean>(false);
+  const [autoChatEnabled, setAutoChatEnabled] = useState<boolean>(true);
+  const [chatLang, setChatLang] = useState<ChatLanguage>('en');
+  const [chatBoxStatus, setChatBoxStatus] = useState<ChatBoxLockStatus>('idle');
+  const [chatBoxMethod, setChatBoxMethod] = useState<string>('UIA/DOM');
+  const [liveTypingState, setLiveTypingState] = useState<LiveTypingState | null>(null);
   const [autoClickVisual, setAutoClickVisual] = useState<AutoClickVisualState>({
     active: false,
     cursor: null,
@@ -89,7 +104,7 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess 2-in-1 đã sẵn sàng (Glass Overlay + SigmaDrift Auto-Click + Humiliate Engine).',
+    '[SYSTEM] Phantom Chess v3.4 sẵn sàng (Chuột Quán Tính + Retry Click-Click + Premove ≤10s + Chat Nhịp Người Thật).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
 
@@ -105,13 +120,17 @@ export default function App() {
   const timersRef = useRef<number[]>([]);
   const rafRef = useRef<number | null>(null);
   const lastCursorPosRef = useRef<{ x: number; y: number }>({ x: 400, y: 400 });
+  const lastCursorVelRef = useRef<{ vx: number; vy: number; ts: number }>({ vx: 0, vy: 0, ts: 0 });
   const autoClickBusyRef = useRef<boolean>(false);
   const turnTokenRef = useRef<number>(0);
+  const playerTurnStartRef = useRef<number>(Date.now());
 
   // Refs for reading fresh state inside async timeouts
   const gameStateRef = useRef<GameState>(gameState);
   const humiliationLevelRef = useRef<HumiliationLevel>(humiliationLevel);
   const overlayPresetRef = useRef<OverlayPreset>(overlayPreset);
+  const autoChatEnabledRef = useRef<boolean>(autoChatEnabled);
+  const chatLangRef = useRef<ChatLanguage>(chatLang);
   const playerColorRef = useRef<Color>(playerColor);
   const orientationRef = useRef<Color>(orientation);
   const botSecsRef = useRef<number>(INITIAL_CLOCK_SECS);
@@ -130,9 +149,12 @@ export default function App() {
   const [crueltyMeter, setCrueltyMeter] = useState<number>(24);
   const [isBotThinking, setIsBotThinking] = useState<boolean>(false);
   const [isBotTypingChat, setIsBotTypingChat] = useState<boolean>(false);
+  const [queuedPremove, setQueuedPremove] = useState<SafePremoveResult | null>(null);
+  const queuedPremoveRef = useRef<SafePremoveResult | null>(null);
   const [thinkingLabel, setThinkingLabel] = useState<string>('Sẵn sàng đối đầu');
   const [lastDecisionMeta, setLastDecisionMeta] = useState<{
     pacingTagVi: string;
+    delayFactors: string[];
     isBlunderDoubleTake: boolean;
     isPredatorMode: boolean;
     disrespectLabel: string | null;
@@ -170,6 +192,14 @@ export default function App() {
   }, [overlayPreset]);
 
   useEffect(() => {
+    autoChatEnabledRef.current = autoChatEnabled;
+  }, [autoChatEnabled]);
+
+  useEffect(() => {
+    chatLangRef.current = chatLang;
+  }, [chatLang]);
+
+  useEffect(() => {
     playerColorRef.current = playerColor;
   }, [playerColor]);
 
@@ -196,6 +226,10 @@ export default function App() {
   useEffect(() => {
     moveHistoryRef.current = moveHistory;
   }, [moveHistory]);
+
+  useEffect(() => {
+    queuedPremoveRef.current = queuedPremove;
+  }, [queuedPremove]);
 
   const cancelAutoClickAnim = useCallback(() => {
     if (rafRef.current !== null) {
@@ -228,6 +262,97 @@ export default function App() {
     timersRef.current.push(id);
     return id;
   }, []);
+
+  const handleLocateChatBox = useCallback(() => {
+    setChatBoxStatus('scanning');
+    appendOverlayLog('[CHAT] Bắt đầu tự tìm ô chat 4 tầng: HWND trình duyệt -> UIA Edit/Document -> Tab Chat -> OpenCV...');
+    scheduleTimer(() => {
+      setChatBoxStatus('locked');
+      setChatBoxMethod('UIA/DOM');
+      appendOverlayLog('[CHAT] Đã khóa chính xác ô nhập tin nhắn (UIA/DOM · tương thích Chess.com & Lichess).');
+    }, 320);
+  }, [appendOverlayLog, scheduleTimer]);
+
+  const animateAndSendTaunt = useCallback(
+    (taunt: HumiliationTaunt, moveNum: number, token: number) => {
+      if (!autoChatEnabledRef.current) return;
+      // Auto-lock chat box on first taunt if user hasn't scanned yet
+      setChatBoxStatus((prev) => (prev === 'idle' ? 'locked' : prev));
+      setChatBoxMethod('UIA/DOM');
+      setIsBotTypingChat(true);
+
+      const plan = buildHumanTypingPlan(taunt.text, taunt.wpm);
+      // Natural human beat after moving piece before reaching for chat box (680-1250ms)
+      let accMs = 680 + Math.round(Math.random() * 570);
+
+      for (const step of plan) {
+        const stepDelay = Math.max(18, Math.round(step.delayMs * 0.45));
+        accMs += stepDelay;
+        scheduleTimer(() => {
+          if (turnTokenRef.current !== token) return;
+          setLiveTypingState({
+            text: step.textSoFar,
+            isTypo: step.isTypo,
+            wpm: taunt.wpm,
+          });
+        }, accMs);
+      }
+
+      scheduleTimer(() => {
+        if (turnTokenRef.current !== token) return;
+        setLiveTypingState(null);
+        setIsBotTypingChat(false);
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `${taunt.id}-${Date.now()}`,
+            sender: 'bot',
+            text: taunt.text,
+            moveNum,
+            severity: taunt.severity,
+          },
+        ]);
+        appendOverlayLog(`[CHAT] Đã gõ (${taunt.wpm} WPM · UIA/DOM): "${taunt.text}"`);
+        soundFx.playTauntPing();
+
+        // Optional realistic 2-part burst followup message
+        if (taunt.followupText) {
+          const fuText = taunt.followupText;
+          const fuDelay = Math.min(1100, Math.max(550, Math.round((taunt.followupDelayMs || 900) * 0.7)));
+          scheduleTimer(() => {
+            if (turnTokenRef.current !== token || !autoChatEnabledRef.current) return;
+            setLiveTypingState({ text: fuText, isTypo: false, wpm: taunt.wpm + 6 });
+            scheduleTimer(() => {
+              if (turnTokenRef.current !== token) return;
+              setLiveTypingState(null);
+              setChatMessages((prev) => [
+                ...prev,
+                {
+                  id: `${taunt.id}-fu-${Date.now()}`,
+                  sender: 'bot',
+                  text: fuText,
+                  moveNum,
+                  severity: 'smirk',
+                },
+              ]);
+              appendOverlayLog(`[CHAT] Burst nối tiếp: "${fuText}"`);
+              soundFx.playTauntPing();
+            }, 340);
+          }, fuDelay);
+        }
+      }, accMs + 140);
+    },
+    [appendOverlayLog, scheduleTimer]
+  );
+
+  const handleQuickTaunt = useCallback(() => {
+    const token = turnTokenRef.current;
+    const mv = chessRef.current.moveNumber();
+    const taunt = generateQuickTaunt(humiliationLevelRef.current, chatLangRef.current);
+    setAutoChatEnabled(true);
+    autoChatEnabledRef.current = true;
+    animateAndSendTaunt(taunt, mv, token);
+  }, [animateAndSendTaunt]);
 
   const checkTerminalState = useCallback(
     (chess: Chess, pColor: Color): boolean => {
@@ -306,7 +431,7 @@ export default function App() {
   );
 
   const triggerBotTurn = useCallback(
-    (oppLastClassification: MoveClassification | null, token: number) => {
+    (oppLastClassification: MoveClassification | null, token: number, oppThinkSec?: number) => {
       const chess = chessRef.current;
       const pColor = playerColorRef.current;
       if (chess.isGameOver() || chess.turn() === pColor) return;
@@ -334,7 +459,9 @@ export default function App() {
           intensity: humiliationLevelRef.current,
           oppLastClassification,
           secsLeft: botSecsRef.current,
-          totalSecs: INITIAL_CLOCK_SECS,
+          totalSecs: timeControlMinsRef.current * 60,
+          oppThinkSec,
+          chatLang: chatLangRef.current,
           fastDemoScale: 0.45,
         });
 
@@ -403,10 +530,12 @@ export default function App() {
           setIsBotThinking(false);
           setLastDecisionMeta({
             pacingTagVi: decision.pacingTagVi,
+            delayFactors: decision.delayFactors,
             isBlunderDoubleTake: decision.isBlunderDoubleTake,
             isPredatorMode: decision.isPredatorMode,
             disrespectLabel: decision.disrespectLabel,
           });
+          playerTurnStartRef.current = Date.now();
 
           const recordedSec = mimicryRef.current.thinkHistorySec[mimicryRef.current.thinkHistorySec.length - 1];
           setMoveHistory((prev) => [
@@ -456,31 +585,14 @@ export default function App() {
             ]);
           }
 
-          // Human typing latency before sending Humiliation taunt
+          // Human typing animation (WPM + typo/backspace) into chat box
           if (decision.taunt) {
-            const tauntPayload = decision.taunt;
-            setIsBotTypingChat(true);
-            const delayMs = Math.min(1700, Math.max(450, Math.round(tauntPayload.typingDelayMs * 0.55)));
-            scheduleTimer(() => {
-              if (turnTokenRef.current !== token) return;
-              setIsBotTypingChat(false);
-              setChatMessages((prev) => [
-                ...prev,
-                {
-                  id: `${tauntPayload.id}-${Date.now()}`,
-                  sender: 'bot',
-                  text: tauntPayload.text,
-                  moveNum: mvNumBefore,
-                  severity: tauntPayload.severity,
-                },
-              ]);
-              appendOverlayLog(`[HUMILIATE] ${mimicryRef.current.persona.name}: "${tauntPayload.text}"`);
-              soundFx.playTauntPing();
-            }, delayMs);
+            animateAndSendTaunt(decision.taunt, mvNumBefore, token);
           }
 
+          const factorTxt = decision.delayFactors.length > 0 ? ` [${decision.delayFactors.join('+')}]` : '';
           appendOverlayLog(
-            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${decision.isPredatorMode ? ' [SĂN MỒI]' : ''}`
+            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${factorTxt}${decision.isPredatorMode ? ' [SĂN MỒI]' : ''}`
           );
 
           setSessionTick((t) => t + 1);
@@ -492,7 +604,7 @@ export default function App() {
         }, decision.thinkMs);
       }, 45);
     },
-    [appendOverlayLog, checkTerminalState, runAsyncAnalysis, scheduleTimer]
+    [animateAndSendTaunt, appendOverlayLog, checkTerminalState, runAsyncAnalysis, scheduleTimer]
   );
 
   const startNewGame = useCallback(
@@ -505,7 +617,7 @@ export default function App() {
       const elo = overrides?.elo ?? botElo;
       const pColor = overrides?.color ?? playerColor;
 
-      mimicryRef.current.reset(arch, elo);
+      mimicryRef.current.reset(arch, elo, humiliationLevelRef.current);
       const fresh = new Chess();
       chessRef.current = fresh;
       const startFen = fresh.fen();
@@ -520,8 +632,12 @@ export default function App() {
       setCrueltyMeter(22);
       setIsBotThinking(false);
       setIsBotTypingChat(false);
+      setQueuedPremove(null);
+      queuedPremoveRef.current = null;
+      setLiveTypingState(null);
       setThinkingLabel('Sẵn sàng đối đầu');
       setLastDecisionMeta(null);
+      playerTurnStartRef.current = Date.now();
       const startClockSecs = timeControlMinsRef.current * 60;
       setPlayerSecs(startClockSecs);
       setBotSecs(startClockSecs);
@@ -589,11 +705,12 @@ export default function App() {
     ]);
     setCrueltyMeter(68);
     setIsBotTypingChat(false);
+    setLiveTypingState(null);
     setGameState('playing');
     soundFx.playBlunderSting();
 
     scheduleTimer(() => {
-      triggerBotTurn(blunderClass, token);
+      triggerBotTurn(blunderClass, token, 8.6);
     }, 80);
   }, [clearPendingTimers, scheduleTimer, triggerBotTurn]);
 
@@ -690,8 +807,9 @@ export default function App() {
 
       if (checkTerminalState(chess, pColor)) return;
 
+      const oppThinkSec = Math.max(0.25, (Date.now() - playerTurnStartRef.current) / 1000);
       const token = turnTokenRef.current;
-      triggerBotTurn(playerClass, token);
+      triggerBotTurn(playerClass, token, oppThinkSec);
     },
     [checkTerminalState, isBotThinking, triggerBotTurn]
   );
@@ -764,6 +882,48 @@ export default function App() {
     });
   }, []);
 
+  // Smart Low-Clock Premove Queueing (<= 10s while opponent is thinking & Auto-Click is ON)
+  useEffect(() => {
+    if (!autoClickEnabled || gameState !== 'playing' || !isBotThinking || playerSecs > 10 || localExportOpen) {
+      return;
+    }
+    const chess = chessRef.current;
+    if (chess.isGameOver() || chess.turn() === playerColor) return;
+    if (queuedPremoveRef.current) return;
+
+    const currentFen = chess.fen();
+    const oppAnalysis =
+      analysisRef.current && analysisRef.current.fen === currentFen
+        ? analysisRef.current
+        : analyzePosition(currentFen, 1, 2);
+    const predOpp = oppAnalysis.candidates[0];
+    if (!predOpp) return;
+
+    const simAfterOpp = new Chess(currentFen);
+    try {
+      simAfterOpp.move({
+        from: predOpp.move.from,
+        to: predOpp.move.to,
+        promotion: predOpp.move.promotion,
+      });
+    } catch {
+      return;
+    }
+    if (simAfterOpp.isGameOver()) return;
+
+    const replyAnalysis = analyzePosition(simAfterOpp.fen(), 1, 2);
+    const bestReply = replyAnalysis.candidates[0];
+    if (!bestReply) return;
+
+    const safePm = selectSafePremove(currentFen, predOpp.uci, bestReply.uci, playerSecs);
+    if (safePm) {
+      setQueuedPremove(safePm);
+      appendOverlayLog(
+        `[PREMOVE] Cạn giờ (${playerSecs.toFixed(1)}s) -> Đặt sẵn premove an toàn ${safePm.uci} (${safePm.reason}).`
+      );
+    }
+  }, [appendOverlayLog, autoClickEnabled, fen, gameState, isBotThinking, localExportOpen, playerColor, playerSecs]);
+
   // Live SigmaDrift / WindMouse Auto-Click Executor (Runs automatically on player's turn when Auto is ON!)
   useEffect(() => {
     if (!autoClickEnabled || gameState !== 'playing' || isBotThinking || localExportOpen) {
@@ -772,6 +932,27 @@ export default function App() {
     const chess = chessRef.current;
     if (chess.isGameOver() || chess.turn() !== playerColor) return;
     if (autoClickBusyRef.current) return;
+
+    // Instant Premove Snap: if a safe premove was queued and is legal now, fire immediately (~45ms)!
+    const pm = queuedPremoveRef.current;
+    if (pm) {
+      setQueuedPremove(null);
+      queuedPremoveRef.current = null;
+      const isLegalNow = chess.moves({ verbose: true }).some((m) => m.from === pm.from && m.to === pm.to);
+      if (isLegalNow) {
+        autoClickBusyRef.current = true;
+        const tokenPm = turnTokenRef.current;
+        appendOverlayLog(`[PREMOVE] Khớp dự đoán -> Kích hoạt tức thì ${pm.uci} (0.0s trễ đồng hồ).`);
+        scheduleTimer(() => {
+          autoClickBusyRef.current = false;
+          if (turnTokenRef.current !== tokenPm || gameStateRef.current !== 'playing') return;
+          handlePlayerMove(pm.from as Square, pm.to as Square);
+        }, 45);
+        return;
+      } else {
+        appendOverlayLog(`[PREMOVE] Đối thủ đi biến khác -> Tự hủy premove ${pm.uci} an toàn.`);
+      }
+    }
 
     autoClickBusyRef.current = true;
     const token = turnTokenRef.current;
@@ -795,7 +976,10 @@ export default function App() {
 
       const preset = overlayPresetRef.current;
       let pickedMove = posAnalysis.candidates[0];
-      let thinkDelayMs = 480;
+      let thinkDelayMs = 340;
+      let mouseUrgency = 1.48;
+      let isFastReflex = true;
+      let pacingTag = 'Phản xạ nhanh';
 
       if (preset !== 'BOT') {
         const dec = assistantMimicryRef.current.chooseMove({
@@ -809,7 +993,10 @@ export default function App() {
         });
         if (dec) {
           pickedMove = dec.candidate;
-          thinkDelayMs = Math.max(380, Math.min(1300, dec.thinkMs));
+          thinkDelayMs = Math.max(210, Math.min(1250, dec.thinkMs));
+          mouseUrgency = dec.mouseUrgency;
+          isFastReflex = dec.isFastReflex;
+          pacingTag = dec.pacingTagVi;
         }
       }
 
@@ -817,15 +1004,28 @@ export default function App() {
       const toSq = pickedMove.move.to;
       const promo = pickedMove.move.promotion as PieceSymbol | undefined;
 
+      // Motor-Budget Subtraction: estimate upcoming Fitts mouse transit and subtract from cognitive wait so they NEVER stack!
+      const flipped = orientationRef.current === 'b';
+      const fromXY = squareToBoardXY(fromSq, flipped, isFastReflex ? 0.1 : 0.13);
+      const toXY = squareToBoardXY(toSq, flipped, isFastReflex ? 0.1 : 0.13);
+      const dist1 = Math.hypot(fromXY.x - lastCursorPosRef.current.x, fromXY.y - lastCursorPosRef.current.y);
+      const dist2 = Math.hypot(toXY.x - fromXY.x, toXY.y - fromXY.y);
+      const estSeg1Ms = estimateFittsDurationMs(dist1, mouseUrgency, false);
+      const estSeg2Ms = estimateFittsDurationMs(dist2, mouseUrgency, true);
+      const clickPauseMs = Math.round(Math.max(24, 48 / mouseUrgency ** 0.35));
+      const releasePauseMs = Math.round(Math.max(22, 42 / mouseUrgency ** 0.35));
+      const estMotorMs = estSeg1Ms + clickPauseMs + estSeg2Ms + releasePauseMs;
+      const cognitiveWaitMs = Math.max(isFastReflex ? 65 : 150, Math.round(thinkDelayMs - estMotorMs * 0.82));
+
       setAutoClickVisual({
         active: true,
         cursor: lastCursorPosRef.current,
         trail: [],
         clickingAt: null,
-        statusText: `Auto-Click (${preset}) chuẩn bị đi ${pickedMove.san}...`,
+        statusText: `${isFastReflex ? 'Fast-Path' : 'Auto'} (${preset}) · ${pickedMove.san} (${pacingTag})`,
       });
       appendOverlayLog(
-        `[AUTOCLICK] Chọn ${pickedMove.san} (${fromSq}→${toSq}) · Chế độ ${preset} · Trễ ${(thinkDelayMs / 1000).toFixed(2)}s.`
+        `[AUTOCLICK] ${pickedMove.san} (${fromSq}→${toSq}) · ${pacingTag} · Quán tính ${estMotorMs}ms (chờ ${cognitiveWaitMs}ms, không cộng dồn).`
       );
 
       scheduleTimer(() => {
@@ -834,22 +1034,51 @@ export default function App() {
           return;
         }
 
-        const flipped = orientationRef.current === 'b';
-        const fromXY = squareToBoardXY(fromSq, flipped, 0.12);
-        const toXY = squareToBoardXY(toSq, flipped, 0.12);
-        const path1 = generateSigmaDriftPath(
+        const nowPerf = performance.now();
+        const ageSec = (nowPerf - lastCursorVelRef.current.ts) / 1000;
+        const carryDecay = ageSec >= 0 && ageSec < 0.5 ? Math.exp(-ageSec / 0.18) : 0;
+
+        const seg1 = generateBallisticInertiaPath(
           lastCursorPosRef.current.x,
           lastCursorPosRef.current.y,
           fromXY.x,
-          fromXY.y
+          fromXY.y,
+          Math.random,
+          {
+            initialVx: lastCursorVelRef.current.vx * carryDecay,
+            initialVy: lastCursorVelRef.current.vy * carryDecay,
+            urgency: mouseUrgency,
+            isDrag: false,
+            allowOvershoot: dist1 >= 170,
+            durationMs: estSeg1Ms,
+          }
         );
-        const path2 = generateSigmaDriftPath(fromXY.x, fromXY.y, toXY.x, toXY.y);
 
-        const seg1Ms = 260;
-        const clickPauseMs = 110;
-        const seg2Ms = 310;
-        const releasePauseMs = 80;
-        const totalMs = seg1Ms + clickPauseMs + seg2Ms + releasePauseMs;
+        // Carry residual momentum into segment 2 (from -> to)
+        const seg2 = generateBallisticInertiaPath(
+          fromXY.x,
+          fromXY.y,
+          toXY.x,
+          toXY.y,
+          Math.random,
+          {
+            initialVx: seg1.endVx * 0.52,
+            initialVy: seg1.endVy * 0.52,
+            urgency: mouseUrgency,
+            isDrag: true,
+            allowOvershoot: dist2 >= 165,
+            durationMs: estSeg2Ms,
+          }
+        );
+
+        const glidePath = generateReleaseGlidePath(toXY.x, toXY.y, toXY.x - fromXY.x, toXY.y - fromXY.y, dist2);
+        const glideMs = glidePath.length > 1 ? 38 : 0;
+
+        const path1 = seg1.points;
+        const path2 = seg2.points;
+        const seg1Ms = seg1.durationMs;
+        const seg2Ms = seg2.durationMs;
+        const totalMs = seg1Ms + clickPauseMs + seg2Ms + releasePauseMs + glideMs;
         const tStart = performance.now();
 
         const step = (now: number) => {
@@ -869,7 +1098,7 @@ export default function App() {
               cursor: { x: cur.x, y: cur.y },
               trail: path1.slice(0, idx + 1),
               clickingAt: null,
-              statusText: `SigmaDrift đang trỏ ô ${fromSq}...`,
+              statusText: `Quán tính Fitts trỏ ${fromSq} (${seg1Ms}ms)...`,
             });
             rafRef.current = window.requestAnimationFrame(step);
           } else if (elapsed < seg1Ms + clickPauseMs) {
@@ -879,7 +1108,7 @@ export default function App() {
               cursor: fromXY,
               trail: path1,
               clickingAt: fromXY,
-              statusText: `Giữ chuột tại ${fromSq}...`,
+              statusText: `Bắt quân tại ${fromSq}...`,
             });
             rafRef.current = window.requestAnimationFrame(step);
           } else if (elapsed < seg1Ms + clickPauseMs + seg2Ms) {
@@ -892,10 +1121,10 @@ export default function App() {
               cursor: { x: cur.x, y: cur.y },
               trail: path2.slice(0, idx + 1),
               clickingAt: null,
-              statusText: `SigmaDrift đang kéo quân ${fromSq}→${toSq} (${pickedMove.san})`,
+              statusText: `Kéo quán tính ${fromSq}→${toSq} (${pickedMove.san} · ${seg2Ms}ms)`,
             });
             rafRef.current = window.requestAnimationFrame(step);
-          } else if (elapsed < totalMs) {
+          } else if (elapsed < seg1Ms + clickPauseMs + seg2Ms + releasePauseMs) {
             lastCursorPosRef.current = toXY;
             setAutoClickVisual({
               active: true,
@@ -905,16 +1134,31 @@ export default function App() {
               statusText: `Thả quân ${pickedMove.san} tại ${toSq}`,
             });
             rafRef.current = window.requestAnimationFrame(step);
+          } else if (glideMs > 0 && elapsed < totalMs) {
+            const p = Math.max(0, Math.min(1, (elapsed - seg1Ms - clickPauseMs - seg2Ms - releasePauseMs) / glideMs));
+            const idx = Math.max(0, Math.min(glidePath.length - 1, Math.floor(p * glidePath.length)));
+            const cur = glidePath[idx] || toXY;
+            lastCursorPosRef.current = { x: cur.x, y: cur.y };
+            setAutoClickVisual({
+              active: true,
+              cursor: { x: cur.x, y: cur.y },
+              trail: [...path2.slice(-12), ...glidePath.slice(0, idx + 1)],
+              clickingAt: null,
+              statusText: `Trượt quán tính sau thả (${pickedMove.san})`,
+            });
+            rafRef.current = window.requestAnimationFrame(step);
           } else {
-            lastCursorPosRef.current = toXY;
+            const finalPt = glidePath[glidePath.length - 1] || toXY;
+            lastCursorPosRef.current = { x: finalPt.x, y: finalPt.y };
+            lastCursorVelRef.current = { vx: seg2.endVx * 0.4, vy: seg2.endVy * 0.4, ts: performance.now() };
             cancelAutoClickAnim();
             handlePlayerMove(fromSq, toSq, promo);
           }
         };
 
         rafRef.current = window.requestAnimationFrame(step);
-      }, thinkDelayMs);
-    }, 90);
+      }, cognitiveWaitMs);
+    }, 65);
   }, [
     appendOverlayLog,
     autoClickEnabled,
@@ -1004,6 +1248,19 @@ export default function App() {
         } else if (e.altKey && e.key === '3') {
           e.preventDefault();
           startNewGame();
+        } else if (e.altKey && e.key === '6') {
+          e.preventDefault();
+          setAutoChatEnabled((prev) => {
+            const next = !prev;
+            appendOverlayLog(`[CHAT] Phím tắt Alt+6: ${next ? 'BẬT' : 'TẮT'} tự động chat trêu đối thủ.`);
+            return next;
+          });
+        } else if (e.altKey && e.key === '7') {
+          e.preventDefault();
+          handleLocateChatBox();
+        } else if (e.altKey && e.key === '8') {
+          e.preventDefault();
+          handleQuickTaunt();
         } else if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
           e.preventDefault();
           setGameState('paused');
@@ -1023,7 +1280,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appendOverlayLog, gameState, handleResume, handleToggleMute, localExportOpen, startNewGame]);
+  }, [appendOverlayLog, gameState, handleLocateChatBox, handleQuickTaunt, handleResume, handleToggleMute, localExportOpen, startNewGame]);
 
   // Derived UI data
   const turn = useMemo(() => new Chess(fen).turn(), [fen]);
@@ -1040,6 +1297,16 @@ export default function App() {
   }, [analysis]);
 
   const boardArrows: BoardArrow[] = useMemo(() => {
+    if (queuedPremove && isBotThinking) {
+      return [
+        {
+          from: queuedPremove.from as Square,
+          to: queuedPremove.to as Square,
+          color: '#A855F7',
+          dashed: true,
+        },
+      ];
+    }
     if (!showHints || !analysis || analysis.candidates.length === 0 || isBotThinking) return [];
     const list: BoardArrow[] = [];
     const top1 = analysis.candidates[0];
@@ -1060,7 +1327,7 @@ export default function App() {
       }
     }
     return list;
-  }, [analysis, isBotThinking, playerColor, showHints, turn]);
+  }, [analysis, isBotThinking, playerColor, queuedPremove, showHints, turn]);
 
   // Game Over accuracy metrics
   const gameStats = useMemo(() => {
@@ -1256,6 +1523,7 @@ export default function App() {
               isPlayerTurn={isPlayerTurn}
               isBotThinking={isBotThinking}
               thinkingLabel={thinkingLabel}
+              delayFactors={lastDecisionMeta?.delayFactors || []}
               lastMove={lastMove}
               lastMoveBadge={lastMoveBadge}
               evalWhite={evalWhite}
@@ -1292,6 +1560,24 @@ export default function App() {
                 });
               }}
               autoClickVisual={autoClickVisual}
+              autoChatEnabled={autoChatEnabled}
+              onToggleAutoChat={() => {
+                setAutoChatEnabled((prev) => {
+                  const next = !prev;
+                  appendOverlayLog(`[CHAT] ${next ? 'BẬT' : 'TẮT'} tự động chat trêu đối thủ (Alt+6).`);
+                  return next;
+                });
+              }}
+              chatLang={chatLang}
+              onChangeChatLang={(lang) => {
+                setChatLang(lang);
+                appendOverlayLog(`[CHAT] Đổi ngôn ngữ cà khịa sang ${lang.toUpperCase()}.`);
+              }}
+              chatBoxStatus={chatBoxStatus}
+              chatBoxMethod={chatBoxMethod}
+              onLocateChatBox={handleLocateChatBox}
+              onQuickTaunt={handleQuickTaunt}
+              liveTypingState={liveTypingState}
               onSyncBoard={() => startNewGame()}
               onPlayerMove={handlePlayerMove}
               moveHistory={moveHistory}
@@ -1395,6 +1681,8 @@ export default function App() {
                 emotion={emotion}
                 humiliationLevel={humiliationLevel}
                 onChangeHumiliationLevel={setHumiliationLevel}
+                chatLang={chatLang}
+                onChangeChatLang={setChatLang}
                 crueltyMeter={crueltyMeter}
                 chatMessages={chatMessages}
                 isBotTypingChat={isBotTypingChat}

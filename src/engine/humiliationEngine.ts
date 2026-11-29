@@ -8,11 +8,13 @@ import {
 } from './chessCore';
 
 export type HumiliationLevel = 'subtle' | 'ruthless' | 'humiliate';
+export type ChatLanguage = 'en' | 'vi' | 'mix';
 
 export type TauntTrigger =
   | 'BLUNDER_HANG_QUEEN'
   | 'BLUNDER_HANG_PIECE'
   | 'BLUNDER_GENERAL'
+  | 'OPP_SLOW_BLUNDER'
   | 'MISTAKE'
   | 'MISSED_MATE'
   | 'FORK_PUNISH'
@@ -22,7 +24,19 @@ export type TauntTrigger =
   | 'CRUSHING_LEAD'
   | 'CHECKMATE_WIN'
   | 'BOT_INACCURACY_EXCUSE'
-  | 'OPENING_ROAST';
+  | 'OPENING_ROAST'
+  | 'OPENING_GL';
+
+export interface HumanChatPacingState {
+  midgameSent: number;
+  midgameBudget: number;
+  lastTauntMove: number;
+  lastTauntMs: number;
+  nextMinMoveGap: number;
+  nextMinSecGap: number;
+  didOpeningGl: boolean;
+  didEndgameGg: boolean;
+}
 
 export interface HumiliationTaunt {
   id: string;
@@ -31,6 +45,17 @@ export interface HumiliationTaunt {
   typingDelayMs: number;
   crueltyDelta: number;
   severity: 'smirk' | 'bite' | 'brutal';
+  lang: 'en' | 'vi';
+  wpm: number;
+  followupText?: string;
+  followupDelayMs?: number;
+}
+
+export interface TypingStep {
+  textSoFar: string;
+  delayMs: number;
+  isTypo: boolean;
+  isBackspace: boolean;
 }
 
 export interface PredatorEval {
@@ -40,7 +65,7 @@ export interface PredatorEval {
   isDisrespectUnderpromotion: boolean;
 }
 
-const TAUNT_BANK: Record<TauntTrigger, Record<HumiliationLevel, string[]>> = {
+const TAUNT_BANK_VI: Record<TauntTrigger, Record<HumiliationLevel, string[]>> = {
   BLUNDER_HANG_QUEEN: {
     subtle: [
       'Ủa Hậu để đó cho mình mượn luôn hả?',
@@ -75,6 +100,21 @@ const TAUNT_BANK: Record<TauntTrigger, Record<HumiliationLevel, string[]>> = {
       'Ủa đánh cờ mà cứ rải quân như rải thóc thế này sao gỡ?',
       'Nhìn kỹ lại bàn cờ xem, vừa biếu không tôi một quân đấy.',
       'Nước này đỉnh thật — đỉnh của sự tự hủy.',
+    ],
+  },
+  OPP_SLOW_BLUNDER: {
+    subtle: [
+      'Nghĩ lâu vậy mà đi nước đó hơi phí đấy.',
+      'Tính kỹ lắm rồi mà vẫn sót hả bạn?',
+    ],
+    ruthless: [
+      'Ngâm cả buổi rồi chốt hạ bằng một cú blunder luôn á?',
+      'Nghĩ lâu tưởng sắp tung tuyệt chiêu, ai dè tự bóp.',
+    ],
+    humiliate: [
+      'Nghĩ gần chục giây chỉ để tặng quân thôi á? Thật luôn?',
+      'Tưởng đang tính biến 10 nước, hóa ra tính đường tự hủy.',
+      'Ngâm sâu thế này mà đi nước đó thì hơi tốn đồng hồ rồi bạn ơi.',
     ],
   },
   BLUNDER_GENERAL: {
@@ -234,7 +274,383 @@ const TAUNT_BANK: Record<TauntTrigger, Record<HumiliationLevel, string[]>> = {
       'Mới mấy nước đầu đã tự bóp thế cờ rồi, thú vị đấy.',
     ],
   },
+  OPENING_GL: {
+    subtle: ['gl hf', 'chào bạn', 'chơi vui nhé'],
+    ruthless: ['gl hf', 'gl'],
+    humiliate: ['gl hf', 'gl', 'chơi vui nhé'],
+  },
 };
+
+const MICRO_BANK_VI: Record<TauntTrigger, string[]> = {
+  BLUNDER_HANG_QUEEN: ['??', 'ủa?', 'xin nhé', 'trượt tay à?', 'toang hậu', 'hả??'],
+  BLUNDER_HANG_PIECE: ['xin nhé', 'free à', 'ủa?', 'nhầm ô rồi'],
+  OPP_SLOW_BLUNDER: ['ngâm lâu thế?', 'ủa??', 'toang', 'ảo thế'],
+  BLUNDER_GENERAL: ['?', '??', 'toang', 'hơi lỗi rồi'],
+  MISTAKE: ['hmm', 'hơi lỏng', 'ủa?'],
+  MISSED_MATE: ['hú hồn', 'suýt chết', 'may quá'],
+  FORK_PUNISH: ['bắt đôi nhé', 'toang rồi', 'chọn đi bạn'],
+  PIN_PUNISH: ['ghim cứng', 'đứng im nhé'],
+  UNDERPROMOTE_FLEX: ['khỏi hậu luôn', 'flex nhẹ'],
+  KING_HUNT: ['chạy đâu đây', 'vua lạnh gáy'],
+  CRUSHING_LEAD: ['gg chưa?', 'căng rồi đấy'],
+  CHECKMATE_WIN: ['gg', 'gg wp', 'hay lắm gg'],
+  BOT_INACCURACY_EXCUSE: ['lag chuột', 'oops'],
+  OPENING_ROAST: ['lạ nhỉ', '?', 'khai cuộc gì thế'],
+  OPENING_GL: ['gl hf', 'chào bạn', 'chơi vui nhé', 'gl'],
+};
+
+const MICRO_BANK_EN: Record<TauntTrigger, string[]> = {
+  BLUNDER_HANG_QUEEN: ['??', 'ty', 'free queen?', 'oops', 'rip queen', 'wait?', 'misclick?'],
+  BLUNDER_HANG_PIECE: ['ty', 'free', 'oops', '?', 'yoink'],
+  OPP_SLOW_BLUNDER: ['??', 'all that time?', 'oof', 'wild', 'bruh'],
+  BLUNDER_GENERAL: ['?', '??', 'oof', 'bro?', 'hmm'],
+  MISTAKE: ['hmm', 'interesting', 'bold'],
+  MISSED_MATE: ['phew', 'u had it', 'whew', 'lucky me'],
+  FORK_PUNISH: ['fork', 'oof', 'rip', 'pick one'],
+  PIN_PUNISH: ['pinned', 'oof'],
+  UNDERPROMOTE_FLEX: ['flex', 'no queen needed', 'lol'],
+  KING_HUNT: ['run', 'nowhere to hide', 'oof'],
+  CRUSHING_LEAD: ['gg?', 'rip', 'tough'],
+  CHECKMATE_WIN: ['gg', 'gg wp', 'gg!', 'ggs'],
+  BOT_INACCURACY_EXCUSE: ['oops', 'mb', 'mouse slip'],
+  OPENING_ROAST: ['?', 'interesting', 'bold'],
+  OPENING_GL: ['gl hf', 'gl', 'hf', 'glhf'],
+};
+
+const TAUNT_BANK_EN: Record<TauntTrigger, Record<HumiliationLevel, string[]>> = {
+  BLUNDER_HANG_QUEEN: {
+    subtle: [
+      'wait did u just misclick your queen?',
+      'lowkey looks like a free queen ngl',
+      'yoink, pretty sure that queen was undefended',
+    ],
+    ruthless: [
+      'nah bro aint no way you just hung your queen',
+      'free queen?? appreciate the charity tbh',
+      'wait was that a botez gambit or a misclick',
+    ],
+    humiliate: [
+      'nah bro aint no way you just dropped the queen like that',
+      'bro is actually cooked fr, free queen ty',
+      'aura -10000 for that queen hang ngl',
+      'chat is this real?? blud really donated the queen',
+    ],
+  },
+  BLUNDER_HANG_PIECE: {
+    subtle: [
+      'think u left that piece hanging ngl',
+      'free piece? dont mind if i do',
+    ],
+    ruthless: [
+      'bro just handing out free pieces like candy',
+      'yoink, appreciate the free material',
+      'leaving pieces unprotected in broad daylight crazy',
+    ],
+    humiliate: [
+      'blud is playing santa claus handing out pieces for free',
+      'skill issue tbh, that piece was wide open',
+      'caught in 4k hanging a whole piece rn',
+      'ty for the donation lil bro',
+    ],
+  },
+  OPP_SLOW_BLUNDER: {
+    subtle: [
+      'all that thinking just for that move?',
+      'thought u were cooking something scary ngl',
+    ],
+    ruthless: [
+      'bro stared at the board for 10s just to blunder',
+      'all that clock burned just to hang material oof',
+    ],
+    humiliate: [
+      'bro really tanked the clock just to play THAT??',
+      'thought u were calculating mate in 8 and u played that lmao',
+      'ten seconds of deep thought straight into a blunder is wild',
+    ],
+  },
+  BLUNDER_GENERAL: {
+    subtle: [
+      'that move looks kinda sus ngl',
+      'u sure about that one?',
+    ],
+    ruthless: [
+      'nah what was that move bro',
+      'one slip and the whole position collapses oof',
+    ],
+    humiliate: [
+      'blud forgot how the pieces move mid-game',
+      'delulu move tbh, youre so cooked',
+      'who let bro cook with that move',
+    ],
+  },
+  MISTAKE: {
+    subtle: [
+      'a bit loose there ngl',
+      'not sure that holds up',
+    ],
+    ruthless: [
+      'cracks showing already, brace yourself',
+      'kinda shaky defense ngl',
+    ],
+    humiliate: [
+      'hands shaking already?? u can feel the pressure',
+      'passive defense like that just delays the inevitable',
+    ],
+  },
+  MISSED_MATE: {
+    subtle: [
+      'phew thought i was done for, u missed it',
+      'u had a brutal tactic right there',
+    ],
+    ruthless: [
+      'u had the knockout and walked right past it lol',
+      'never let me off the hook like that, my turn now',
+    ],
+    humiliate: [
+      'blud missed the winning shot, time for the reverse sweep',
+      'had it on a silver platter and fumbled it crazy',
+    ],
+  },
+  FORK_PUNISH: {
+    subtle: [
+      'nice fork tbh, pick one to save',
+      'two birds one stone',
+    ],
+    ruthless: [
+      'both pieces cooked, which one u keeping lil bro?',
+      'lined up like bowling pins ngl',
+    ],
+    humiliate: [
+      'nah that fork is actually diabolical, pick your poison',
+      'blud really walked straight into the most obvious fork',
+      '2 for 1 special, ts is too easy',
+    ],
+  },
+  PIN_PUNISH: {
+    subtle: [
+      'that piece is pinned solid now',
+    ],
+    ruthless: [
+      'frozen in place, just gonna pile up on it',
+    ],
+    humiliate: [
+      'bro is glued to the square, cant even move',
+      'statue mode activated, im coming to collect that',
+    ],
+  },
+  UNDERPROMOTE_FLEX: {
+    subtle: [
+      'dont even need a queen for this',
+    ],
+    ruthless: [
+      'queen is overkill tbh, this piece wraps it up',
+    ],
+    humiliate: [
+      'no queen needed, hitting u with the disrespect underpromote',
+      'not even giving u the dignity of a queen promotion lil bro',
+    ],
+  },
+  KING_HUNT: {
+    subtle: [
+      'your king is taking a long walk',
+    ],
+    ruthless: [
+      'nowhere to hide, your king is getting chased down',
+    ],
+    humiliate: [
+      'king going on a world tour across the board rn',
+      'keep running lil bro, only a couple squares left',
+    ],
+  },
+  CRUSHING_LEAD: {
+    subtle: [
+      'looks pretty gg from here tbh',
+    ],
+    ruthless: [
+      'resign button is right there bro, save the elo',
+    ],
+    humiliate: [
+      'gg go next lil bro, youre fighting for your life rn',
+      'wrap it up already, ts is over',
+      'lowkey felt bad for a sec... anyway free elo',
+    ],
+  },
+  CHECKMATE_WIN: {
+    subtle: [
+      'checkmate, gg wp',
+    ],
+    ruthless: [
+      'checkmate. gg go next',
+    ],
+    humiliate: [
+      'gg ez, pack it up lil bro',
+      'checkmate. thanks for the free elo tbh',
+      'cooked to perfection, gg go next',
+    ],
+  },
+  BOT_INACCURACY_EXCUSE: {
+    subtle: [
+      'oops rushed that one a bit',
+    ],
+    ruthless: [
+      'tiny mouse slip, dont celebrate yet',
+    ],
+    humiliate: [
+      'gave u a tiny bit of hope for fun, dont get excited',
+    ],
+  },
+  OPENING_ROAST: {
+    subtle: [
+      'interesting opening choice ngl',
+    ],
+    ruthless: [
+      'what opening is that bro, youtube gambit?',
+    ],
+    humiliate: [
+      'blud invented a brand new losing opening on move 4',
+      'homemade opening straight from 400 elo tiktok',
+    ],
+  },
+  OPENING_GL: {
+    subtle: ['gl hf', 'gl', 'hf'],
+    ruthless: ['gl hf', 'gl'],
+    humiliate: ['gl hf', 'gl', 'glhf'],
+  },
+};
+
+const FOLLOWUP_EN: Partial<Record<TauntTrigger, string[]>> = {
+  BLUNDER_HANG_QUEEN: ['ty tho', 'fr fr', 'gg soon'],
+  OPP_SLOW_BLUNDER: ['wild', 'rip clock'],
+  FORK_PUNISH: ['tough choice'],
+  CRUSHING_LEAD: ['save ur time'],
+  CHECKMATE_WIN: ['rematch?'],
+};
+
+const FOLLOWUP_VI: Partial<Record<TauntTrigger, string[]>> = {
+  BLUNDER_HANG_QUEEN: ['cảm ơn nhé', 'thơm quá'],
+  OPP_SLOW_BLUNDER: ['tốn đồng hồ thật sự', 'hơi tiếc'],
+  FORK_PUNISH: ['chọn lẹ đi bạn'],
+  CRUSHING_LEAD: ['đầu hàng đi cho khỏe'],
+  CHECKMATE_WIN: ['làm ván nữa không?'],
+};
+
+const QUICK_TAUNTS_EN: Record<HumiliationLevel, string[]> = {
+  subtle: ['interesting position ngl', 'taking your time huh', 'gl hf'],
+  ruthless: ['clock is ticking bro', 'u sure u wanna play this out?', 'feels pretty winning ngl'],
+  humiliate: ['bro is sweating bullets rn', 'free elo incoming tbh', 'gg go next lil bro', 'any day now bro'],
+};
+
+const QUICK_TAUNTS_VI: Record<HumiliationLevel, string[]> = {
+  subtle: ['thế cờ thú vị đấy', 'cứ từ từ tính nhé'],
+  ruthless: ['đồng hồ chạy nhanh lắm đấy bạn', 'có định gỡ nổi không đây?'],
+  humiliate: ['đổ mồ hôi hột chưa bạn hiền?', 'ván này thơm quá, cảm ơn elo nhé', 'còn nước nào hay hơn không?'],
+};
+
+const QWERTY_NEIGHBORS: Record<string, string> = {
+  a: 'sqwz', b: 'vghn', c: 'xdfv', d: 'serfcx', e: 'wsdr',
+  f: 'drtgvc', g: 'ftyhbv', h: 'gyujnb', i: 'ujko', j: 'huikmn',
+  k: 'jiolm', l: 'kop', m: 'njk', n: 'bhjm', o: 'iklp',
+  p: 'ol', q: 'wa', r: 'edft', s: 'awedxz', t: 'rfgy',
+  u: 'yhji', v: 'cfgb', w: 'qase', x: 'zsdc', y: 'tghu', z: 'asx',
+};
+
+const FAST_DIGRAPHS = new Set([
+  'th', 'he', 'in', 'er', 'an', 're', 'on', 'at', 'en', 'nd',
+  'ti', 'es', 'or', 'te', 'of', 'ed', 'is', 'it', 'al', 'ar',
+  'ng', 'ch', 'tr', 'nh', 'kh', 'ph', 'gh', 'oo', 'ee', 'll',
+]);
+
+/**
+ * Generates a realistic human typing animation plan with variable WPM,
+ * digraph cadence, word pauses, and ~13% adjacent-key typo + Backspace self-correction.
+ */
+export function buildHumanTypingPlan(
+  text: string,
+  wpm = 72,
+  rng: () => number = Math.random
+): TypingStep[] {
+  if (!text) return [];
+  const baseMs = clamp(60000 / Math.max(38, wpm * 5.0), 42, 130);
+  const steps: TypingStep[] = [];
+  let buf = '';
+  // Allow at most 1 realistic typo on strings >= 10 chars so it looks natural, not messy
+  let typoBudget = text.length >= 10 && rng() < 0.35 ? 1 : 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const prev = i > 0 ? text[i - 1] : '';
+    const lower = ch.toLowerCase();
+
+    // Occasional QWERTY adjacent-key typo followed by pause + Backspace!
+    if (
+      typoBudget > 0 &&
+      i >= 2 &&
+      i < text.length - 2 &&
+      QWERTY_NEIGHBORS[lower] &&
+      rng() < 0.14
+    ) {
+      typoBudget--;
+      const neighbors = QWERTY_NEIGHBORS[lower];
+      const wrong = neighbors[Math.floor(rng() * neighbors.length)];
+      const wrongChar = ch === ch.toUpperCase() && ch !== lower ? wrong.toUpperCase() : wrong;
+      buf += wrongChar;
+      steps.push({
+        textSoFar: buf,
+        delayMs: Math.round(baseMs * (0.85 + rng() * 0.45)),
+        isTypo: true,
+        isBackspace: false,
+      });
+      // Real humans notice the slip ~140-260ms later and hit Backspace
+      buf = buf.slice(0, -1);
+      steps.push({
+        textSoFar: buf,
+        delayMs: Math.round(145 + rng() * 125),
+        isTypo: false,
+        isBackspace: true,
+      });
+    }
+
+    buf += ch;
+    const dg = (prev + ch).toLowerCase();
+    let mult = 0.72 + rng() * 0.56;
+    if (FAST_DIGRAPHS.has(dg)) mult *= 0.74;
+    if (ch === ' ') mult *= 1.32;
+    else if ('.!?,'.includes(ch)) mult *= 1.55;
+    if (rng() < 0.05) mult += 0.9; // micro hesitation
+
+    steps.push({
+      textSoFar: buf,
+      delayMs: Math.round(clamp(baseMs * mult, 28, 280)),
+      isTypo: false,
+      isBackspace: false,
+    });
+  }
+
+  return steps;
+}
+
+export function generateQuickTaunt(
+  level: HumiliationLevel,
+  lang: ChatLanguage = 'en',
+  rng: () => number = Math.random
+): HumiliationTaunt {
+  const chosenLang: 'en' | 'vi' = lang === 'mix' ? (rng() < 0.65 ? 'en' : 'vi') : lang;
+  const bank = chosenLang === 'vi' ? QUICK_TAUNTS_VI : QUICK_TAUNTS_EN;
+  const pool = bank[level];
+  const text = pool[Math.floor(rng() * pool.length)];
+  const wpm = Math.round(64 + rng() * 28);
+  const typingDelayMs = clamp(Math.round(350 + (text.length / (wpm * 5)) * 60000), 650, 2600);
+  return {
+    id: `QUICK_${chosenLang}_${Date.now()}_${Math.floor(rng() * 1000)}`,
+    trigger: 'CRUSHING_LEAD',
+    text,
+    typingDelayMs,
+    crueltyDelta: 6,
+    severity: level === 'humiliate' ? 'brutal' : level === 'ruthless' ? 'bite' : 'smirk',
+    lang: chosenLang,
+    wpm,
+  };
+}
 
 /**
  * Evaluates how ruthlessly & cruelly a candidate move punishes an opponent's mistake
@@ -366,9 +782,49 @@ export function scoreHumiliationMove(params: {
   };
 }
 
+export function createHumanChatPacingState(
+  intensity: HumiliationLevel = 'humiliate',
+  rng: () => number = Math.random
+): HumanChatPacingState {
+  const r = rng();
+  let midgameBudget = 2;
+  if (intensity === 'subtle') {
+    midgameBudget = r < 0.48 ? 0 : 1;
+  } else if (intensity === 'ruthless') {
+    midgameBudget = r < 0.55 ? 1 : 2;
+  } else {
+    midgameBudget = r < 0.24 ? 1 : r < 0.76 ? 2 : 3;
+  }
+  return {
+    midgameSent: 0,
+    midgameBudget,
+    lastTauntMove: -20,
+    lastTauntMs: 0,
+    nextMinMoveGap: 5 + Math.floor(rng() * 4), // 5..8 moves
+    nextMinSecGap: 26 + rng() * 20, // 26..46s
+    didOpeningGl: false,
+    didEndgameGg: false,
+  };
+}
+
+function humanizeChatSurface(text: string, lang: 'en' | 'vi', rng: () => number): string {
+  let s = text.trim();
+  if (!s) return s;
+  if (s.endsWith('.') && !s.endsWith('...') && rng() < 0.72) {
+    s = s.slice(0, -1);
+  }
+  if (lang === 'vi' && s.length > 4 && s[0] === s[0].toUpperCase() && s[0] !== s[0].toLowerCase() && rng() < 0.45) {
+    s = s[0].toLowerCase() + s.slice(1);
+  }
+  return s;
+}
+
 /**
- * Generates a realistic, non-repetitive, context-aware Vietnamese humiliation taunt
- * with human-like typing delay so it never feels like an instant scripted bot.
+ * Generates a realistic, non-repetitive, human-paced Chess.com/Lichess chat message:
+ *  - Per-game chattiness budget (0..3 midgame messages + optional opening gl & endgame gg)
+ *  - Dual randomized cooldowns: move-gap (5..14 moves) AND wall-clock (26..56s)
+ *  - Absolute low-clock silence (< 18s) so it never feels like a bot typing in time trouble
+ *  - 3-tier authentic length mix: ~48% micro ("?", "ty", "oof", "ủa?"), ~37% casual 1-liner, ~15% punchline
  */
 export function generateHumiliationTaunt(params: {
   intensity: HumiliationLevel;
@@ -378,6 +834,11 @@ export function generateHumiliationTaunt(params: {
   moveNumber: number;
   usedIds: Set<string>;
   lastTauntMoveNumber: number;
+  lang?: ChatLanguage;
+  oppThinkSec?: number;
+  secsLeft?: number;
+  nowMs?: number;
+  pacingState?: HumanChatPacingState;
   rng?: () => number;
 }): HumiliationTaunt | null {
   const {
@@ -388,8 +849,15 @@ export function generateHumiliationTaunt(params: {
     moveNumber,
     usedIds,
     lastTauntMoveNumber,
+    lang = 'vi',
+    oppThinkSec,
+    secsLeft = 180,
+    nowMs = Date.now(),
+    pacingState,
     rng = Math.random,
   } = params;
+
+  const chosenLang: 'en' | 'vi' = lang === 'mix' ? (rng() < 0.68 ? 'en' : 'vi') : lang;
 
   // Determine highest-priority board trigger
   let trigger: TauntTrigger | null = null;
@@ -422,6 +890,10 @@ export function generateHumiliationTaunt(params: {
     trigger = 'PIN_PUNISH';
     crueltyDelta = 14;
     severity = 'bite';
+  } else if (oppClassification?.sym === '??' && oppThinkSec !== undefined && oppThinkSec >= 7.5) {
+    trigger = 'OPP_SLOW_BLUNDER';
+    crueltyDelta = 22;
+    severity = 'brutal';
   } else if (capturedEnemyPiece && PIECE_VALUES[capturedEnemyPiece] >= 300 && botCandidate.seeGain >= 250) {
     trigger = 'BLUNDER_HANG_PIECE';
     crueltyDelta = 16;
@@ -434,63 +906,193 @@ export function generateHumiliationTaunt(params: {
     trigger = 'KING_HUNT';
     crueltyDelta = 14;
     severity = 'bite';
-  } else if (oppClassification?.sym === '?' && (intensity !== 'subtle' || rng() < 0.55)) {
+  } else if (oppClassification?.sym === '?' && (intensity !== 'subtle' || rng() < 0.45)) {
     trigger = 'MISTAKE';
     crueltyDelta = 10;
     severity = 'bite';
-  } else if (botCandidate.myEval >= 5.5 && moveNumber - lastTauntMoveNumber >= 4) {
+  } else if (botCandidate.myEval >= 5.5 && moveNumber - lastTauntMoveNumber >= 6) {
     trigger = 'CRUSHING_LEAD';
     crueltyDelta = 12;
     severity = 'bite';
-  } else if (moveNumber <= 6 && oppClassification && oppClassification.epLoss >= 0.055 && rng() < 0.7) {
+  } else if (moveNumber <= 6 && oppClassification && oppClassification.epLoss >= 0.06 && rng() < 0.38) {
     trigger = 'OPENING_ROAST';
     crueltyDelta = 8;
     severity = 'smirk';
   }
 
-  if (!trigger) return null;
-
-  // Cooldown: do not spam chat every single turn unless it's a brutal checkmate / queen hang / underpromotion
-  const minCooldown = intensity === 'humiliate' ? 1 : intensity === 'ruthless' ? 2 : 3;
-  const bypassCooldown =
-    trigger === 'CHECKMATE_WIN' ||
-    trigger === 'BLUNDER_HANG_QUEEN' ||
-    trigger === 'UNDERPROMOTE_FLEX' ||
-    trigger === 'BLUNDER_GENERAL';
-
-  if (!bypassCooldown && moveNumber - lastTauntMoveNumber < minCooldown) {
+  // Rare human opening greeting ("gl hf" ~12% on moves 1-2 when clock is full; doesn't burn midgame budget)
+  if (!trigger && pacingState && moveNumber <= 2 && !pacingState.didOpeningGl && secsLeft >= 60) {
+    pacingState.didOpeningGl = true;
+    if (rng() < 0.12) {
+      const glPool = chosenLang === 'en' ? MICRO_BANK_EN.OPENING_GL : MICRO_BANK_VI.OPENING_GL;
+      const glText = glPool[Math.floor(rng() * glPool.length)];
+      pacingState.lastTauntMs = nowMs;
+      const wpmGl = Math.round(68 + rng() * 24);
+      return {
+        id: `OPENING_GL_${chosenLang}_${moveNumber}`,
+        trigger: 'OPENING_GL',
+        text: glText,
+        typingDelayMs: clamp(Math.round(520 + glText.length * 45), 620, 1450),
+        crueltyDelta: 0,
+        severity: 'smirk',
+        lang: chosenLang,
+        wpm: wpmGl,
+      };
+    }
     return null;
   }
 
-  // Probabilistic restraint in subtle/ruthless modes so it feels human, not scripted
-  if (!bypassCooldown) {
-    const speakChance = intensity === 'humiliate' ? 0.92 : intensity === 'ruthless' ? 0.72 : 0.45;
-    if (rng() > speakChance) return null;
+  if (!trigger) return null;
+
+  const isCheckmate = trigger === 'CHECKMATE_WIN';
+  const isPeakShock =
+    trigger === 'BLUNDER_HANG_QUEEN' ||
+    trigger === 'UNDERPROMOTE_FLEX' ||
+    trigger === 'MISSED_MATE';
+
+  // 1. Absolute low-clock silence (< 18s) — real players don't type mid-game during time scrambles!
+  if (!isCheckmate && secsLeft < 18) {
+    return null;
   }
 
-  const pool = TAUNT_BANK[trigger][intensity];
-  const unused = pool
-    .map((text, idx) => ({ id: `${trigger}_${intensity}_${idx}`, text }))
+  // 2. Per-game chat budget & dual cooldowns (Move-Gap + Wall-Clock)
+  if (isCheckmate) {
+    if (pacingState?.didEndgameGg) return null;
+    if (pacingState) {
+      const ggChance = intensity === 'humiliate' ? 0.65 : intensity === 'ruthless' ? 0.55 : 0.45;
+      if (rng() > ggChance) return null;
+    }
+  } else {
+    const prevMove = pacingState ? pacingState.lastTauntMove : lastTauntMoveNumber;
+    if (pacingState) {
+      const maxCap = intensity === 'humiliate' ? 3 : intensity === 'ruthless' ? 2 : 1;
+      const effBudget = Math.min(pacingState.midgameBudget, maxCap);
+      if (pacingState.midgameSent >= effBudget) {
+        return null;
+      }
+
+      const mvGapReq = isPeakShock ? 3 : pacingState.nextMinMoveGap;
+      if (moveNumber - prevMove < mvGapReq) {
+        return null;
+      }
+
+      const secGapReq = isPeakShock ? 16 : pacingState.nextMinSecGap;
+      if (pacingState.lastTauntMs > 0 && (nowMs - pacingState.lastTauntMs) / 1000 < secGapReq) {
+        return null;
+      }
+
+      let speakChance = 0.22;
+      if (isPeakShock) {
+        speakChance = intensity === 'humiliate' ? 0.68 : intensity === 'ruthless' ? 0.44 : 0.24;
+      } else if (
+        trigger === 'OPP_SLOW_BLUNDER' ||
+        trigger === 'FORK_PUNISH' ||
+        trigger === 'BLUNDER_HANG_PIECE'
+      ) {
+        speakChance = intensity === 'humiliate' ? 0.42 : intensity === 'ruthless' ? 0.26 : 0.14;
+      } else {
+        speakChance = intensity === 'humiliate' ? 0.22 : intensity === 'ruthless' ? 0.13 : 0.06;
+      }
+      if (rng() > speakChance) return null;
+    } else {
+      // Standalone call without session pacingState (still enforces sensible move gap & non-spam probability)
+      const minGap = isPeakShock ? 3 : intensity === 'humiliate' ? 5 : intensity === 'ruthless' ? 7 : 9;
+      if (moveNumber - prevMove < minGap) {
+        return null;
+      }
+      const speakChance = isPeakShock
+        ? intensity === 'humiliate'
+          ? 0.78
+          : 0.52
+        : intensity === 'humiliate'
+          ? 0.48
+          : intensity === 'ruthless'
+            ? 0.3
+            : 0.18;
+      if (rng() > speakChance) return null;
+    }
+  }
+
+  // 3. 3-tier authentic Chess.com/Lichess length distribution (~48% micro, ~37% casual, ~15% punchline)
+  const tierRoll = rng();
+  let tier: 'micro' | 'casual' | 'punch' = 'casual';
+  if (intensity === 'subtle') {
+    tier = tierRoll < 0.65 ? 'micro' : 'casual';
+  } else if (intensity === 'ruthless') {
+    tier = tierRoll < 0.5 ? 'micro' : tierRoll < 0.88 ? 'casual' : 'punch';
+  } else {
+    const pMicro = isPeakShock || trigger === 'OPP_SLOW_BLUNDER' ? 0.42 : 0.5;
+    const pPunch = isPeakShock || trigger === 'OPP_SLOW_BLUNDER' ? 0.26 : 0.14;
+    tier = tierRoll < pMicro ? 'micro' : tierRoll < 1 - pPunch ? 'casual' : 'punch';
+  }
+
+  const microPool = (chosenLang === 'en' ? MICRO_BANK_EN : MICRO_BANK_VI)[trigger];
+  const fullBank = chosenLang === 'en' ? TAUNT_BANK_EN : TAUNT_BANK_VI;
+  const rawPool =
+    tier === 'micro'
+      ? microPool
+      : tier === 'casual'
+        ? fullBank[trigger].subtle.concat(fullBank[trigger].ruthless.slice(0, 1))
+        : fullBank[trigger][intensity];
+
+  const unused = rawPool
+    .map((text, idx) => ({ id: `${trigger}_${chosenLang}_${tier}_${idx}`, text }))
     .filter((item) => !usedIds.has(item.id));
 
   const candidates =
     unused.length > 0
       ? unused
-      : pool.map((text, idx) => ({ id: `${trigger}_${intensity}_${idx}`, text }));
+      : rawPool.map((text, idx) => ({ id: `${trigger}_${chosenLang}_${tier}_${idx}`, text }));
 
   const picked = candidates[Math.floor(rng() * candidates.length)];
+  const finalText = humanizeChatSurface(picked.text, chosenLang, rng);
 
-  // Human typing latency: reading/smirking beat (600-1400ms) + ~38ms per char
-  const reactionMs = 650 + Math.round(rng() * 850);
-  const typingMs = Math.round(picked.text.length * (30 + rng() * 18));
-  const typingDelayMs = clamp(reactionMs + typingMs, 950, 3800);
+  // Human typing latency: reading/smirking beat (700-1450ms) + variable WPM (60..92 WPM)
+  const wpm = Math.round(62 + rng() * 30);
+  const reactionMs = 700 + Math.round(rng() * 750);
+  const typingMs = Math.round((finalText.length / (wpm * 5)) * 60000);
+  const typingDelayMs = clamp(reactionMs + typingMs, 780, 3800);
+
+  // Rare 2-part chat burst (14% only on peak non-micro moments)
+  let followupText: string | undefined;
+  let followupDelayMs: number | undefined;
+  const fuMap = chosenLang === 'en' ? FOLLOWUP_EN : FOLLOWUP_VI;
+  const fuPool = fuMap[trigger];
+  if (tier !== 'micro' && fuPool && fuPool.length > 0 && intensity === 'humiliate' && rng() < 0.14) {
+    followupText = fuPool[Math.floor(rng() * fuPool.length)];
+    followupDelayMs = Math.round(900 + rng() * 750);
+  }
+
+  if (pacingState) {
+    if (isCheckmate) {
+      pacingState.didEndgameGg = true;
+    } else {
+      pacingState.midgameSent += 1;
+      pacingState.lastTauntMove = moveNumber;
+      pacingState.lastTauntMs = nowMs;
+      if (intensity === 'humiliate') {
+        pacingState.nextMinMoveGap = 5 + Math.floor(rng() * 4);
+        pacingState.nextMinSecGap = 26 + rng() * 22;
+      } else if (intensity === 'ruthless') {
+        pacingState.nextMinMoveGap = 7 + Math.floor(rng() * 5);
+        pacingState.nextMinSecGap = 34 + rng() * 22;
+      } else {
+        pacingState.nextMinMoveGap = 9 + Math.floor(rng() * 6);
+        pacingState.nextMinSecGap = 42 + rng() * 26;
+      }
+    }
+  }
 
   return {
     id: picked.id,
     trigger,
-    text: picked.text,
+    text: finalText,
     typingDelayMs,
     crueltyDelta,
-    severity,
+    severity: tier === 'micro' ? 'smirk' : severity,
+    lang: chosenLang,
+    wpm,
+    followupText,
+    followupDelayMs,
   };
 }
