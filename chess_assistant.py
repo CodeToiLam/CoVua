@@ -1,3 +1,4 @@
+# [PHANTOM_V3_UPGRADE_APPLIED]
 import sys, os, json, time, math, random, ctypes, shutil, sqlite3, subprocess, threading, traceback
 # Chống xung đột OpenMP DLL giữa PyTorch, OpenCV và PyQt6 trên Windows
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -41,6 +42,10 @@ import mss
 import chess
 import chess.engine
 from human_logic import HumanLogicEngine
+try:
+    import local_upgrade_bridge as _phantom_bridge
+except Exception:
+    _phantom_bridge = None
 from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QComboBox, QTabWidget
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPainterPath
@@ -65,7 +70,7 @@ PIECE_VALUES = {
     chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
     chess.ROOK: 500, chess.QUEEN: 950, chess.KING: 20000,
 }
-ELO_PRESETS = ["HUMAN", "BOT"]
+ELO_PRESETS = ["HUMILIATE", "HUMAN", "BOT"]
 
 _popcount = int.bit_count
 _board_state = lambda b: (b.occupied_co[chess.WHITE], b.occupied_co[chess.BLACK])
@@ -114,6 +119,10 @@ def save_config(data: dict):
 
 
 def find_stockfish(saved_path: str = "") -> str:
+    if _phantom_bridge is not None:
+        _sf_uni = _phantom_bridge.find_stockfish_universal(saved_path)
+        if _sf_uni:
+            return _sf_uni
     if saved_path and os.path.exists(saved_path):
         return saved_path
     if exe := shutil.which("stockfish"):
@@ -1346,7 +1355,7 @@ class MaiaPolicy:
         self.index = {}
         self.status_name = "Matilda-Human"
         self.last_load_error = ""
-        self.model_dir = os.path.join(BASE_DIR, "maia3_models")
+        self.model_dir = _phantom_bridge.resolve_local_maia3_23m_dir() if _phantom_bridge is not None else os.path.join(BASE_DIR, "maia3_models")
         _install_builtin_hf_hub_shim(self.model_dir)
         self._exec = ThreadPoolExecutor(max_workers=1)
         self._loading = False
@@ -2653,7 +2662,11 @@ class ChessBrain:
         self.sf_core = StockfishCore()
         self.maia = MaiaPolicy()
         self.human_logic = HumanLogicEngine()
-        self.elo_limit = "HUMAN"
+        self.elo_limit = "HUMILIATE"
+        self._last_opp_sym = ""
+        self._last_opp_ep_loss = 0.0
+        self.last_blunder_double_take = False
+        self.last_taunt_text = ""
         self._prefetch_cache = {}
         self._prefetch_lock = threading.Lock()
         self.maia.start_background_load()
@@ -2701,8 +2714,13 @@ class ChessBrain:
         ok = self.sf_core.load_engine(sf_path)
         return ok or self.maia.available
 
+    def set_last_opp_review(self, opp_sym: str = "", opp_acc: float = 100.0):
+        self._last_opp_sym = str(opp_sym or "")
+        self._last_opp_ep_loss = max(0.0, min(0.65, (100.0 - float(opp_acc)) / 260.0))
+
     def set_strength(self, mode_val):
-        self.elo_limit = "BOT" if str(mode_val).upper() == "BOT" else "HUMAN"
+        _mv = str(mode_val).upper()
+        self.elo_limit = _mv if _mv in ("BOT", "HUMILIATE", "HUMAN") else "HUMAN"
         self.sf_core.cancel.set()
 
     def clear_hash_on_new_game(self):
@@ -2868,12 +2886,21 @@ class ChessBrain:
                 if opp_map:
                     rk_o = opp_map.get(board.peek().uci())
                     opp_prob = {0: 0.55, 1: 0.25, 2: 0.12, 3: 0.08}.get(rk_o, 0.04)
+            _sign_h = 1.0 if board.turn == chess.WHITE else -1.0
+            _sf_map_h = {c.move.uci(): (float(c.eval_white) * _sign_h, None if c.mate is None else int(c.mate * _sign_h)) for c in sorted_true}
+            _hum_lvl = "humiliate" if str(self.elo_limit).upper() == "HUMILIATE" else "subtle"
             h_dec = self.human_logic.choose_move(
                 board, maia_logits, maia_ev_white=maia_ev, elo=eff_elo,
                 secs_left=secs_left, match_total_secs=match_total_secs,
                 book_ucis=bk_ucis, top_p=0.90,
-                opp_move_prob=opp_prob, opp_think_s=opp_think_s
+                opp_move_prob=opp_prob, opp_think_s=opp_think_s,
+                sf_eval_map=_sf_map_h,
+                opp_ep_loss=getattr(self, "_last_opp_ep_loss", 0.0),
+                opp_move_sym=getattr(self, "_last_opp_sym", ""),
+                humiliation_level=_hum_lvl
             )
+            self.last_blunder_double_take = bool(getattr(h_dec, "is_blunder_double_take", False)) if h_dec else False
+            self.last_taunt_text = str(getattr(h_dec, "taunt_text", "")) if h_dec else ""
             if h_dec is not None:
                 cand_by_uci = {c.move.uci(): c for c in sorted_true}
                 chosen_eng = cand_by_uci.get(h_dec.move.uci())
@@ -2897,6 +2924,12 @@ class ChessBrain:
                     tag_vi = f"{tag_vi} • 🏳️ Nên đầu hàng"
                 elif h_dec.can_accept_draw:
                     tag_vi = f"{tag_vi} • 🤝 Có thể hòa"
+                _t_txt = getattr(h_dec, "taunt_text", "")
+                _c_tag = getattr(h_dec, "cruelty_tag", "")
+                if _c_tag:
+                    tag_vi = f"{tag_vi} • {_c_tag}"
+                if _t_txt:
+                    tag_vi = f"{tag_vi} | {_t_txt}"
                 HumanMoveSelector.last_move_meta = {"sym": sym, "tag": tag_vi, "color": hex_col}
                 return AnalysisResult(
                     best_move=h_dec.move, alt_move=alt_mv, ponder_move=pm,
@@ -3107,6 +3140,14 @@ class HumanAutoPlayer:
             py = int(round(sy + uy * lon + ny * lat))
             if not pts or pts[-1] != (px, py):
                 pts.append((px, py))
+        if dist > 220.0 and cls._rng.random() < 0.42:
+            _ov = cls._rng.uniform(4.0, 10.5)
+            _ox = int(round(tx + ux * _ov + nx * cls._rng.gauss(0.0, 3.0)))
+            _oy = int(round(ty + uy * _ov + ny * cls._rng.gauss(0.0, 3.0)))
+            pts.append((_ox, _oy))
+            for _k in range(1, 5):
+                _f = _k / 4.0
+                pts.append((int(round(_ox + (tx - _ox) * _f)), int(round(_oy + (ty - _oy) * _f))))
         if not pts or pts[-1] != (int(tx), int(ty)):
             pts.append((int(tx), int(ty)))
         return pts
@@ -5060,7 +5101,9 @@ class GlassFrameWindow(QWidget):
         self.cmb_elo.setFixedSize(124, 26)
         self.cmb_elo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for ev in ELO_PRESETS:
-            if ev == "HUMAN":
+            if ev == "HUMILIATE":
+                self.cmb_elo.addItem("🔥 Humiliate 2300")
+            elif ev == "HUMAN":
                 self.cmb_elo.addItem("👤 Human 2300")
             elif ev == "BOT":
                 self.cmb_elo.addItem("🤖 Engine SF19")
@@ -5806,6 +5849,8 @@ class AssistantController:
             self.analyzer.set_strength(mode_val)
             if mode_val == "BOT":
                 msg = "🤖 Chế độ BOT: Thuần Stockfish + Giả lập con người tự làm (Tắt Maia3)"
+            elif mode_val == "HUMILIATE":
+                msg = "🔥 Chế độ HUMILIATE: Giả lập Người Thật + Săn Sai Lầm Tàn Nhẫn + Blunder Double-Take"
             else:
                 msg = "👤 Chế độ HUMAN: Fake Người Thật + Dấu Ấn Cá Nhân Độc Lạ + Khiên Stockfish"
             self.log("MODE", msg)
@@ -6262,6 +6307,8 @@ class AssistantController:
                 opp_tag, opp_mv_obj, opp_sym, opp_col, opp_acc = HumanMoveSelector.evaluate_opponent_last_move(
                     b_an, prev_info, true_white_ev, mate_in
                 )
+                if hasattr(self.analyzer, "set_last_opp_review"):
+                    self.analyzer.set_last_opp_review(opp_sym, opp_acc)
                 self.move_review_history[len(b_an.move_stack)] = {"sym": opp_sym, "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt"}
             elif b_an.move_stack:
                 opp_tag = f"[Vừa đi: {b_an.peek().uci()}] "
@@ -6377,6 +6424,11 @@ class AssistantController:
                             roi_now = self.frame.get_board_screen_roi()
                             self.auto_moving = True
                             try:
+                                if _phantom_bridge is not None and getattr(self.analyzer, "last_blunder_double_take", False):
+                                    _phantom_bridge.execute_blunder_double_take_hover(
+                                        HumanAutoPlayer, m, roi_now, self.flipped,
+                                        lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported
+                                    )
                                 ok_mv = HumanAutoPlayer.execute_human_move(
                                     m, roi_now, self.flipped,
                                     lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
