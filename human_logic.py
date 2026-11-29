@@ -91,65 +91,102 @@ class HumanDecision:
 
 
 class TauntGenerator:
-    """He thong si nhuc & tam ly chien theo ngu canh ban co (tu nhien, khong lap cau)."""
+    """He thong si nhuc & tam ly chien Gen-Z tieng Anh theo ngu canh ban co (tu nhien, khong lap cau)."""
 
     BANK = {
         "HANG_QUEEN": {
-            "subtle": ["Ủa Hậu để đó cho mình mượn luôn hả?", "Chắc trượt tay nhầm ô rồi đúng không?"],
-            "ruthless": ["Cảm ơn con Hậu miễn phí, hào phóng quá thể.", "Mất Hậu rồi, giờ đánh bằng niềm tin hả?"],
+            "subtle": [
+                "wait did you just misclick your queen?",
+                "lowkey looks like a free queen ngl",
+            ],
+            "ruthless": [
+                "nah bro aint no way you just hung your queen",
+                "free queen?? appreciate the charity tbh",
+            ],
             "humiliate": [
-                "Ủa tặng Hậu luôn hả? Chơi cờ vua hay làm từ thiện vậy bạn hiền?",
-                "Hậu đi xa quá, Hậu đi xa anh quá... Xin gọn nhé, khỏi cảm ơn.",
-                "Thả Hậu kiểu này chắc tay bấm nhanh hơn não 3 nhịp rồi.",
+                "nah bro aint no way you just dropped the queen like that",
+                "bro is actually cooked fr, free queen ty",
+                "aura -10000 for that queen hang ngl",
+                "chat is this real?? blud really donated the queen",
             ],
         },
         "HANG_PIECE": {
-            "subtle": ["Quân đó đứng hơi cô đơn đấy, mình dọn giúp nhé."],
-            "ruthless": ["Treo quân kiểu đó mà đòi đánh đôi công sao?", "Xin nhẹ con này trước nhé."],
+            "subtle": [
+                "think you left that piece hanging ngl",
+                "free piece? don't mind if i do",
+            ],
+            "ruthless": [
+                "bro just handing out free pieces like candy",
+                "yoink, appreciate the free material",
+            ],
             "humiliate": [
-                "Tặng quân đều tay quá, nhà còn dư quân nào đưa luôn đi.",
-                "Nước này đỉnh thật — đỉnh của sự tự hủy.",
-                "Ủa đánh cờ mà cứ rải quân như rải thóc thế này sao gỡ?",
+                "blud is playing santa claus handing out pieces for free",
+                "skill issue tbh, that piece was wide open",
+                "caught in 4k hanging a whole piece rn",
             ],
         },
         "FORK_OR_PIN": {
-            "subtle": ["Bắt đôi rồi, bạn chọn giữ quân nào đây?"],
-            "ruthless": ["Bắt đôi ngọt lịm, chọn một con bỏ một con đi."],
+            "subtle": [
+                "nice fork tbh, pick one to save",
+            ],
+            "ruthless": [
+                "both pieces cooked, which one you keeping lil bro?",
+            ],
             "humiliate": [
-                "Hai quân đứng chụp ảnh chung đẹp quá, cho tôi xin một con nhé.",
-                "Bẫy lộ liễu thế mà vẫn bước vào, ngọt thật sự.",
+                "nah that fork is actually diabolical, pick your poison",
+                "blud really walked straight into the most obvious fork",
+                "2 for 1 special, ts is too easy",
             ],
         },
         "UNDERPROMOTE": {
-            "subtle": ["Không cần Hậu đâu, quân này đủ rồi."],
-            "ruthless": ["Phong Hậu làm gì cho thừa, con này đủ kết liễu bạn."],
+            "subtle": [
+                "don't even need a queen for this",
+            ],
+            "ruthless": [
+                "queen is overkill tbh, this piece wraps it up",
+            ],
             "humiliate": [
-                "Phong Hậu phí lắm, tặng bạn cái kết bằng phong cấp thiếu cho nhớ đời.",
-                "Chấp luôn không thèm phong Hậu, xem bạn đỡ nổi không nhé.",
+                "no queen needed, hitting you with the disrespect underpromote",
+                "not even giving you the dignity of a queen promotion lil bro",
             ],
         },
         "BLUNDER_GENERAL": {
-            "subtle": ["Nước vừa rồi hơi mạo hiểm đấy."],
-            "ruthless": ["Sai một ly đi cả ván cờ rồi bạn ơi."],
+            "subtle": [
+                "that move looks kinda sus ngl",
+            ],
+            "ruthless": [
+                "nah what was that move bro",
+            ],
             "humiliate": [
-                "Nước đó đi bằng chuột hay đi bằng cảm xúc vậy?",
-                "Suy nghĩ cả buổi rồi chốt hạ bằng nước này á? Thật luôn?",
+                "bro calculated for 10 seconds just to play THAT??",
+                "blud forgot how the pieces move mid-game",
+                "delulu move tbh, you're so cooked",
             ],
         },
         "CRUSHING": {
-            "subtle": ["Thế cờ này có vẻ ngã ngũ rồi nhỉ."],
-            "ruthless": ["Nút đầu hàng nằm ngay góc kia kìa, đỡ tốn thời gian."],
+            "subtle": [
+                "looks pretty gg from here tbh",
+            ],
+            "ruthless": [
+                "resign button is right there bro, save the elo",
+            ],
             "humiliate": [
-                "Đánh tiếp hay bấm đầu hàng cho đỡ tốn điện đây bạn ơi?",
-                "Cờ nát bét rồi mà vẫn gồng, tôi thích sự ngoan cố này đấy.",
+                "gg go next lil bro, you're fighting for your life rn",
+                "wrap it up already, ts is over",
+                "lowkey felt bad for a sec... anyway free elo",
             ],
         },
         "CHECKMATE": {
-            "subtle": ["Chiếu hết. Ván cờ hay lắm."],
-            "ruthless": ["Chiếu hết gọn gàng. Về luyện thêm chiến thuật nhé."],
+            "subtle": [
+                "checkmate, gg wp",
+            ],
+            "ruthless": [
+                "checkmate. gg go next",
+            ],
             "humiliate": [
-                "Chiếu hết! Ván sau nhớ lau kính trước khi ngồi vào bàn nhé.",
-                "GG ez. Thế cờ này tôi đánh nhắm một mắt cũng thắng.",
+                "gg ez, pack it up lil bro",
+                "checkmate. thanks for the free elo tbh",
+                "cooked to perfection, gg go next",
             ],
         },
     }

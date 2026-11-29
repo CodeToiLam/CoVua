@@ -4997,6 +4997,7 @@ class BoardCanvasOverlay(QWidget):
 class GlassFrameWindow(QWidget):
     request_start_or_sync = pyqtSignal()
     request_toggle_autoplay = pyqtSignal()
+    request_toggle_autochat = pyqtSignal()
     request_autosnap = pyqtSignal()
     request_select_tc = pyqtSignal(int)
     request_select_elo = pyqtSignal(int)
@@ -5098,7 +5099,7 @@ class GlassFrameWindow(QWidget):
         self.btn_start.clicked.connect(self.request_start_or_sync.emit)
 
         self.cmb_elo = QComboBox()
-        self.cmb_elo.setFixedSize(124, 26)
+        self.cmb_elo.setFixedSize(116, 26)
         self.cmb_elo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for ev in ELO_PRESETS:
             if ev == "HUMILIATE":
@@ -5114,7 +5115,7 @@ class GlassFrameWindow(QWidget):
         self.cmb_elo.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.cmb_tc = QComboBox()
-        self.cmb_tc.setFixedSize(84, 26)
+        self.cmb_tc.setFixedSize(78, 26)
         self.cmb_tc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cmb_tc.setStyleSheet(
             "QComboBox { background-color: rgba(13, 74, 74, 185); border: 1px solid rgba(45, 212, 191, 0.5); color: #99f6e4; border-radius: 10px; padding: 1px 6px; font-weight: 700; font-size: 11px; }"
@@ -5137,6 +5138,11 @@ class GlassFrameWindow(QWidget):
         self.btn_autoplay.setFixedHeight(26)
         self.btn_autoplay.setToolTip("Bật/Tắt tự động đi quân (Alt+1)")
         self.btn_autoplay.clicked.connect(self.request_toggle_autoplay.emit)
+
+        self.btn_autochat = QPushButton("💬 Chat")
+        self.btn_autochat.setFixedHeight(26)
+        self.btn_autochat.setToolTip("Bật/Tắt tự động nhận diện ô chat, gõ tiếng Anh Gen-Z & bấm Enter (Alt+6)")
+        self.btn_autochat.clicked.connect(self.request_toggle_autochat.emit)
 
         self.btn_snap = QPushButton("🎯")
         self.btn_snap.setFixedSize(28, 26)
@@ -5165,7 +5171,7 @@ class GlassFrameWindow(QWidget):
         )
         btn_close.clicked.connect(QApplication.quit)
 
-        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_snap, self.btn_log):
+        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_autochat, self.btn_snap, self.btn_log):
             w_item.setCursor(Qt.CursorShape.PointingHandCursor)
             row1.addWidget(w_item)
         row1.addStretch(1)
@@ -5380,6 +5386,15 @@ class GlassFrameWindow(QWidget):
                 else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
                      "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }"
             )
+        if "auto_chat" in data:
+            chat_on = bool(data["auto_chat"])
+            self.btn_autochat.setText("💬 Chat ON" if chat_on else "💬 Chat")
+            self.btn_autochat.setStyleSheet(
+                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ea580c, stop:1 #dc2626); "
+                "border: 1px solid #fdba74; color: #ffffff; border-radius: 10px; padding: 2px 8px; font-weight: 700; }" if chat_on
+                else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
+                     "border-radius: 10px; padding: 2px 8px; color: #94a3b8; }"
+            )
         if "set_pgn" in data:
             self.log_drawer.current_pgn = data["set_pgn"]
             if hasattr(self.log_drawer, "txt_pgn_view"):
@@ -5445,7 +5460,7 @@ class GlassFrameWindow(QWidget):
         p.drawText(
             14, self.height() - 8,
             "🔒 ĐÃ KHÓA KHUNG XUYÊN CHUỘT (Alt+2 để mở)" if self.locked
-            else "⌨️ Phím ` (~): Cưỡng ép Hiện  •  Alt+1: Auto  •  Alt+2: Khóa  •  Alt+3: Đồng bộ"
+            else "⌨️ `: Ẩn/Hiện • Alt+1: Auto • Alt+2: Khóa • Alt+3: Sync • Alt+6: Auto-Chat"
         )
 
         grip_pen = QPen(QColor(56, 189, 248, 180) if not self.locked else QColor(245, 158, 11, 180), 1.6)
@@ -5492,6 +5507,7 @@ class AssistantController:
 
         self.frame.request_start_or_sync.connect(self._on_click_start_or_sync)
         self.frame.request_toggle_autoplay.connect(self.trigger_toggle_autoplay)
+        self.frame.request_toggle_autochat.connect(self.trigger_toggle_autochat)
         self.frame.request_autosnap.connect(lambda: setattr(self, "need_autosnap", True))
         self.frame.request_select_tc.connect(self.on_select_tc_idx)
         self.frame.request_select_elo.connect(self.on_select_elo_idx)
@@ -5499,6 +5515,10 @@ class AssistantController:
         cfg = load_config()
         self.human_mode = 1
         self.auto_play = self.auto_moving = self.flipped = False
+        self.auto_chat = bool(cfg.get("auto_chat", True))
+        self._cached_chat_box = None
+        self._last_chat_sent_key = ""
+        self._chat_lock = threading.Lock()
         self.last_auto_fen = ""
         self.elo_idx = 0
         self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0]
@@ -5545,7 +5565,7 @@ class AssistantController:
         self.analysis_event = threading.Event()
         self.pending_board = self.pending_prefix = None
 
-        self.signals.update_ui.emit({"elo_idx": self.elo_idx, "tc_label": "⏱ Auto", "auto_play": self.auto_play})
+        self.signals.update_ui.emit({"elo_idx": self.elo_idx, "tc_label": "⏱ Auto", "auto_play": self.auto_play, "auto_chat": self.auto_chat})
         # Khong tu ep mau ban co cu luc khoi dong de ho tro doi mau ban co bat ky
         self.hotkey_state = {}
         self._last_slow_tick = 0.0
@@ -5784,6 +5804,7 @@ class AssistantController:
                 0x33: self._on_click_start_or_sync,
                 0x34: lambda: setattr(self.frame.canvas, "show_arrows", not self.frame.canvas.show_arrows) or self.frame.canvas.update(),
                 0x35: self._on_click_start_or_sync,
+                0x36: self.trigger_toggle_autochat,
             }
             for vk, fn in vk_map.items():
                 pressed = alt and bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
@@ -5799,6 +5820,47 @@ class AssistantController:
         self.signals.update_ui.emit({"auto_play": self.auto_play, "status_text": f"Giả lập Tự đánh: {st}"})
         if self.auto_play and self.vision.is_calibrated and not self.game_finished_reported:
             self.request_analysis(self.board_snapshot.copy())
+
+    def trigger_toggle_autochat(self):
+        self.auto_chat = not self.auto_chat
+        self._cached_chat_box = None
+        save_config({"auto_chat": self.auto_chat})
+        st = "BẬT (Tự nhận diện ô chat & gõ Gen-Z EN + Enter)" if self.auto_chat else "TẮT"
+        self.log("AUTO-CHAT", f"Tự động Chat Sỉ Nhục: {st}")
+        self.signals.update_ui.emit({"auto_chat": self.auto_chat, "status_text": f"Auto-Chat: {st}"})
+
+    def _dispatch_auto_chat(self, taunt_text: str, fkey: str, board_roi: dict):
+        msg = (taunt_text or "").strip()
+        if not msg or not getattr(self, "auto_chat", False) or _phantom_bridge is None:
+            return
+        if ELO_PRESETS[self.elo_idx] not in ("HUMILIATE", "HUMAN"):
+            return
+        if fkey == getattr(self, "_last_chat_sent_key", ""):
+            return
+        self._last_chat_sent_key = fkey
+
+        def _worker():
+            if not self._chat_lock.acquire(blocking=False):
+                return
+            try:
+                time.sleep(random.uniform(0.28, 0.58))
+                if not self.running or not self.auto_chat or getattr(self, "is_auto_hidden", False):
+                    return
+                ok, box, log_msg = _phantom_bridge.send_human_chat_taunt(
+                    HumanAutoPlayer,
+                    msg,
+                    board_roi,
+                    is_context_ok=self.browser_detector.is_chess_context_active,
+                    cached_box=self._cached_chat_box,
+                    abort_check=lambda: not self.running or not self.auto_chat or getattr(self, "is_auto_hidden", False),
+                )
+                self._cached_chat_box = box if ok else None
+                if log_msg:
+                    self.log("CHAT", log_msg)
+            finally:
+                self._chat_lock.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _sync_clock_immediate(self, sct, roi: dict, is_new_game: bool = False):
         if is_new_game:
@@ -5966,6 +6028,9 @@ class AssistantController:
             pass
 
     def _on_click_start_or_sync(self):
+        self._last_chat_sent_key = ""
+        self._cached_chat_box = None
+        self._pending_manual_chat = None
         self._grab_clip_fen()
         w_bb, b_bb = self.last_obs_state
         occ = w_bb | b_bb
@@ -6376,6 +6441,16 @@ class AssistantController:
                     should_abort=lambda: self.analysis_version != ver or not self.running
                 )
 
+            if my_turn and (not self.auto_play) and self.auto_chat and not b_an.is_game_over() and not self.game_finished_reported:
+                _t_man = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
+                if _t_man:
+                    _fk_man = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
+                    self._pending_manual_chat = (_fk_man, _t_man)
+            elif (not my_turn) and (not self.auto_play) and self.auto_chat and getattr(self, "_pending_manual_chat", None):
+                _pm_fk, _pm_msg = self._pending_manual_chat
+                self._pending_manual_chat = None
+                self._dispatch_auto_chat(_pm_msg, _pm_fk, self.frame.get_board_screen_roi())
+
             if my_turn and self.auto_play and not b_an.is_game_over() and not self.game_finished_reported:
                 fkey = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
                 if fkey != self.last_auto_fen:
@@ -6388,8 +6463,9 @@ class AssistantController:
                     urgency = 1.38 if (w_s <= 0.60 or s_left < 20.0) else (1.15 if (w_s <= 1.25 or s_left < 50.0) else 0.96)
                     rem = max(0.16 if s_left < 18.0 else 0.32, w_s - el_s * 0.85)
                     self.auto_deadline = time.perf_counter() + rem + 3.0
+                    taunt_now = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
 
-                    def _auto(fk=fkey, m=bm, v=ver, rw=rem, urg=urgency):
+                    def _auto(fk=fkey, m=bm, v=ver, rw=rem, urg=urgency, taunt_msg=taunt_now):
                         t_start = time.perf_counter()
                         te = t_start + rw
                         did_hover = False
@@ -6463,6 +6539,8 @@ class AssistantController:
                                             valid_obs = settled_obs if (settled_obs and _mismatch(_board_state(self.board), settled_obs.state) == 0) else None
                                             self._commit_board(self.board, valid_obs)
                                     self.request_analysis(self.board_snapshot.copy(), prefix=f"[Auto đã đi {m.uci()}]")
+                                    if taunt_msg:
+                                        self._dispatch_auto_chat(taunt_msg, fk, roi_now)
                                     break
                                 else:
                                     self.last_auto_fen = ""
@@ -6492,6 +6570,7 @@ class AssistantController:
 
                 if self.need_autosnap:
                     self.need_autosnap = False
+                    self._cached_chat_box = None
                     r = BoardVision.auto_find_chessboard_on_screen()
                     self.signals.update_ui.emit({
                         "snap_rect": r,
