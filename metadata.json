@@ -1,0 +1,8 @@
+{
+  "name": "Phantom Chess — Bot Giả Lập Người Thật & Tàn Nhẫn",
+  "description": "Đấu trường cờ vua giả lập người thật không thể phát hiện với phong cách Humiliate tàn nhẫn, phân tích thế cờ sâu và bộ mã Python nâng cấp cho Stockfish Universal & Maia3-23M.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

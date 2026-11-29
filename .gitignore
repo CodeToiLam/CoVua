@@ -1,0 +1,17 @@
+node_modules/
+build/
+build_tmp/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+*.exe
+*.db
+*.pyc
+*.bak_*
+__pycache__/
+maia3_models/
+.aistudio/
+Bak/

@@ -1,0 +1,6721 @@
+import sys, os, json, time, math, random, ctypes, shutil, sqlite3, subprocess, threading, traceback
+# Chống xung đột OpenMP DLL giữa PyTorch, OpenCV và PyQt6 trên Windows
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+# --- AUTO-ENABLE SITE-PACKAGES & VENV (CHỈ NẠP ĐÚNG PHIÊN BẢN PYTHON HIỆN TẠI) ---
+try:
+    import site, glob as _glob
+    if getattr(sys.flags, "no_site", 0):
+        site.main()
+    _py_tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
+    _py_dot = f"{sys.version_info.major}.{sys.version_info.minor}"
+    _base_d = os.path.dirname(os.path.abspath(sys.argv[0]))
+    _exe_d = os.path.dirname(os.path.abspath(sys.executable))
+    _local_app = os.environ.get("LOCALAPPDATA", "")
+    _roam_app = os.environ.get("APPDATA", "")
+    _sp_cands = [
+        os.path.join(_base_d, ".venv", "Lib", "site-packages"),
+        os.path.join(_base_d, "venv", "Lib", "site-packages"),
+        os.path.join(_exe_d, "Lib", "site-packages"),
+        os.path.join(os.path.dirname(_exe_d), "Lib", "site-packages"),
+    ]
+    if _local_app:
+        for _p_core in _glob.glob(os.path.join(_local_app, "Python", f"pythoncore-{_py_dot}*", "Lib", "site-packages")):
+            _sp_cands.append(_p_core)
+        _sp_cands.append(os.path.join(_local_app, "Programs", "Python", _py_tag, "Lib", "site-packages"))
+    if _roam_app:
+        _sp_cands.append(os.path.join(_roam_app, "Python", _py_tag, "site-packages"))
+    for _sp in _sp_cands:
+        if os.path.isdir(_sp) and _sp not in sys.path:
+            site.addsitedir(_sp)
+except Exception:
+    pass
+# ---------------------------------------------------------------------------------
+from ctypes import wintypes
+from datetime import datetime
+from collections import deque
+
+import numpy as np
+import cv2
+import mss
+import chess
+import chess.engine
+from human_logic import HumanLogicEngine
+from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QComboBox, QTabWidget
+from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QTimer, pyqtSignal, QObject
+from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPainterPath
+
+# ==============================================================================
+# 1. CẤU HÌNH & TIỆN ÍCH HỆ THỐNG
+# ==============================================================================
+BOARD_SIZE_PX = 512
+BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+CONFIG_FILE = os.path.join(BASE_DIR, "chess_overlay_config.json")
+START_STATE = (chess.BB_RANK_1 | chess.BB_RANK_2, chess.BB_RANK_7 | chess.BB_RANK_8)
+CENTER_SQUARES = {chess.D4, chess.E4, chess.D5, chess.E5}
+EXTENDED_CENTER = CENTER_SQUARES | {
+    chess.C3, chess.D3, chess.E3, chess.F3, chess.C4, chess.F4,
+    chess.C5, chess.F5, chess.C6, chess.D6, chess.E6, chess.F6,
+}
+PIECE_NAMES_VI = {
+    chess.PAWN: "Tốt", chess.KNIGHT: "Mã", chess.BISHOP: "Tượng",
+    chess.ROOK: "Xe", chess.QUEEN: "Hậu", chess.KING: "Vua",
+}
+PIECE_VALUES = {
+    chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
+    chess.ROOK: 500, chess.QUEEN: 950, chess.KING: 20000,
+}
+ELO_PRESETS = ["HUMAN", "BOT"]
+
+_popcount = int.bit_count
+_board_state = lambda b: (b.occupied_co[chess.WHITE], b.occupied_co[chess.BLACK])
+_mismatch = lambda a, b: ((a[0] ^ b[0]) | (a[1] ^ b[1])).bit_count()
+
+
+import tempfile
+
+def cleanup_orphaned_mei_temp():
+    """Tu dong xoa cac thu muc tam _MEIxxxxxx cu bi sot lai trong %TEMP% do tat nong .exe."""
+    if not getattr(sys, "frozen", False):
+        return
+    cur_mei = getattr(sys, "_MEIPASS", "")
+    tmp_dir = tempfile.gettempdir()
+    now = time.time()
+    try:
+        for item in os.listdir(tmp_dir):
+            if item.startswith("_MEI"):
+                full_p = os.path.join(tmp_dir, item)
+                if os.path.isdir(full_p) and os.path.abspath(full_p) != os.path.abspath(cur_mei):
+                    # Xoa cac thu muc _MEI cu hon 10 phut (khong dang duoc su dung)
+                    if (now - os.path.getmtime(full_p)) > 600:
+                        shutil.rmtree(full_p, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def load_config() -> dict:
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(data: dict):
+    try:
+        cfg = load_config()
+        cfg.update(data)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def find_stockfish(saved_path: str = "") -> str:
+    if saved_path and os.path.exists(saved_path):
+        return saved_path
+    if exe := shutil.which("stockfish"):
+        return exe
+    dirs = [BASE_DIR, os.getcwd(), os.path.expanduser("~/Downloads"), os.path.expanduser("~/Desktop")]
+    if hasattr(sys, "_MEIPASS"):
+        dirs.insert(0, sys._MEIPASS)
+    seen = set()
+    for base in dirs:
+        if not base or not os.path.isdir(base) or base in seen:
+            continue
+        seen.add(base)
+        try:
+            for root, sub, files in os.walk(base):
+                if root[len(base):].count(os.sep) > 3:
+                    del sub[:]
+                    continue
+                for f in files:
+                    low = f.lower()
+                    if "stockfish" in low and (low.endswith(".exe") or "." not in low):
+                        return os.path.join(root, f)
+        except Exception:
+            pass
+    return ""
+
+
+def exclude_window_from_capture(widget) -> bool:
+    if os.name != "nt":
+        return False
+    if not getattr(exclude_window_from_capture, "_timer_set", False):
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            exclude_window_from_capture._timer_set = True
+        except Exception:
+            pass
+    try:
+        hwnd = int(widget.winId())
+        # Gan co WS_EX_NOACTIVATE (0x08000000) de click vao Overlay KHONG lam mat Focus trinh duyet (0 window.onblur)
+        ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+        ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x08000000)
+        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011))
+    except Exception:
+        return False
+
+
+def set_window_click_through(widget, enable: bool):
+    if os.name != "nt":
+        return
+    try:
+        hwnd = int(widget.winId())
+        s = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+        ctypes.windll.user32.SetWindowLongW(hwnd, -20, (s | 0x00000020 | 0x00080000) if enable else (s & ~0x00000020))
+    except Exception:
+        pass
+
+
+def is_left_mouse_down() -> bool:
+    return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000) if os.name == "nt" else False
+
+
+def get_physical_window_rect(widget) -> dict:
+    if os.name == "nt":
+        try:
+            r = wintypes.RECT()
+            if ctypes.windll.user32.GetWindowRect(int(widget.winId()), ctypes.byref(r)):
+                w, h = r.right - r.left, r.bottom - r.top
+                if w > 0 and h > 0:
+                    return {"left": int(r.left), "top": int(r.top), "width": int(w), "height": int(h)}
+        except Exception:
+            pass
+    dpr = widget.devicePixelRatioF()
+    tl = widget.mapToGlobal(QPoint(0, 0))
+    return {"left": int(round(tl.x() * dpr)), "top": int(round(tl.y() * dpr)),
+            "width": int(round(widget.width() * dpr)), "height": int(round(widget.height() * dpr))}
+
+
+def format_move_vi(board: chess.Board, move: chess.Move) -> str:
+    if not move or move not in board.legal_moves:
+        return ""
+    p = board.piece_at(move.from_square)
+    return f"{PIECE_NAMES_VI.get(p.piece_type, '') if p else ''} {chess.square_name(move.from_square)}→{chess.square_name(move.to_square)} ({board.san(move)})"
+
+
+def build_side_by_side_ascii(obs_state: tuple, board: chess.Board, flipped: bool) -> str:
+    w_bb, b_bb = obs_state or (0, 0)
+    lines = ["  CAMERA NHÌN THẤY       BÀN CỜ NỘI BỘ (FEN)", "  -----------------     -------------------"]
+    for r in range(8):
+        vis_row, int_row = [], []
+        rk = (r + 1) if flipped else (8 - r)
+        for c in range(8):
+            sq = chess.square(7 - c if flipped else c, r if flipped else 7 - r)
+            bb = chess.BB_SQUARES[sq]
+            vis_row.append("W" if (w_bb & bb) else ("b" if (b_bb & bb) else "."))
+            p = board.piece_at(sq)
+            int_row.append(p.symbol() if p else ".")
+        lines.append(f"{rk} {' '.join(vis_row)}   |   {rk} {' '.join(int_row)}")
+    f_str = "h g f e d c b a" if flipped else "a b c d e f g h"
+    lines.append(f"  {f_str}       {f_str}")
+    return "\n".join(lines)
+
+
+class BrowserChessDetector:
+    """
+    Chỉ cho phép hiển thị Tool khi trình duyệt đang mở chess.com, lichess,
+    hoặc bất kỳ trang web nào có chữ 'chess' trong Tiêu đề / URL.
+    """
+    ALLOWED_KEYWORDS = ("chess.com", "lichess.org", "lichess", "chess")
+    BROWSER_EXES = {
+        "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe",
+        "opera.exe", "coccoc.exe", "vivaldi.exe", "arc.exe",
+        "waterfox.exe", "librewolf.exe", "zen.exe", "whale.exe"
+    }
+    NON_CHESS_FAST_SKIP = (
+        "youtube", "facebook", "messenger", "zalo", "tiktok", "instagram",
+        "netflix", "gmail", "google search", "chatgpt", "claude", "github",
+        "visual studio", "word", "excel", "powerpoint", "discord", "spotify"
+    )
+
+    def __init__(self):
+        self._my_pid = os.getpid()
+        self._last_state = True
+        self._last_valid_ts = 0.0
+        self._url_cache = {}
+        self._pending_keys = set()
+        self._lock = threading.Lock()
+        self._uia_queue = deque(maxlen=8)
+        self._uia_event = threading.Event()
+        threading.Thread(target=self._uia_worker_loop, daemon=True).start()
+
+    @staticmethod
+    def _matches_chess_text(text: str) -> bool:
+        if not text:
+            return False
+        low = text.lower()
+        return any(k in low for k in BrowserChessDetector.ALLOWED_KEYWORDS)
+
+    @staticmethod
+    def _get_window_title(hwnd: int) -> str:
+        if not hwnd or os.name != "nt":
+            return ""
+        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value or ""
+
+    @staticmethod
+    def _get_process_info(hwnd: int) -> tuple:
+        if not hwnd or os.name != "nt":
+            return 0, ""
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid_val = int(pid.value)
+        if pid_val <= 0:
+            return 0, ""
+        h_proc = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid_val)
+        if not h_proc:
+            return pid_val, ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+                return pid_val, os.path.basename(buf.value).lower()
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h_proc)
+        return pid_val, ""
+
+    def _uia_worker_loop(self):
+        while True:
+            self._uia_event.wait(timeout=1.0)
+            self._uia_event.clear()
+            while self._uia_queue:
+                try:
+                    hwnd, title = self._uia_queue.popleft()
+                except IndexError:
+                    break
+                key = (hwnd, title)
+                url_str = self._read_browser_url_via_uia(hwnd)
+                is_match = self._matches_chess_text(url_str)
+                with self._lock:
+                    self._url_cache[key] = is_match
+                    self._pending_keys.discard(key)
+                    if len(self._url_cache) > 120:
+                        self._url_cache.clear()
+
+    @staticmethod
+    def _read_browser_url_via_uia(hwnd: int) -> str:
+        if os.name != "nt" or not hwnd:
+            return ""
+        ps_script = (
+            f"Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; "
+            f"$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(hwnd)}); "
+            f"if ($el) {{ "
+            f"$cond = New-Object System.Windows.Automation.PropertyCondition("
+            f"[System.Windows.Automation.AutomationElement]::ControlTypeProperty, "
+            f"[System.Windows.Automation.ControlType]::Edit); "
+            f"$edits = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond); "
+            f"foreach ($e in $edits) {{ "
+            f"$vp = $null; "
+            f"if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{ "
+            f"$v = $vp.Current.Value; "
+            f"if ($v -and ($v -match 'chess|lichess|http|www|\\.')) {{ Write-Output $v; break }} "
+            f"}} }} }}"
+        )
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                creationflags=flags, timeout=1.2, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="ignore"
+            )
+            return (out or "").strip()
+        except Exception:
+            return ""
+
+    def is_chess_context_active(self) -> bool:
+        if os.name != "nt":
+            return True
+        now = time.perf_counter()
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        if not hwnd:
+            return self._last_state if (now - self._last_valid_ts) < 0.35 else False
+
+        pid, exe_name = self._get_process_info(hwnd)
+        if pid == self._my_pid:
+            self._last_valid_ts = now
+            return self._last_state
+
+        title = self._get_window_title(hwnd).strip()
+        title_low = title.lower()
+
+        if self._matches_chess_text(title_low):
+            self._last_state = True
+            self._last_valid_ts = now
+            return True
+
+        if exe_name in self.BROWSER_EXES and title_low:
+            if not any(skip in title_low for skip in self.NON_CHESS_FAST_SKIP):
+                key = (hwnd, title)
+                with self._lock:
+                    if key in self._url_cache:
+                        res = self._url_cache[key]
+                        self._last_state = res
+                        self._last_valid_ts = now
+                        return res
+                    if key not in self._pending_keys:
+                        self._pending_keys.add(key)
+                        self._uia_queue.append(key)
+                        self._uia_event.set()
+
+        self._last_state = False
+        self._last_valid_ts = now
+        return False
+
+
+class AdaptiveMemory:
+    """Bo nho tu hoc sieu nhe (1 file SQLite memory.db < 200KB, tu don cu theo LRU)."""
+    def __init__(self, db_path: str = None):
+        self.db_path = db_path or os.path.join(BASE_DIR, "memory.db")
+        self._lock = threading.Lock()
+        self.conn = None
+        try:
+            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            with self._lock:
+                c = self.conn.cursor()
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS opening_stats ("
+                    "fen_key TEXT, move_uci TEXT, plays INTEGER DEFAULT 0, "
+                    "wins INTEGER DEFAULT 0, draws INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, "
+                    "avg_eval REAL DEFAULT 0.0, last_ts REAL DEFAULT 0.0, "
+                    "PRIMARY KEY (fen_key, move_uci))"
+                )
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS game_history ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
+                    "moves_cnt INTEGER, my_acc REAL, opp_acc REAL, note TEXT)"
+                )
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS vision_themes ("
+                    "theme_key TEXT PRIMARY KEY, occ_thresh REAL, color_thresh REAL, "
+                    "white_ref REAL, black_ref REAL, bg0 TEXT, bg1 TEXT, last_ts REAL)"
+                )
+                self.conn.commit()
+        except Exception:
+            self.conn = None
+
+    def get_opening_weight_mult(self, fen_key: str, move_uci: str) -> float:
+        if not self.conn:
+            return 1.0
+        try:
+            with self._lock:
+                row = self.conn.execute(
+                    "SELECT plays, wins, draws, losses, avg_eval FROM opening_stats WHERE fen_key=? AND move_uci=?",
+                    (fen_key, move_uci)
+                ).fetchone()
+            if not row or row[0] < 2:
+                return 1.0
+            plays, w, d, l, avg_ev = row
+            score_rate = (w + 0.5 * d) / max(1, plays)
+            ev_adj = max(-0.20, min(0.20, float(avg_ev) * 0.08))
+            return max(0.55, min(1.55, 0.70 + 0.65 * score_rate + ev_adj))
+        except Exception:
+            return 1.0
+
+    def record_game_summary(self, side: str, result: str, moves_cnt: int, my_acc: float,
+                            opp_acc: float, opening_moves: list, note: str = ""):
+        if not self.conn:
+            return
+        now = time.time()
+        is_w = (side == "WHITE")
+        w_inc = 1 if ((result == "1-0" and is_w) or (result == "0-1" and not is_w)) else 0
+        d_inc = 1 if result == "1/2-1/2" else 0
+        l_inc = 1 if ((result == "0-1" and is_w) or (result == "1-0" and not is_w)) else 0
+        try:
+            with self._lock:
+                c = self.conn.cursor()
+                c.execute(
+                    "INSERT INTO game_history (ts, side, result, moves_cnt, my_acc, opp_acc, note) VALUES (?,?,?,?,?,?,?)",
+                    (now, side, result, int(moves_cnt), float(my_acc), float(opp_acc), note[:120])
+                )
+                for fen_k, u_m, my_ev in (opening_moves or [])[:12]:
+                    row = c.execute(
+                        "SELECT plays, avg_eval FROM opening_stats WHERE fen_key=? AND move_uci=?",
+                        (fen_k, u_m)
+                    ).fetchone()
+                    if row:
+                        n_p = row[0] + 1
+                        new_ev = (row[1] * row[0] + float(my_ev)) / n_p
+                        c.execute(
+                            "UPDATE opening_stats SET plays=plays+1, wins=wins+?, draws=draws+?, losses=losses+?, avg_eval=?, last_ts=? "
+                            "WHERE fen_key=? AND move_uci=?",
+                            (w_inc, d_inc, l_inc, new_ev, now, fen_k, u_m)
+                        )
+                    else:
+                        c.execute(
+                            "INSERT INTO opening_stats (fen_key, move_uci, plays, wins, draws, losses, avg_eval, last_ts) VALUES (?,?,1,?,?,?,?,?)",
+                            (fen_k, u_m, w_inc, d_inc, l_inc, float(my_ev), now)
+                        )
+                # Giu gon DB < 200KB (toi da 200 van & 1500 nhanh khai cuoc)
+                c.execute("DELETE FROM game_history WHERE id NOT IN (SELECT id FROM game_history ORDER BY id DESC LIMIT 200)")
+                c.execute("DELETE FROM opening_stats WHERE rowid NOT IN (SELECT rowid FROM opening_stats ORDER BY last_ts DESC LIMIT 1500)")
+                self.conn.commit()
+        except Exception:
+            pass
+
+    def save_vision_theme(self, occ_th: float, col_th: float, w_ref: float, b_ref: float, bg0, bg1):
+        if not self.conn:
+            return
+        try:
+            b0 = [round(float(x), 1) for x in bg0]
+            b1 = [round(float(x), 1) for x in bg1]
+            tkey = f"{int(b0[0]//16)}_{int(b0[1]//16)}_{int(b0[2]//16)}_{int(b1[0]//16)}_{int(b1[1]//16)}"
+            with self._lock:
+                c = self.conn.cursor()
+                c.execute(
+                    "INSERT OR REPLACE INTO vision_themes (theme_key, occ_thresh, color_thresh, white_ref, black_ref, bg0, bg1, last_ts) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tkey, float(occ_th), float(col_th), float(w_ref), float(b_ref), json.dumps(b0), json.dumps(b1), time.time())
+                )
+                c.execute("DELETE FROM vision_themes WHERE theme_key NOT IN (SELECT theme_key FROM vision_themes ORDER BY last_ts DESC LIMIT 5)")
+                self.conn.commit()
+        except Exception:
+            pass
+
+    def get_dashboard_text(self) -> str:
+        if not self.conn:
+            return "Chưa khởi tạo bộ nhớ memory.db."
+        try:
+            with self._lock:
+                c = self.conn.cursor()
+                g_cnt = c.execute("SELECT COUNT(*) FROM game_history").fetchone()[0]
+                op_cnt = c.execute("SELECT COUNT(*) FROM opening_stats").fetchone()[0]
+                th_cnt = c.execute("SELECT COUNT(*) FROM vision_themes").fetchone()[0]
+                recent = c.execute("SELECT side, result, moves_cnt, my_acc, note FROM game_history ORDER BY id DESC LIMIT 6").fetchall()
+                top_ops = c.execute(
+                    "SELECT move_uci, plays, wins, draws, losses, avg_eval FROM opening_stats "
+                    "WHERE plays >= 2 ORDER BY (wins + 0.5*draws)*1.0/plays DESC, plays DESC LIMIT 5"
+                ).fetchall()
+            sz_kb = (os.path.getsize(self.db_path) / 1024.0) if os.path.exists(self.db_path) else 0.0
+            lines = [
+                f"🧠 BỘ NHỚ TỰ HỌC (memory.db • {sz_kb:.1f} KB)",
+                f"• Số ván đã ghi nhận : {g_cnt} (tối đa 200)",
+                f"• Nhánh khai cuộc học: {op_cnt} (tối đa 1500)",
+                f"• Theme bàn cờ đã nhớ: {th_cnt}/5",
+                "-" * 44,
+                "🏆 KHAI CUỘC HIỆU QUẢ NHẤT:",
+            ]
+            if top_ops:
+                for u, pl, w, d, l, ev in top_ops:
+                    wr = (w + 0.5 * d) * 100.0 / max(1, pl)
+                    lines.append(f"  • {u:<6} | {pl:>2} ván | Điểm: {wr:>4.0f}% ({w}W-{d}D-{l}L) | Eval: {ev:+.2f}")
+            else:
+                lines.append("  (Cần chơi ít nhất 2 ván cùng nhánh để tự chấm điểm)")
+            lines.append("-" * 44)
+            lines.append("📈 6 VÁN GẦN NHẤT:")
+            if recent:
+                for sd, rs, mc, acc, nt in recent:
+                    lines.append(f"  • {sd:<5} | {rs:<7} | {mc:>2} nước | Acc ~{acc:.0f}% {nt}")
+            else:
+                lines.append("  (Chưa có lịch sử ván hoàn chỉnh)")
+            return "\n".join(lines)
+        except Exception as e:
+            return f"Lỗi đọc bộ nhớ: {e}"
+
+    def clear_all(self):
+        if not self.conn:
+            return
+        try:
+            with self._lock:
+                c = self.conn.cursor()
+                c.execute("DELETE FROM opening_stats")
+                c.execute("DELETE FROM game_history")
+                c.execute("DELETE FROM vision_themes")
+                self.conn.commit()
+                c.execute("VACUUM")
+        except Exception:
+            pass
+
+
+ADAPTIVE_MEM = AdaptiveMemory()
+
+
+class WorkerSignals(QObject):
+    update_ui = pyqtSignal(dict)
+
+
+# ==============================================================================
+# 2. KIẾN TRÚC BỘ NÃO CỜ VUA PHÂN TẦNG (CLEAN CHESS BRAIN ARCHITECTURE)
+# ==============================================================================
+# Sơ đồ luồng xử lý:
+#   Bàn cờ hợp lệ -> ChessBrain
+#     ├── [2.2] ChessUtils      (Kiểm tra quân treo, Pha cờ, Tension, Fallback MVV-LVA)
+#     ├── [2.3] StockfishCore   (Bắt buộc: Search, MultiPV, Eval, PV, Mate)
+#     ├── [2.4] MaiaPolicy      (Tùy chọn: Move probabilities & Policy logits)
+#     ├── [2.5] HybridReranker  (Độc lập: Kết hợp Stockfish + Maia, không dính Human Layer)
+#     └── [2.1] AnalysisResult  (Kết quả chuẩn hóa: Best move, Eval, PV, Mate, Candidates)
+#           └── (Nếu human_mode == 1) -> [2.6] HumanMoveSelector (Game Review !!, !, * & Pacing)
+# ==============================================================================
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+
+# ------------------------------------------------------------------------------
+# [2.1] DATA MODELS: AnalysisResult & EngineCandidate
+# ------------------------------------------------------------------------------
+EngineCandidate = namedtuple("EngineCandidate", "move ponder eval_white mate")
+_Cand = namedtuple("_Cand", "move ponder clamped_ev mate my_raw_ev my_mate human_prob matilda_prob")
+
+
+class AnalysisResult:
+    """Chuẩn hóa kết quả đầu ra của Bộ não (Best move, Evaluation, PV, Mate, Candidates)."""
+    __slots__ = (
+        "best_move", "alt_move", "ponder_move", "eval_white", "alt_eval_white",
+        "mate", "candidates", "maia_probs", "maia_logits", "matilda_probs",
+        "pacing", "stime", "is_human_sub",
+        "pv_moves", "true_best_ev", "true_second_ev", "true_best_uci", "true_best_mate"
+    )
+
+    def __init__(self, best_move=None, alt_move=None, ponder_move=None,
+                 eval_white=0.0, alt_eval_white=0.0, mate=None,
+                 candidates=None, maia_probs=None, maia_logits=None, matilda_probs=None,
+                 pacing="", stime="", is_human_sub=False,
+                 pv_moves=None, true_best_ev=None, true_second_ev=None,
+                 true_best_uci="", true_best_mate=None):
+        self.best_move = best_move
+        self.alt_move = alt_move
+        self.ponder_move = ponder_move
+        self.eval_white = eval_white
+        self.alt_eval_white = alt_eval_white
+        self.mate = mate
+        self.candidates = candidates or []
+        self.maia_probs = maia_probs or {}
+        self.maia_logits = maia_logits or {}
+        self.matilda_probs = matilda_probs or {}
+        self.pacing = pacing
+        self.stime = stime
+        self.is_human_sub = is_human_sub
+        self.pv_moves = pv_moves or []
+        self.true_best_ev = eval_white if true_best_ev is None else true_best_ev
+        self.true_second_ev = alt_eval_white if true_second_ev is None else true_second_ev
+        self.true_best_uci = true_best_uci
+        self.true_best_mate = mate if true_best_mate is None else true_best_mate
+
+    def to_tuple(self):
+        return (
+            self.best_move, self.alt_move, self.ponder_move,
+            self.eval_white, self.alt_eval_white, self.mate,
+            self.pacing, self.stime, self.is_human_sub
+        )
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+# ------------------------------------------------------------------------------
+# [2.2] CHESS UTILS: Kiểm tra nước đi, thế cờ, quân treo (Độc lập 100% khỏi Human Layer)
+# ------------------------------------------------------------------------------
+class ChessUtils:
+    """Chứa các thuật toán kiểm tra chiến thuật bàn cờ thuần túy, không chứa yếu tố ngẫu nhiên con người."""
+
+    @staticmethod
+    def detect_game_phase(board: chess.Board) -> str:
+        npm = sum(_popcount(board.pieces_mask(pt, chess.WHITE) | board.pieces_mask(pt, chess.BLACK)) * PIECE_VALUES[pt]
+                  for pt in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN))
+        if npm <= 2600:
+            return "ENDGAME"
+        return "OPENING" if (board.fullmove_number <= 10 and npm >= 5200) else "MIDDLEGAME"
+
+    @staticmethod
+    def is_threatened(board: chess.Board, sq: int, color: chess.Color) -> bool:
+        p = board.piece_at(sq)
+        if not p or p.piece_type == chess.KING:
+            return False
+        atks = board.attackers(not color, sq)
+        if not atks:
+            return False
+        if not board.attackers(color, sq):
+            return True
+        return min((PIECE_VALUES.get(board.piece_at(a).piece_type, 100) for a in atks if board.piece_at(a)), default=100) < PIECE_VALUES.get(p.piece_type, 100)
+
+    @classmethod
+    def see_capture_gain(cls, board: chess.Board, move: chess.Move) -> int:
+        """
+        Static Exchange Evaluation (SEE) đệ quy chuẩn cờ vua (dùng trong WintrCat/freechess):
+        Tính điểm vật chất ròng (centipawns) mà bên đi `move` thu được tại ô `move.to_square`
+        sau chuỗi ăn đổi tối ưu hợp lệ của cả 2 bên (tự động tính cả quân bị ghim & X-ray).
+        """
+        if not board.is_capture(move):
+            return 0
+        to_sq = move.to_square
+        vp = board.piece_at(to_sq)
+        gain0 = PIECE_VALUES.get(vp.piece_type, 100) if vp else (100 if board.is_en_passant(move) else 0)
+        if move.promotion:
+            gain0 += PIECE_VALUES.get(move.promotion, 900) - 100
+
+        b_sim = board.copy(stack=False)
+        b_sim.push(move)
+        recaps = [
+            m for m in b_sim.legal_moves
+            if m.to_square == to_sq and b_sim.is_capture(m)
+        ]
+        if not recaps:
+            return gain0
+        recaps.sort(
+            key=lambda m: PIECE_VALUES.get(b_sim.piece_at(m.from_square).piece_type, 100) if b_sim.piece_at(m.from_square) else 100
+        )
+        return gain0 - max(0, cls.see_capture_gain(b_sim, recaps[0]))
+
+    @classmethod
+    def leaves_piece_hanging(cls, board: chess.Board, move: chess.Move) -> bool:
+        """
+        Kiem tra nuoc di co lam mat quan >= Ma/Tuong (320) mot cach vo ich khong.
+        Da tru gia tri quan dich vua an duoc (captured_val) de KHONG bao nham khi Doi quan (Trade)!
+        """
+        us = board.turn
+        mover_p = board.piece_at(move.from_square)
+        mover_val = PIECE_VALUES.get(mover_p.piece_type, 100) if mover_p else 100
+        cap_p = board.piece_at(move.to_square)
+        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
+
+        before = {
+            sq for sq in chess.SQUARES
+            if board.color_at(sq) == us and PIECE_VALUES.get(board.piece_type_at(sq), 0) >= 320 and cls.is_threatened(board, sq, us)
+        }
+        board.push(move)
+        try:
+            if board.is_check():
+                for opp_m in board.legal_moves:
+                    if board.is_capture(opp_m):
+                        victim = board.piece_at(opp_m.to_square)
+                        attacker = board.piece_at(opp_m.from_square)
+                        if victim and victim.color == us:
+                            v_val = PIECE_VALUES.get(victim.piece_type, 0)
+                            a_val = PIECE_VALUES.get(attacker.piece_type, 100) if attacker else 100
+                            # Chi coi la mat quan neu gia tri quan bi an lon hon quan ta vua an duoc >= 200
+                            if (v_val - captured_val >= 200) and (not board.is_attacked_by(us, opp_m.to_square) or (v_val - a_val >= 180)):
+                                return True
+                return False
+
+            # 1. Xet tai o dich (move.to_square): Neu ta vua an quan ngang gia hoac lon hon (captured_val >= mover_val - 50)
+            #    thi du doi thu an lai cung la DOI QUAN (Trade), KHONG PHAI treo quan!
+            if (mover_val - captured_val >= 180) and cls.is_threatened(board, move.to_square, us):
+                return True
+
+            # 2. Xet cac quan khac tren ban co bi ho suon sau khi di
+            after = {
+                sq for sq in chess.SQUARES
+                if sq != move.to_square and board.color_at(sq) == us
+                and (PIECE_VALUES.get(board.piece_type_at(sq), 0) - captured_val >= 180)
+                and cls.is_threatened(board, sq, us)
+            }
+            return bool(after - before)
+        finally:
+            board.pop()
+
+    @staticmethod
+    def is_fast_reflex_position(board: chess.Board) -> bool:
+        legal = list(board.legal_moves)
+        if len(legal) == 1:
+            return True
+        if board.move_stack:
+            last_m = board.peek()
+            if any(m.to_square == last_m.to_square and board.is_capture(m) for m in legal):
+                return True
+        return False
+
+    @staticmethod
+    def compute_board_tension(board: chess.Board) -> float:
+        legal = list(board.legal_moves)
+        caps = sum(1 for m in legal if board.is_capture(m))
+        chks = sum(1 for m in legal if board.gives_check(m))
+        return float(min(1.0, (caps * 1.55 + chks * 1.25) / 14.0 + min(1.0, max(1, len(legal)) / 40.0) * 0.35))
+
+    @classmethod
+    def score_positional_prior(cls, board: chess.Board, move: chess.Move, phase: str) -> float:
+        """Hàm đánh giá Prior hình cờ cơ sở (Độc lập, dùng cho HybridReranker khi không có Maia logits)."""
+        p = board.piece_at(move.from_square)
+        if not p:
+            return -1.5
+        bonus, us, pt = 0.0, board.turn, p.piece_type
+        ff, fr = chess.square_file(move.from_square), chess.square_rank(move.from_square)
+        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+        back = 0 if us == chess.WHITE else 7
+        adv = (tr - fr) if us == chess.WHITE else (fr - tr)
+        is_cap, chk = board.is_capture(move), board.gives_check(move)
+
+        if board.move_stack and move.to_square == board.move_stack[-1].to_square and is_cap:
+            bonus += 0.60
+        if board.is_castling(move):
+            bonus += 0.55
+        if phase == "OPENING":
+            if pt in (chess.KNIGHT, chess.BISHOP) and fr == back and adv > 0:
+                bonus += 0.40
+            if move.to_square in CENTER_SQUARES:
+                bonus += 0.30
+            elif move.to_square in EXTENDED_CENTER:
+                bonus += 0.16
+            if pt == chess.QUEEN and board.fullmove_number <= 6 and not is_cap:
+                bonus -= 0.32
+        elif phase == "MIDDLEGAME":
+            if move.to_square in EXTENDED_CENTER:
+                bonus += 0.15
+            if is_cap or chk:
+                bonus += 0.20
+        elif phase == "ENDGAME":
+            if pt in (chess.PAWN, chess.KING) and adv > 0:
+                bonus += 0.30
+        if adv < 0 and pt in (chess.KNIGHT, chess.BISHOP, chess.QUEEN) and not cls.is_threatened(board, move.from_square, us):
+            bonus -= 0.32
+        return bonus
+
+    @classmethod
+    def fallback_tactical_candidates(cls, board: chess.Board) -> list:
+        """Bộ đánh giá chiến thuật dự phòng (MVV-LVA + Checkmate + Stalemate + Safety) khi mất Stockfish."""
+        sign = 1.0 if board.turn == chess.WHITE else -1.0
+        cands = []
+        scored = []
+        for m in board.legal_moves:
+            sc = 0.0
+            victim = board.piece_at(m.to_square)
+            attacker = board.piece_at(m.from_square)
+            if victim:
+                v_val = PIECE_VALUES.get(victim.piece_type, 100) / 100.0
+                a_val = PIECE_VALUES.get(attacker.piece_type, 100) / 100.0 if attacker else 1.0
+                sc += v_val - 0.08 * a_val
+            elif board.is_en_passant(m):
+                sc += 1.0
+            if m.promotion:
+                sc += (PIECE_VALUES.get(m.promotion, 900) - 100) / 100.0
+            if m.to_square in CENTER_SQUARES:
+                sc += 0.25
+            elif m.to_square in EXTENDED_CENTER:
+                sc += 0.12
+            if board.is_castling(m):
+                sc += 0.45
+            board.push(m)
+            is_mate = board.is_checkmate()
+            is_stalemate = board.is_stalemate()
+            is_chk = board.is_check()
+            board.pop()
+            if is_mate:
+                cands.append(EngineCandidate(m, None, 99.0 * sign, 1 * int(sign)))
+                continue
+            if is_stalemate:
+                sc -= 5.0
+            if is_chk:
+                sc += 0.35
+            if cls.leaves_piece_hanging(board, m):
+                sc -= 2.8
+            scored.append((sc, m))
+        if not cands and scored:
+            scored.sort(key=lambda x: x[0], reverse=True)
+            cands = [EngineCandidate(m, None, _clamp(sc, -9.5, 9.5) * sign, None) for sc, m in scored[:6]]
+        return cands
+
+    @classmethod
+    def extract_tactical_fact(cls, board: chess.Board, move: chess.Move, mate=None) -> str:
+        """Deterministic Fact Extractor (~0.5ms): Giai thich ly do chien thuat cua nuoc di."""
+        if not move or move not in board.legal_moves:
+            return ""
+        us = board.turn
+        them = not us
+        sign = 1 if us == chess.WHITE else -1
+        if mate is not None and mate * sign > 0:
+            return "Chiếu hết!" if abs(int(mate)) == 1 else f"Chiếu hết {abs(int(mate))} nước"
+        mover = board.piece_at(move.from_square)
+        if not mover:
+            return ""
+        is_cap = board.is_capture(move)
+        was_threat = cls.is_threatened(board, move.from_square, us)
+        see_g = cls.see_capture_gain(board, move) if is_cap else 0
+        was_pinned_them = {sq for sq in chess.SQUARES if board.color_at(sq) == them and board.is_pinned(them, sq)}
+        b2 = board.copy(stack=False)
+        b2.push(move)
+        if b2.is_checkmate():
+            return "Chiếu hết!"
+        if move.promotion:
+            return "Phong cấp"
+        if board.is_castling(move):
+            return "Nhập thành an toàn"
+        m_val = PIECE_VALUES.get(mover.piece_type, 100)
+        fork_targets = 0
+        for sq_t in b2.attacks(move.to_square):
+            tp = b2.piece_at(sq_t)
+            if tp and tp.color == them:
+                t_val = PIECE_VALUES.get(tp.piece_type, 100)
+                if tp.piece_type == chess.KING or t_val > m_val or (t_val >= 320 and not b2.is_attacked_by(them, sq_t)):
+                    fork_targets += 1
+        if fork_targets >= 2:
+            return "Bắt đôi (Fork)"
+        if mover.piece_type in (chess.BISHOP, chess.ROOK, chess.QUEEN):
+            for sq_t in b2.attacks(move.to_square):
+                if b2.color_at(sq_t) == them and sq_t not in was_pinned_them and b2.is_pinned(them, sq_t):
+                    return "Ghim quân (Pin)"
+        if is_cap and see_g >= 180:
+            return "Ăn lời chất"
+        if b2.is_check():
+            if move.to_square not in b2.checkers():
+                return "Chiếu mở!"
+            return "Chiếu Vua"
+        if was_threat and not cls.is_threatened(b2, move.to_square, us):
+            return "Cứu quân"
+        if mover.piece_type == chess.PAWN:
+            tr = chess.square_rank(move.to_square)
+            if (us == chess.WHITE and tr >= 5) or (us == chess.BLACK and tr <= 2):
+                return "Đẩy Tốt phong cấp"
+        return ""
+
+
+# ------------------------------------------------------------------------------
+# [2.3] STOCKFISH CORE (Bắt buộc: Search, MultiPV, Eval, PV, Mate)
+# ------------------------------------------------------------------------------
+class StockfishCore:
+    """Lõi Engine Stockfish độc lập: Chỉ phụ trách UCI Search, MultiPV, Eval, PV và Mate."""
+
+    def __init__(self, saved_path: str = ""):
+        self.engine = None
+        self.engine_path = ""
+        self.sf_name = "SF"
+        self.last_error = ""
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        if saved_path:
+            self.load_engine(saved_path)
+
+    def _kill_unlocked(self):
+        eng, self.engine = self.engine, None
+        if eng:
+            try:
+                eng.quit()
+            except Exception:
+                try:
+                    proc = getattr(eng, "process", None) or getattr(getattr(eng, "transport", None), "_proc", None)
+                    if proc:
+                        proc.kill()
+                except Exception:
+                    pass
+
+    def _spawn_unlocked(self, sf_path: str) -> bool:
+        try:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            eng = chess.engine.SimpleEngine.popen_uci(sf_path, creationflags=flags, timeout=4.0)
+            cpu_n = os.cpu_count() or 4
+            n_threads = min(4, max(2, (cpu_n // 2) - 1)) if cpu_n >= 6 else max(1, cpu_n // 2)
+            for k, v in (("Threads", n_threads), ("Hash", 128), ("Move Overhead", 10), ("UCI_LimitStrength", False)):
+                if k in eng.options:
+                    try:
+                        eng.configure({k: v})
+                    except Exception:
+                        pass
+            self.engine, self.engine_path = eng, sf_path
+            self.last_error = ""
+            return True
+        except Exception as e:
+            self.engine, self.last_error = None, f"Không thể chạy Engine: {e}"
+            return False
+
+    def load_engine(self, sf_path: str) -> bool:
+        if not sf_path or not (os.path.exists(sf_path) or shutil.which(sf_path)):
+            self.last_error = "Đường dẫn Stockfish không tồn tại!"
+            return False
+        self.cancel.set()
+        with self.lock:
+            self._kill_unlocked()
+            if self._spawn_unlocked(sf_path):
+                save_config({"stockfish_path": sf_path})
+                return True
+            return False
+
+    def clear_hash(self):
+        if self.lock.acquire(timeout=0.25):
+            try:
+                if self.engine and "Clear Hash" in self.engine.options:
+                    self.engine.configure({"Clear Hash": None})
+            except Exception:
+                pass
+            finally:
+                self.lock.release()
+
+    def search_multipv(self, board: chess.Board, depth: int, time_limit: float, multipv: int, should_abort=None) -> list:
+        """Chạy Stockfish MultiPV và trả về danh sách EngineCandidate(move, ponder, eval_white, mate)."""
+        cands = []
+        with self.lock:
+            self.cancel.clear()
+            if should_abort and should_abort():
+                return cands
+            if self.engine is None and self.engine_path:
+                self._spawn_unlocked(self.engine_path)
+            if self.engine is not None:
+                try:
+                    pv_map, t0 = {}, time.perf_counter()
+                    self.last_top_pv = []
+                    with self.engine.analysis(board, chess.engine.Limit(depth=depth, time=time_limit), multipv=multipv) as an:
+                        for info in an:
+                            if "pv" in info and "score" in info:
+                                pv_map[info.get("multipv", 1)] = info
+                            if (self.cancel.is_set() or (should_abort and should_abort())) and pv_map:
+                                break
+                            if (time.perf_counter() - t0) >= (time_limit + 0.35) and pv_map:
+                                break
+                    if 1 in pv_map:
+                        self.last_top_pv = list(pv_map[1].get("pv", [])[:5])
+                    for idx in sorted(pv_map):
+                        pv = pv_map[idx].get("pv", [])
+                        if pv:
+                            sc = pv_map[idx]["score"].white()
+                            cp = sc.score(mate_score=10000)
+                            cands.append(EngineCandidate(
+                                pv[0],
+                                pv[1] if len(pv) >= 2 else None,
+                                (cp / 100.0) if cp is not None else 0.0,
+                                sc.mate()
+                            ))
+                except Exception:
+                    self._kill_unlocked()
+        return cands
+
+    def eval_specific_moves(self, board: chess.Board, moves: list, depth: int = 10, time_limit: float = 0.06, should_abort=None) -> list:
+        if not moves:
+            return []
+        cands = []
+        with self.lock:
+            self.cancel.clear()
+            if should_abort and should_abort():
+                return []
+            if self.engine is None and self.engine_path:
+                self._spawn_unlocked(self.engine_path)
+            if self.engine is None:
+                return []
+            try:
+                pv_map, t0 = {}, time.perf_counter()
+                with self.engine.analysis(board, chess.engine.Limit(depth=depth, time=time_limit), multipv=len(moves), root_moves=moves) as an:
+                    for info in an:
+                        if "pv" in info and "score" in info:
+                            pv_map[info.get("multipv", 1)] = info
+                        if (self.cancel.is_set() or (should_abort and should_abort())) and pv_map:
+                            break
+                        if (time.perf_counter() - t0) >= time_limit:
+                            break
+                for idx in sorted(pv_map):
+                    pv = pv_map[idx].get("pv", [])
+                    if pv:
+                        sc = pv_map[idx]["score"].white()
+                        cp = sc.score(mate_score=10000)
+                        cands.append(EngineCandidate(
+                            pv[0], pv[1] if len(pv) >= 2 else None,
+                            (cp / 100.0) if cp is not None else 0.0, sc.mate()
+                        ))
+            except Exception:
+                pass
+        return cands
+
+    def quick_eval_white(self, board: chess.Board) -> float | None:
+        info_t = self.quick_eval_details(board)
+        return info_t[0] if info_t is not None else None
+
+    def quick_eval_details(self, board: chess.Board) -> tuple | None:
+        """
+        Trả về (best_white_ev, second_white_ev, best_move_uci, best_white_mate) ở Depth 10 (MultiPV=2)
+        để chấm điểm nước đi của đối thủ chính xác tuyệt đối như Chess.com / WintrCat.
+        """
+        if not board.is_valid() or board.is_game_over():
+            return None
+        cands = self.search_multipv(board, depth=10, time_limit=0.065, multipv=2)
+        if not cands:
+            return None
+        top = cands[0]
+        sec = cands[1] if len(cands) > 1 else top
+        return (
+            _clamp(top.eval_white, -12.0, 12.0),
+            _clamp(sec.eval_white, -12.0, 12.0),
+            top.move.uci(),
+            top.mate,
+        )
+
+    def quick_threat_san(self, board: chess.Board, should_abort=None) -> str:
+        if not board.is_valid() or board.is_check() or board.is_game_over():
+            return ""
+        b_null = board.copy(stack=False)
+        try:
+            b_null.push(chess.Move.null())
+        except Exception:
+            return ""
+        if not b_null.is_valid() or b_null.is_game_over():
+            return ""
+        saved_pv = list(getattr(self, "last_top_pv", []))
+        try:
+            cands = self.search_multipv(b_null, depth=9, time_limit=0.04, multipv=1, should_abort=should_abort)
+            if not cands:
+                return ""
+            top = cands[0]
+            opp_sign = 1.0 if b_null.turn == chess.WHITE else -1.0
+            opp_mate = (top.mate * opp_sign) if top.mate is not None else None
+            opp_ev = top.eval_white * opp_sign
+            if (opp_mate is not None and 0 < opp_mate <= 4) or (opp_ev >= 2.2 and (b_null.is_capture(top.move) or b_null.gives_check(top.move))):
+                if top.move in b_null.legal_moves:
+                    m_tag = f" (M{abs(int(opp_mate))})" if (opp_mate is not None and opp_mate > 0) else ""
+                    return f"{b_null.san(top.move)}{m_tag}"
+            return ""
+        finally:
+            self.last_top_pv = saved_pv
+
+    def close(self):
+        self.cancel.set()
+        if self.lock.acquire(timeout=0.5):
+            try:
+                self._kill_unlocked()
+            finally:
+                self.lock.release()
+        else:
+            self._kill_unlocked()
+
+
+# ------------------------------------------------------------------------------
+# [2.4] MAIA POLICY (Tùy chọn: Move probabilities, Policy logits)
+# ------------------------------------------------------------------------------
+def _install_builtin_hf_hub_shim(default_model_dir: str):
+    """
+    Giả lập huggingface_hub bằng urllib.request có sẵn của Python nếu máy chưa cài huggingface-hub
+    (Giúp chạy hoàn hảo trên Python 3.15 mà không cần Microsoft Visual C++ 14.0 để build pyyaml).
+    """
+    try:
+        import huggingface_hub
+        return
+    except ImportError:
+        pass
+    import types, urllib.request
+    hf_mod = types.ModuleType("huggingface_hub")
+    hf_utils = types.ModuleType("huggingface_hub.utils")
+
+    class HfHubHTTPError(Exception):
+        pass
+
+    class EntryNotFoundError(Exception):
+        pass
+
+    class LocalEntryNotFoundError(FileNotFoundError):
+        pass
+
+    hf_utils.HfHubHTTPError = HfHubHTTPError
+    hf_utils.EntryNotFoundError = EntryNotFoundError
+    hf_utils.LocalEntryNotFoundError = LocalEntryNotFoundError
+    hf_mod.utils = hf_utils
+
+    def hf_hub_download(repo_id=None, filename=None, subfolder=None, revision=None,
+                        cache_dir=None, local_dir=None, local_files_only=False, **kwargs):
+        c_dir = str(cache_dir or local_dir or default_model_dir)
+        os.makedirs(c_dir, exist_ok=True)
+        rel_path = f"{subfolder.strip('/')}/{filename}" if subfolder else str(filename)
+        safe_repo = str(repo_id).replace("/", "__")
+        dest_dir = os.path.join(c_dir, safe_repo)
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_path = os.path.join(dest_dir, rel_path.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+
+        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
+            return dest_path
+        for root, _, files in os.walk(c_dir):
+            for f in files:
+                if f == os.path.basename(rel_path):
+                    cand = os.path.join(root, f)
+                    if os.path.getsize(cand) > 0:
+                        return cand
+        if local_files_only:
+            raise LocalEntryNotFoundError(f"Offline mode: {rel_path} not found in {c_dir}")
+
+        rev = revision or "main"
+        url = f"https://huggingface.co/{repo_id}/resolve/{rev}/{rel_path}"
+        tmp_path = dest_path + ".downloading"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f, length=1024 * 256)
+        os.replace(tmp_path, dest_path)
+        return dest_path
+
+    def snapshot_download(repo_id=None, revision=None, cache_dir=None, local_dir=None,
+                          local_files_only=False, **kwargs):
+        c_dir = str(cache_dir or local_dir or default_model_dir)
+        safe_repo = str(repo_id).replace("/", "__")
+        dest_dir = os.path.join(c_dir, safe_repo)
+        os.makedirs(dest_dir, exist_ok=True)
+        for root, _, files in os.walk(dest_dir):
+            for f in files:
+                if f.lower().endswith((".pt", ".pth", ".ckpt", ".safetensors", ".bin")):
+                    return dest_dir
+        if local_files_only:
+            raise LocalEntryNotFoundError(f"Offline snapshot not found for {repo_id}")
+        api_url = f"https://huggingface.co/api/models/{repo_id}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        for sib in info.get("siblings", []):
+            rfile = sib.get("rfilename", "")
+            if rfile and not rfile.startswith("."):
+                hf_hub_download(repo_id=repo_id, filename=rfile, revision=revision, cache_dir=c_dir)
+        return dest_dir
+
+    hf_mod.hf_hub_download = hf_hub_download
+    hf_mod.snapshot_download = snapshot_download
+    sys.modules["huggingface_hub"] = hf_mod
+    sys.modules["huggingface_hub.utils"] = hf_utils
+
+
+_INLINE_MAIA_BRIDGE_CODE = r"""
+import os, sys, json, math, glob, types, shutil, urllib.request
+from collections import deque
+from functools import lru_cache
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+_REAL_STDOUT = sys.stdout
+sys.stdout = sys.stderr
+
+try:
+    import site
+    if getattr(sys.flags, "no_site", 0):
+        site.main()
+    _py_tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
+    _py_dot = f"{sys.version_info.major}.{sys.version_info.minor}"
+    _la = os.environ.get("LOCALAPPDATA", "")
+    _ra = os.environ.get("APPDATA", "")
+    for _p in (
+        glob.glob(os.path.join(_la, "Python", f"pythoncore-{_py_dot}*", "Lib", "site-packages"))
+        + [os.path.join(_la, "Programs", "Python", _py_tag, "Lib", "site-packages")]
+        + [os.path.join(_ra, "Python", _py_tag, "site-packages")]
+    ):
+        if os.path.isdir(_p) and _p not in sys.path:
+            site.addsitedir(_p)
+except Exception:
+    pass
+
+MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else "maia3_models"
+
+try:
+    import huggingface_hub
+except ImportError:
+    hf_mod = types.ModuleType("huggingface_hub")
+    hf_utils = types.ModuleType("huggingface_hub.utils")
+    class LocalEntryNotFoundError(FileNotFoundError): pass
+    hf_utils.LocalEntryNotFoundError = LocalEntryNotFoundError
+    hf_utils.HfHubHTTPError = Exception
+    hf_utils.EntryNotFoundError = Exception
+    hf_mod.utils = hf_utils
+    def hf_hub_download(repo_id=None, filename=None, subfolder=None, revision=None,
+                        cache_dir=None, local_dir=None, local_files_only=False, **kwargs):
+        c_dir = str(cache_dir or local_dir or MODEL_DIR)
+        rel_path = f"{subfolder.strip('/')}/{filename}" if subfolder else str(filename)
+        dest_dir = os.path.join(c_dir, str(repo_id).replace("/", "__"))
+        dest_path = os.path.join(dest_dir, rel_path.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
+            return dest_path
+        for root, _, files in os.walk(c_dir):
+            for f in files:
+                if f == os.path.basename(rel_path) and os.path.getsize(os.path.join(root, f)) > 0:
+                    return os.path.join(root, f)
+        if local_files_only:
+            raise LocalEntryNotFoundError(rel_path)
+        url = f"https://huggingface.co/{repo_id}/resolve/{revision or 'main'}/{rel_path}"
+        tmp_p = dest_path + ".downloading"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp_p, "wb") as f_out:
+            shutil.copyfileobj(r, f_out, length=1024 * 256)
+        os.replace(tmp_p, dest_path)
+        return dest_path
+    hf_mod.hf_hub_download = hf_hub_download
+    sys.modules["huggingface_hub"] = hf_mod
+    sys.modules["huggingface_hub.utils"] = hf_utils
+
+import chess
+
+def _clamp(v, lo, hi): return max(lo, min(hi, v))
+def send_json(obj):
+    _REAL_STDOUT.write("MAIA_JSON:" + json.dumps(obj) + "\n")
+    _REAL_STDOUT.flush()
+
+def main():
+    try:
+        import torch
+        torch.set_num_threads(min(2, max(1, (os.cpu_count() or 2) // 2)))
+        try:
+            torch.set_flush_denormal(True)
+        except Exception:
+            pass
+        from maia3.uci import load_model, parse_args
+        from maia3.model_registry import resolve_checkpoint_path
+        from maia3.utils import get_all_possible_moves, mirror_move
+        from maia3.dataset import get_historical_tokens, tokenize_board
+
+        @lru_cache(maxsize=4096)
+        def _cached_tokenize(fen_str: str):
+            return tokenize_board(chess.Board(fen_str))
+
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        cfg = None
+        for _m_spec in ("maia3-23m", "maia3-5m"):
+            try:
+                _c = parse_args(["--model", _m_spec, "--device", "cpu"])
+                try:
+                    _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR, local_files_only=True)
+                except Exception:
+                    _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR)
+                cfg = _c
+                break
+            except Exception:
+                continue
+        if cfg is None:
+            raise RuntimeError("Khong tai duoc maia3-23m / maia3-5m")
+        model = load_model(cfg)
+        model.eval()
+        index = {m: i for i, m in enumerate(get_all_possible_moves())}
+        with torch.inference_mode():
+            ht0 = deque([_cached_tokenize(chess.STARTING_FEN)], maxlen=8)
+            t0 = get_historical_tokens(ht0, cfg, base=180.0, inc=0.0, clk_left_before=180.0, clk_ponder=0.0).unsqueeze(0)
+            model(t0, torch.tensor([1900], dtype=torch.long), torch.tensor([1900], dtype=torch.long))
+        send_json({"ready": True})
+    except Exception as e:
+        send_json({"ready": False, "error": f"{type(e).__name__}: {e}"})
+        return
+
+    with torch.inference_mode():
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            if line == "QUIT":
+                break
+            req_id = 0
+            try:
+                req = json.loads(line)
+                req_id = int(req.get("id", 0))
+                b_c = chess.Board(req["fen"])
+                for u in req.get("moves", []):
+                    mv = chess.Move.from_uci(u)
+                    if mv in b_c.legal_moves:
+                        b_c.push(mv)
+                revs = [b_c.fen()]
+                tmp = b_c.copy()
+                while tmp.move_stack and len(revs) < 8:
+                    tmp.pop()
+                    revs.append(tmp.fen())
+                ht = deque((_cached_tokenize(f_s) for f_s in reversed(revs)), maxlen=8)
+                self_elo = int(_clamp(req.get("elo", 1950), 1100, 2600))
+                oppo_elo = int(_clamp(req.get("oppo_elo", self_elo), 1100, 2600))
+                total_secs = float(req.get("total_secs", 180.0))
+                secs_left = float(req.get("secs_left", 180.0))
+                toks = get_historical_tokens(ht, cfg, base=total_secs, inc=0.0, clk_left_before=secs_left, clk_ponder=0.0).unsqueeze(0)
+                el_s = torch.tensor([self_elo], dtype=torch.long)
+                el_o = torch.tensor([oppo_elo], dtype=torch.long)
+                logits, val, _ = model(toks, el_s, el_o)
+                black = (b_c.turn == chess.BLACK)
+                valid_ucis, idx = [], []
+                for m in b_c.legal_moves:
+                    u = m.uci()
+                    k = mirror_move(u) if black else u
+                    if k in index:
+                        valid_ucis.append(u)
+                        idx.append(index[k])
+                if not idx:
+                    send_json({"id": req_id, "probs": {}, "logits": {}, "ev": 0.0})
+                    continue
+                sub_logits = logits.float()[0, idx]
+                raw_logits = [round(float(x), 4) for x in sub_logits.tolist()]
+                temp = 0.88 if b_c.fullmove_number <= 8 else 0.52
+                probs = [round(float(x), 5) for x in torch.softmax(sub_logits / temp, dim=-1).tolist()]
+                wdl = torch.softmax(val.float(), dim=-1)
+                ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
+                ws = _clamp((1.0 - ms) if black else ms, 0.005, 0.995)
+                ev = round(_clamp(2.6 * math.log(ws / (1.0 - ws)), -9.5, 9.5), 3)
+                send_json({"id": req_id, "probs": dict(zip(valid_ucis, probs)), "logits": dict(zip(valid_ucis, raw_logits)), "ev": ev})
+            except Exception as err:
+                send_json({"id": req_id, "probs": {}, "logits": {}, "ev": None, "error": str(err)})
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+class MaiaPolicy:
+    """Module chính sách Maia-3 (5M): Tích hợp Built-in HF Downloader, LRU Token Cache & Request-ID Sync."""
+
+    def __init__(self):
+        self.available = False
+        self.ort_sess = None
+        self.ort_in_names = []
+        self.ort_elo_dtype = np.float32
+        self.ort_flip_rank = False
+        self.model = self.cfg = None
+        self.proc = None
+        self.proc_lock = threading.Lock()
+        self.index = {}
+        self.status_name = "Matilda-Human"
+        self.last_load_error = ""
+        self.model_dir = os.path.join(BASE_DIR, "maia3_models")
+        _install_builtin_hf_hub_shim(self.model_dir)
+        self._exec = ThreadPoolExecutor(max_workers=1)
+        self._loading = False
+        self._infer_busy = False
+        self._req_counter = 0
+        self._timeout_streak = 0
+        self._token_cache = {}
+
+    def start_background_load(self, on_done=None):
+        if on_done is not None:
+            if not hasattr(self, "_callbacks"):
+                self._callbacks = []
+            if on_done not in self._callbacks:
+                self._callbacks.append(on_done)
+        if self.available:
+            if on_done is not None:
+                try:
+                    on_done(True, self.status_name)
+                except Exception:
+                    pass
+            return
+        if self._loading:
+            return
+        self._loading = True
+
+        def _job():
+            ok = False
+            try:
+                ok = self._exec.submit(self._load_sync).result()
+            except Exception as e:
+                self.last_load_error = f"{type(e).__name__}: {e}"
+            finally:
+                self._loading = False
+            for cb in list(getattr(self, "_callbacks", [])):
+                try:
+                    cb(ok, self.status_name)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _load_sync(self) -> bool:
+        _install_builtin_hf_hub_shim(self.model_dir)
+        errors = []
+        if not getattr(sys, "frozen", False):
+            try:
+                import torch
+                torch.set_num_threads(min(2, max(1, (os.cpu_count() or 2) // 2)))
+                try:
+                    torch.set_flush_denormal(True)
+                except Exception:
+                    pass
+                from maia3.uci import load_model, parse_args
+                from maia3.model_registry import resolve_checkpoint_path
+                from maia3.utils import get_all_possible_moves
+
+                os.makedirs(self.model_dir, exist_ok=True)
+                cfg, tag_ver = None, "5M"
+                for _ms, _tv in (("maia3-23m", "23M"), ("maia3-5m", "5M")):
+                    try:
+                        _c = parse_args(["--model", _ms, "--device", "cpu"])
+                        try:
+                            _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=self.model_dir, local_files_only=True)
+                        except Exception:
+                            _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=self.model_dir)
+                        cfg, tag_ver = _c, _tv
+                        break
+                    except Exception:
+                        continue
+                if cfg is None:
+                    raise RuntimeError("Khong nap duoc maia3-23m/5m")
+                model = load_model(cfg)
+                model.eval()
+                self.index = {m: i for i, m in enumerate(get_all_possible_moves())}
+                self.cfg, self.model = cfg, model
+                self._infer_sync(chess.Board(), 1950, 180.0, 180.0)
+                self.available = True
+                self.last_load_error = ""
+                self.status_name = f"Maia3-{tag_ver}"
+                return True
+            except Exception as e:
+                errors.append(f"Direct({type(e).__name__}: {e})")
+
+        import glob as _glob
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        user_prof = os.environ.get("USERPROFILE", "")
+        py_candidates = [
+            sys.executable if not getattr(sys, "frozen", False) else None,
+            os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe"),
+            os.path.join(BASE_DIR, "venv", "Scripts", "python.exe"),
+        ]
+        if local_app:
+            py_candidates.extend(sorted(_glob.glob(os.path.join(local_app, "Python", "pythoncore-*", "python.exe")), reverse=True))
+            py_candidates.extend(sorted(_glob.glob(os.path.join(local_app, "Programs", "Python", "Python*", "python.exe")), reverse=True))
+        if user_prof:
+            for c_dir in ("miniconda3", "anaconda3"):
+                py_candidates.append(os.path.join(user_prof, c_dir, "python.exe"))
+        py_candidates.extend([shutil.which("python"), shutil.which("py")])
+
+        seen_py = set()
+        for py_exe in py_candidates:
+            if not py_exe or not os.path.exists(py_exe):
+                continue
+            norm_p = os.path.normcase(os.path.abspath(py_exe))
+            if norm_p in seen_py:
+                continue
+            seen_py.add(norm_p)
+            proc = None
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    [py_exe, "-u", "-c", _INLINE_MAIA_BRIDGE_CODE, self.model_dir],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=flags
+                )
+                for _ in range(60):
+                    line = proc.stdout.readline()
+                    if not line:
+                        err_out = ""
+                        try:
+                            err_lines = (proc.stderr.read() or "").strip().splitlines()
+                            if err_lines:
+                                err_out = err_lines[-1]
+                        except Exception:
+                            pass
+                        if err_out:
+                            errors.append(f"{os.path.basename(py_exe)}: {err_out}")
+                        break
+                    line = line.strip()
+                    if "MAIA_JSON:" in line:
+                        js = json.loads(line.split("MAIA_JSON:", 1)[1])
+                        if js.get("ready"):
+                            self.proc = proc
+                            self.available = True
+                            self.last_load_error = ""
+                            self.status_name = "Matilda+Maia3"
+                            return True
+                        else:
+                            errors.append(f"{os.path.basename(py_exe)}: {js.get('error', 'Bridge init failed')}")
+                        break
+                proc.kill()
+            except Exception as e:
+                errors.append(f"{os.path.basename(py_exe)}({e})")
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        self.available = False
+        self.last_load_error = " | ".join(errors[:3]) if errors else "Không tìm thấy thư viện torch & maia3"
+        return False
+
+    def _tokenize_cached(self, fen_str: str):
+        if fen_str in self._token_cache:
+            return self._token_cache[fen_str]
+        from maia3.dataset import tokenize_board
+        tok = tokenize_board(chess.Board(fen_str))
+        if len(self._token_cache) > 2048:
+            self._token_cache.clear()
+        self._token_cache[fen_str] = tok
+        return tok
+
+    def _infer_sync(self, board: chess.Board, elo: int, secs_left: float, total_secs: float, oppo_elo: int = None):
+        if oppo_elo is None:
+            oppo_elo = elo
+        if self.proc is not None:
+            with self.proc_lock:
+                if self.proc.poll() is not None:
+                    raise RuntimeError("Maia3 bridge process exited")
+                self._req_counter += 1
+                req_id = self._req_counter
+                b_c = board.copy()
+                moves = []
+                while b_c.move_stack and len(moves) < 8:
+                    moves.append(b_c.pop().uci())
+                moves.reverse()
+                req = {
+                    "id": req_id, "fen": b_c.fen(), "moves": moves,
+                    "elo": elo, "oppo_elo": oppo_elo,
+                    "secs_left": secs_left, "total_secs": total_secs
+                }
+                self.proc.stdin.write(json.dumps(req) + "\n")
+                self.proc.stdin.flush()
+                for _ in range(8):
+                    raw_l = self.proc.stdout.readline()
+                    if not raw_l:
+                        raise RuntimeError("EOF from Maia3 bridge")
+                    raw_l = raw_l.strip()
+                    if "MAIA_JSON:" in raw_l:
+                        resp = json.loads(raw_l.split("MAIA_JSON:", 1)[-1])
+                        if int(resp.get("id", req_id)) == req_id:
+                            return resp.get("probs", {}), resp.get("logits", {}), resp.get("ev", None)
+                return {}, {}, None
+
+        import torch
+        from maia3.dataset import get_historical_tokens
+        from maia3.utils import mirror_move
+        with torch.inference_mode():
+            b_c = board.copy()
+            revs = [b_c.fen()]
+            while b_c.move_stack and len(revs) < 8:
+                b_c.pop()
+                revs.append(b_c.fen())
+            ht = deque((self._tokenize_cached(f_s) for f_s in reversed(revs)), maxlen=8)
+            eff_elo = int(_clamp(elo, 1100, 2600))
+            eff_oppo = int(_clamp(oppo_elo, 1100, 2600))
+            toks = get_historical_tokens(ht, self.cfg, base=float(total_secs), inc=0.0, clk_left_before=float(secs_left), clk_ponder=0.0).unsqueeze(0)
+            el_s = torch.tensor([eff_elo], dtype=torch.long)
+            el_o = torch.tensor([eff_oppo], dtype=torch.long)
+            logits, val, _ = self.model(toks, el_s, el_o)
+            black = (board.turn == chess.BLACK)
+            valid_ucis, idx = [], []
+            for m in board.legal_moves:
+                u = m.uci()
+                mirrored = mirror_move(u) if black else u
+                if mirrored in self.index:
+                    valid_ucis.append(u)
+                    idx.append(self.index[mirrored])
+            if not idx:
+                return {}, {}, 0.0
+            sub_logits = logits.float()[0, idx]
+            raw_logits = sub_logits.tolist()
+            temp = 0.88 if board.fullmove_number <= 8 else 0.52
+            probs = torch.softmax(sub_logits / temp, dim=-1).tolist()
+            wdl = torch.softmax(val.float(), dim=-1)
+            ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
+            ws = _clamp((1.0 - ms) if black else ms, 0.005, 0.995)
+            return dict(zip(valid_ucis, probs)), dict(zip(valid_ucis, raw_logits)), _clamp(2.6 * math.log(ws / (1.0 - ws)), -9.5, 9.5)
+
+    def submit_async(self, board: chess.Board, elo: int = 1950, secs_left: float = 180.0, total_secs: float = 180.0):
+        """Chạy Maia-3 bất đồng bộ song song với Stockfish để giảm 45% tổng độ trễ."""
+        if not self.available or (self.model is None and self.proc is None):
+            return None
+        cache_key = (board.board_fen(), int(board.turn), int(elo // 50))
+        if not hasattr(self, "_pred_cache"):
+            self._pred_cache = {}
+        if cache_key in self._pred_cache:
+            cached_val = self._pred_cache[cache_key]
+            return ("CACHED", cached_val)
+        if self._infer_busy:
+            return None
+        self._infer_busy = True
+        fut = self._exec.submit(self._infer_sync, board.copy(), elo, secs_left, total_secs)
+        fut.add_done_callback(lambda _f: setattr(self, "_infer_busy", False))
+        return (cache_key, fut)
+
+    def collect_async(self, token, timeout: float = 0.85):
+        if token is None:
+            return {}, {}, None
+        kind, payload = token
+        if kind == "CACHED":
+            return payload
+        try:
+            res = payload.result(timeout=timeout)
+            self._timeout_streak = 0
+            if res and res[0]:
+                if len(self._pred_cache) > 64:
+                    self._pred_cache.clear()
+                self._pred_cache[kind] = res
+            return res
+        except Exception:
+            self._timeout_streak += 1
+            proc_dead = (self.proc is not None and self.proc.poll() is not None)
+            if proc_dead or self._timeout_streak >= 4:
+                if self.proc is not None:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                    self.proc = None
+                self.available = False
+                self._timeout_streak = 0
+                self.start_background_load()
+            return {}, {}, None
+        finally:
+            if getattr(payload, "done", lambda: True)() or self.proc is None:
+                self._infer_busy = False
+
+    def predict(self, board: chess.Board, elo: int = 1950, secs_left: float = 180.0, total_secs: float = 180.0):
+        tok = self.submit_async(board, elo, secs_left, total_secs)
+        return self.collect_async(tok, timeout=1.10)
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+        try:
+            self._exec.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+Maia3LiteBrain = MaiaPolicy
+
+# ------------------------------------------------------------------------------
+# [2.5] MOVE ANALYSIS / HYBRID RERANKER (Matilda Độc lập - Không dính HumanMoveSelector)
+# ------------------------------------------------------------------------------
+class HybridReranker:
+    """
+    Kết hợp đánh giá của StockfishCore và MaiaPolicy (arXiv:2606.25176v3).
+    Hoàn toàn độc lập: Chỉ gọi ChessUtils, KHÔNG phụ thuộc vào HumanMoveSelector.
+    """
+    _rng = random.Random()
+    _style_vec = np.zeros(32, dtype=np.float32)
+    _style_sigma = 0.0
+    _proj_rng = np.random.RandomState(26062517)
+    _MOVE_U, _, _MOVE_VT = np.linalg.svd(_proj_rng.randn(32, 12), full_matrices=False)
+    _MOVE_PROJ = _MOVE_U.T.astype(np.float32)
+
+    @classmethod
+    def reset_player_style_embedding(cls):
+        """
+        Khởi tạo Vector DNA Phong cách Cá nhân (85% DNA cố định + 15% biến thiên theo ván):
+        Sử dụng seed xác định theo số thứ tự ván đấu (_games_played) để không bị reset ngoài ý muốn.
+        """
+        dna_12d = np.array([-0.18, 0.58, 0.40, -0.10, 0.28, -0.05, 0.38, 0.35, -0.45, 0.28, 0.25, 0.72], dtype=np.float32)
+        base_32d = np.tanh(dna_12d @ cls._MOVE_PROJ)
+        game_seed = 202605 + getattr(HumanMoveSelector, "_games_played", 0) * 97
+        local_rng = random.Random(game_seed)
+        noise_32d = np.array([local_rng.gauss(0.0, 0.15) for _ in range(32)], dtype=np.float32)
+        raw = 0.85 * base_32d + 0.15 * noise_32d
+        nrm = float(np.linalg.norm(raw))
+        cls._style_vec = (raw / nrm) if nrm > 1e-5 else base_32d
+
+    @staticmethod
+    def _win_prob(my_ev: float, my_mate: int | None) -> float:
+        if my_mate is not None:
+            return 0.999 if my_mate > 0 else 0.001
+        return 1.0 / (1.0 + math.exp(-0.40 * _clamp(my_ev, -12.0, 12.0)))
+
+    @classmethod
+    def encode_move_fingerprint_32d(cls, board: chess.Board, move: chess.Move, phase: str) -> np.ndarray:
+        p = board.piece_at(move.from_square)
+        pt = p.piece_type if p else chess.PAWN
+        us = board.turn
+        ff, fr = chess.square_file(move.from_square), chess.square_rank(move.from_square)
+        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+        adv = ((tr - fr) if us == chess.WHITE else (fr - tr)) / 7.0
+        lat = abs(tf - ff) / 7.0
+        dist = math.hypot(tf - ff, tr - fr) / 9.9
+        is_cap = 1.0 if board.is_capture(move) else 0.0
+        is_chk = 1.0 if board.gives_check(move) else 0.0
+        is_cas = 1.0 if board.is_castling(move) else 0.0
+        to_ctr = 1.0 if move.to_square in CENTER_SQUARES else (0.5 if move.to_square in EXTENDED_CENTER else 0.0)
+        is_pawn_push = 1.0 if (pt == chess.PAWN and adv > 0 and not is_cap) else 0.0
+        victim = board.piece_at(move.to_square)
+        is_q_trade = 1.0 if (pt == chess.QUEEN and victim and victim.piece_type == chess.QUEEN) else 0.0
+        is_dev = 1.0 if (phase == "OPENING" and pt in (chess.KNIGHT, chess.BISHOP) and adv > 0) else 0.0
+        is_heavy = 1.0 if pt in (chess.ROOK, chess.QUEEN) else 0.0
+        flank = 1.0 if (pt == chess.PAWN and tf in (0, 1, 6, 7) and adv > 0) else 0.0
+
+        f12 = np.array([adv, lat, dist, is_cap, is_chk, is_cas, to_ctr, is_pawn_push, is_q_trade, is_dev, is_heavy, flank], dtype=np.float32)
+        phi = np.tanh(f12 @ cls._MOVE_PROJ)
+        nrm = float(np.linalg.norm(phi))
+        return (phi / nrm) if nrm > 1e-5 else phi
+
+    @classmethod
+    def compute_matilda_policy(cls, board: chess.Board, engine_cands: list, maia_logits: dict,
+                               phase: str, target_elo: int, secs_left: float, match_total_secs: float) -> dict:
+        legal = list(board.legal_moves)
+        if not legal:
+            return {}
+        sign = 1.0 if board.turn == chess.WHITE else -1.0
+
+        base_logits = {}
+        if maia_logits:
+            for m in legal:
+                base_logits[m.uci()] = float(maia_logits.get(m.uci(), -3.5))
+        else:
+            for m in legal:
+                base_logits[m.uci()] = ChessUtils.score_positional_prior(board, m, phase) * 2.2
+
+        sorted_prior = sorted(base_logits.items(), key=lambda x: x[1], reverse=True)
+        prior_rank = {u: rk + 1 for rk, (u, _) in enumerate(sorted_prior)}
+        max_prior_l = sorted_prior[0][1]
+
+        eng_map = {}
+        for rk, (mv, pd, rev, mate) in enumerate(engine_cands):
+            my_ev = rev * sign
+            my_m = None if mate is None else mate * sign
+            eng_map[mv.uci()] = (rk + 1, my_ev, my_m, cls._win_prob(my_ev, my_m))
+
+        best_eng_ev = max((v[1] for v in eng_map.values()), default=0.0)
+        best_eng_w = max((v[3] for v in eng_map.values()), default=0.5)
+
+        cand_ucis = list(dict.fromkeys(list(eng_map.keys()) + [u for u, _ in sorted_prior[:16]]))[:22]
+
+        log_b = math.log1p(max(30.0, match_total_secs)) / math.log1p(600.0)
+        clk_ratio = _clamp(secs_left / max(30.0, match_total_secs), 0.05, 1.0)
+        elo_norm = _clamp((target_elo - 1200.0) / 1650.0, 0.05, 1.15)
+        alpha_search = (0.85 + 2.75 * (elo_norm ** 1.35)) * (0.72 + 0.28 * log_b) * (0.70 + 0.30 * math.sqrt(clk_ratio))
+
+        if len(eng_map) >= 2:
+            evs = sorted([v[1] for v in eng_map.values()], reverse=True)
+            spread_gate = 1.18 if (evs[0] - evs[1]) >= 0.45 else 0.92
+        else:
+            spread_gate = 1.0
+
+        final_logits = dict(base_logits)
+        for u in cand_ucis:
+            mv_obj = chess.Move.from_uci(u)
+            if mv_obj not in board.legal_moves:
+                continue
+            p_rk = prior_rank.get(u, 16)
+            p_gap = max_prior_l - base_logits[u]
+            is_p_top1 = 1.0 if p_rk == 1 else 0.0
+
+            phi32 = cls.encode_move_fingerprint_32d(board, mv_obj, phase)
+            style_delta = (cls._style_sigma / math.sqrt(32.0)) * float(np.dot(phi32, cls._style_vec))
+
+            if u in eng_map:
+                e_rk, my_ev, my_m, w_i = eng_map[u]
+                cpl = max(0.0, best_eng_ev - my_ev)
+                dw = max(0.0, best_eng_w - w_i)
+                is_e_top1 = 1.0 if e_rk == 1 else 0.0
+
+                synergy = 0.32 * is_e_top1 + (0.24 if (e_rk <= 2 and p_rk <= 2) else 0.0)
+                loss_pen = alpha_search * spread_gate * (2.65 * dw + 0.42 * min(4.0, cpl))
+                if my_m is not None and my_m > 0:
+                    synergy += 2.20 / max(1, abs(my_m))
+                elif my_m is not None and my_m < 0:
+                    loss_pen += 5.50
+                if target_elo >= 1650 and cpl > 0.30 and ChessUtils.leaves_piece_hanging(board, mv_obj):
+                    loss_pen += 1.65 * elo_norm
+
+                delta_i = synergy - loss_pen + style_delta - 0.04 * min(3.0, p_gap) * (1.0 - is_p_top1)
+            else:
+                unscored_pen = alpha_search * (0.55 + 0.12 * min(6, p_rk))
+                delta_i = style_delta - unscored_pen
+
+            final_logits[u] = base_logits[u] + delta_i
+
+        m_max = max(final_logits.values())
+        exps = {u: math.exp(_clamp(l_val - m_max, -25.0, 25.0)) for u, l_val in final_logits.items()}
+        z_sum = sum(exps.values()) or 1.0
+        return {u: v / z_sum for u, v in exps.items()}
+
+
+MatildaResidualReranker = HybridReranker
+
+
+# ------------------------------------------------------------------------------
+# [2.6] HUMAN SIMULATION & GAME REVIEW LAYER (Tách biệt khỏi Lõi Engine)
+# ------------------------------------------------------------------------------
+class HumanMoveSelector:
+    """
+    Lớp Mô phỏng Hành vi Con người & Game Review (Chỉ chạy sau khi có kết quả từ Brain):
+    - Tủ Khai Cuộc cá nhân (HUMAN_OPENING_BOOK)
+    - MonkFish Simplification (Đổi quân khi dẫn trước, giữ phức tạp khi thua)
+    - Phân loại nước đi Chess.com (!!, !, 📖, ★, ✓, ?!, ?, ??) & Tôm sai lầm đối thủ
+    - Thời gian suy nghĩ theo Trạng thái Bàn cờ: Time(!!) > Time(!) > Time(★) > Time(📖)
+    """
+    _rng = random.Random()
+    _last_ponder_uci = None
+    _prev_think_s = 1.2
+    _prev_my_eval = 0.0
+    _tilt = 0.0
+    _games_played = 0
+    _session_fatigue = 0.0
+    _persona = {"speed": 1.0, "sd_k": 0.42, "premove_bias": 1.0}
+
+    last_move_meta = {
+        "sym": "★", "tag": "Tốt nhất", "color": "#22c55e",
+        "alt_sym": "✓", "alt_tag": "Tốt", "state_desc": ""
+    }
+
+    HUMAN_OPENING_BOOK = {
+        # 1. CẦM TRẮNG XUẤT PHÁT: Pha trộn e4 (50%), d4 (36%), Nimzo-Larsen b3 (14%)
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w": [("e2e4", 0.50), ("d2d4", 0.36), ("b2b3", 0.14)],
+        "rnbqkbnr/pppppppp/8/8/8/1P6/P1PPPPPP/RNBQKBNR b": [("e7e5", 0.55), ("d7d5", 0.45)],
+        "rnbqkbnr/pppp1ppp/8/4p3/8/1P6/P1PPPPPP/RNBQKBNR w": [("c1b2", 0.88), ("c2c4", 0.12)],
+
+        # 2. HỆ THỐNG VIENNA GAME & VIENNA GAMBIT (1.e4 e5 2.Nc3 Nf6/Nc6 3.f4/Bc4)
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.62), ("f1c4", 0.24), ("g1f3", 0.14)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.58), ("f1c4", 0.42)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f1c4", 0.64), ("f2f4", 0.24), ("g1f3", 0.12)],
+        "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("g8f6", 0.64), ("f8c5", 0.36)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("f1c4", 0.65), ("d2d4", 0.25), ("b1c3", 0.10)],
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("c2c3", 0.60), ("d2d3", 0.28), ("b2b4", 0.12)],
+
+        # 3. CHỐNG SICILIAN: Alapin (2.c3) & Chuỗi liên hoàn Grand Prix Attack (1.e4 c5 2.Nc3 Nc6/d6/e6 3.f4!)
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.48), ("c2c3", 0.38), ("g1f3", 0.14)],
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.68), ("f1b5", 0.20), ("g2g3", 0.12)],
+        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.72), ("g2g3", 0.28)],
+        "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.65), ("g1f3", 0.35)],
+        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("d2d4", 0.76), ("f1b5", 0.24)],
+
+        # 4. CHỐNG CARO-KANN: Chuỗi liên hoàn Fantasy Variation (1.e4 c6 2.d4 d5 3.f3!)
+        "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.84), ("b1c3", 0.16)],
+        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("f2f3", 0.74), ("b1c3", 0.26)],
+        "rnbqkbnr/pp2pppp/2p5/8/3Pp3/5P2/PPP3PP/RNBQKBNR w": [("f3e4", 0.92), ("b1c3", 0.08)],
+
+        # 5. CHỐNG PHÁP: 1.e4 e6 2.d4 d5 3.Nc3/e5 & 2.b3 (Réti-French Gambit)
+        "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.78), ("b2b3", 0.22)],
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 0.64), ("e4e5", 0.36)],
+
+        # 6. CẦM TRẮNG 1.d4: Chuỗi liên hoàn Jobava London (1.d4 d5/Nf6 2.Nc3 + 3.Bf4) & Trompowsky (2.Bg5)
+        "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w": [("b1c3", 0.74), ("c1f4", 0.26)],
+        "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/2N5/PPP1PPPP/R1BQKBNR w": [("c1f4", 0.84), ("c1g5", 0.16)],
+        "rnbqkbnr/pp2pppp/2p5/3p4/3P4/2N5/PPP1PPPP/R1BQKBNR w": [("c1f4", 0.80), ("e2e4", 0.20)],
+        "rnbqkb1r/pppppppp/5n2/8/3P4/8/PPP1PPPP/RNBQKBNR w": [("b1c3", 0.48), ("c1g5", 0.36), ("c1f4", 0.16)],
+        "rnbqkb1r/pppppppp/5n2/8/3P4/2N5/PPP1PPPP/R1BQKBNR b": [("d7d5", 0.75), ("g7g6", 0.25)],
+
+        # 7. CẦM ĐEN CHỐNG 1.e4: Scandinavian Hiện đại (1...d5 2.exd5 Nf6) & Hyper-Accelerated Dragon (2...g6)
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b": [("d7d5", 0.46), ("c7c5", 0.36), ("g7g6", 0.18)],
+        "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4d5", 0.90), ("b1c3", 0.10)],
+        "rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR b": [("g8f6", 0.82), ("d8d5", 0.18)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("g7g6", 0.58), ("d7d6", 0.26), ("b8c6", 0.16)],
+
+        # 8. CẦM ĐEN CHỐNG 1.d4: Chuỗi liên hoàn Budapest Gambit (1.d4 Nf6 2.c4 e5 3.dxe5 Ng4) & Albin Countergambit
+        "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b": [("g8f6", 0.70), ("d7d5", 0.18), ("f7f5", 0.12)],
+        "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b": [("e7e5", 0.62), ("c7c5", 0.24), ("g7g6", 0.14)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/2PP4/8/PP2PPPP/RNBQKBNR w": [("d4e5", 0.85), ("d4d5", 0.15)],
+        "rnbqkb1r/pppp1ppp/5n2/4P3/2P5/8/PP2PPPP/RNBQKBNR b": [("f6g4", 0.86), ("f6e4", 0.14)],
+        "rnbqkbnr/ppp1pppp/8/3p4/2PP4/8/PP2PPPP/RNBQKBNR b": [("e7e5", 0.56), ("c7c6", 0.28), ("e7e6", 0.16)],
+    }
+    _repertoire_ext = None
+    _repertoire_mtime = 0.0
+
+    @classmethod
+    def get_book_entry(cls, b_key: str):
+        rep_p = os.path.join(BASE_DIR, "repertoire.json")
+        try:
+            if os.path.isfile(rep_p):
+                mt = os.path.getmtime(rep_p)
+                if cls._repertoire_ext is None or mt != cls._repertoire_mtime:
+                    with open(rep_p, "r", encoding="utf-8") as f:
+                        cls._repertoire_ext = json.load(f)
+                    cls._repertoire_mtime = mt
+        except Exception:
+            pass
+        src_map = cls._repertoire_ext if isinstance(cls._repertoire_ext, dict) else cls.HUMAN_OPENING_BOOK
+        raw = src_map.get(b_key)
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            return raw.get("moves", []), float(raw.get("tol", 0.32)), bool(raw.get("engine_ok", True))
+        return raw, 0.32, True
+
+    detect_game_phase = staticmethod(ChessUtils.detect_game_phase)
+    _is_threatened = staticmethod(ChessUtils.is_threatened)
+    leaves_piece_hanging = classmethod(lambda cls, b, m: ChessUtils.leaves_piece_hanging(b, m))
+    is_fast_reflex_position = staticmethod(ChessUtils.is_fast_reflex_position)
+    compute_board_tension = staticmethod(ChessUtils.compute_board_tension)
+
+    @classmethod
+    def reset_session_persona(cls):
+        cls._games_played += 1
+        cls._last_ponder_uci = None
+        cls._prev_think_s = cls._rng.uniform(0.8, 1.4)
+        cls._prev_my_eval = 0.0
+        cls._tilt = 0.0
+        if cls._games_played >= 3 and (cls._games_played % 4 == 0 or cls._rng.random() < 0.22):
+            cls._session_fatigue = cls._rng.uniform(0.22, 0.45)
+        else:
+            cls._session_fatigue = cls._rng.uniform(-0.06, 0.14)
+        cls._persona = {
+            "speed": _clamp(cls._rng.lognormvariate(0.0, 0.14), 0.78, 1.25),
+            "sd_k": _clamp(cls._rng.uniform(0.34, 0.52), 0.34, 0.52),
+            "premove_bias": _clamp(cls._rng.uniform(0.85, 1.20), 0.85, 1.20),
+        }
+        HybridReranker.reset_player_style_embedding()
+
+    @classmethod
+    def _detect_true_bait_move(cls, board: chess.Board, move: chess.Move, cp_loss: float) -> float:
+        """
+        Mô phỏng 2-ply có kiểm tra tính hợp lệ (loại bỏ sai số quân bị ghim và bỏ ngoại lệ vic_val >= 500):
+        1. Nước đi `move` đã được Stockfish xác nhận mạnh (cp_loss <= 0.14).
+        2. Đặt quân vào ô mà đối phương có nước ăn HỢP LỆ (`legal_moves`) nhìn như lời vật chất.
+        3. Sau khi đối phương ăn (`board.push(opp_cap)`), ta có nước phản kích hợp lệ (`my_reply`)
+           thu lại vật chất một cách AN TOÀN (ô ăn lại không bị đối phương ăn tiếp hoặc đổi lời ròng >= 180 cp).
+        """
+        if cp_loss > 0.14:
+            return 0.0
+        us = board.turn
+        them = not us
+        mover = board.piece_at(move.from_square)
+        if not mover or mover.piece_type == chess.KING:
+            return 0.0
+        mover_val = PIECE_VALUES.get(mover.piece_type, 100)
+        cap_p = board.piece_at(move.to_square)
+        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
+
+        if captured_val >= mover_val - 50:
+            return 0.0
+
+        board.push(move)
+        try:
+            if board.is_check():
+                return 0.0
+            legal_captures = [
+                opp_m for opp_m in board.legal_moves
+                if opp_m.to_square == move.to_square and board.is_capture(opp_m)
+            ]
+            if not legal_captures:
+                return 0.0
+
+            legal_captures.sort(
+                key=lambda m: PIECE_VALUES.get(board.piece_at(m.from_square).piece_type, 100) if board.piece_at(m.from_square) else 100
+            )
+            opp_cap = legal_captures[0]
+            atk_p = board.piece_at(opp_cap.from_square)
+            atk_val = PIECE_VALUES.get(atk_p.piece_type, 100) if atk_p else 100
+
+            defended_pseudo = board.is_attacked_by(us, move.to_square)
+            looks_like_loss = (not defended_pseudo) or (mover_val - atk_val >= 180)
+            if not looks_like_loss:
+                return 0.0
+
+            board.push(opp_cap)
+            try:
+                net_loss_if_taken = mover_val - captured_val
+                has_safe_punishment = False
+
+                for my_reply in board.legal_moves:
+                    if board.is_capture(my_reply):
+                        vic = board.piece_at(my_reply.to_square)
+                        vic_val = PIECE_VALUES.get(vic.piece_type, 0) if vic else 0
+                        my_atk = board.piece_at(my_reply.from_square)
+                        my_atk_val = PIECE_VALUES.get(my_atk.piece_type, 100) if my_atk else 100
+                        if vic_val >= net_loss_if_taken - 20:
+                            board.push(my_reply)
+                            opp_can_recap = any(
+                                m_op.to_square == my_reply.to_square and board.is_capture(m_op)
+                                for m_op in board.legal_moves
+                            )
+                            is_mate_now = board.is_checkmate()
+                            board.pop()
+                            if is_mate_now or (not opp_can_recap) or (vic_val - my_atk_val >= net_loss_if_taken):
+                                has_safe_punishment = True
+                                break
+                    elif board.gives_check(my_reply):
+                        board.push(my_reply)
+                        is_mate_now = board.is_checkmate()
+                        board.pop()
+                        if is_mate_now:
+                            has_safe_punishment = True
+                            break
+
+                if not has_safe_punishment:
+                    return 0.0
+                return 0.72 if mover_val >= 320 else 0.42
+            finally:
+                board.pop()
+        finally:
+            board.pop()
+
+    @classmethod
+    def score_personal_dna(cls, board: chess.Board, move: chess.Move, phase: str, my_eval: float = 0.0, cp_loss: float = 0.0) -> tuple:
+        """He so phong cach tinh gon: chi uu tien nguyen ly co vua chuan (doi quan khi thang, giu phuc tap khi thua, Outpost Ma) khi cp_loss <= 0.12."""
+        prior_sc = ChessUtils.score_positional_prior(board, move, phase)
+        p = board.piece_at(move.from_square)
+        if not p or cp_loss > 0.14:
+            return (prior_sc, 0.0, False)
+        us, them, pt = board.turn, not board.turn, p.piece_type
+        victim = board.piece_at(move.to_square)
+        is_cap = board.is_capture(move)
+        v_val = PIECE_VALUES.get(victim.piece_type, 100) if victim else 0
+        a_val = PIECE_VALUES.get(pt, 100)
+        dna_sc = 0.0
+        my_king = board.king(us)
+        king_under_fire = board.is_check()
+        if my_king is not None and not king_under_fire:
+            k_zone = chess.BB_KING_ATTACKS[my_king] | chess.BB_SQUARES[my_king]
+            king_under_fire = sum(1 for sq_k in chess.scan_forward(k_zone) if board.is_attacked_by(them, sq_k)) >= 2
+
+        if is_cap and victim:
+            if my_eval >= 2.20:
+                if pt == chess.QUEEN and victim.piece_type == chess.QUEEN:
+                    dna_sc += 0.24
+                elif v_val >= 320 and abs(v_val - a_val) <= 50:
+                    dna_sc += 0.16
+            elif my_eval <= -1.20 and not king_under_fire:
+                if pt == chess.QUEEN and victim.piece_type == chess.QUEEN:
+                    dna_sc -= 0.24
+                elif pt == chess.ROOK and victim.piece_type == chess.ROOK:
+                    dna_sc -= 0.14
+        elif (not is_cap) and (not king_under_fire) and ChessUtils.is_threatened(board, move.from_square, us):
+            dna_sc += 0.14
+        if pt == chess.KNIGHT:
+            out_bonus, _ = cls._evaluate_knight_outpost(board, move)
+            dna_sc += min(0.22, out_bonus * 0.50)
+        if board.gives_check(move) and cp_loss <= 0.08:
+            dna_sc += 0.10
+        return (prior_sc, max(-0.26, min(0.26, dna_sc)), False)
+
+    @classmethod
+    def _evaluate_knight_outpost(cls, board: chess.Board, move: chess.Move) -> tuple:
+        """
+        Kiểm tra Outpost Mã chuẩn lý thuyết trên bàn cờ SAU khi đi (`board.push(move)`):
+        - Kiểm tra Tốt đối phương bắt Mã bằng `board.legal_moves` (loại bỏ Tốt địch đang bị ghim).
+        - Kiểm tra Tốt đồng minh bảo vệ Mã KHÔNG bị ghim tuyệt đối vào Vua mình.
+        """
+        us = board.turn
+        them = not us
+        p = board.piece_at(move.from_square)
+        if not p or p.piece_type != chess.KNIGHT:
+            return (0.0, False)
+
+        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+        if tf in (0, 7):
+            return (0.0, False)
+        if not ((us == chess.WHITE and tr in (4, 5)) or (us == chess.BLACK and tr in (2, 3))):
+            return (0.0, False)
+
+        board.push(move)
+        try:
+            legal_enemy_pawn_cap = any(
+                m_op.to_square == move.to_square and board.piece_at(m_op.from_square) == chess.Piece(chess.PAWN, them)
+                for m_op in board.legal_moves
+            )
+            if legal_enemy_pawn_cap:
+                return (0.0, False)
+
+            pawn_supported = any(
+                board.piece_at(sq_s) == chess.Piece(chess.PAWN, us) and not board.is_pinned(us, sq_s)
+                for sq_s in board.attackers(us, move.to_square)
+            )
+            if not pawn_supported:
+                return (0.12, False)
+
+            chaser_rank = (tr + 2) if us == chess.WHITE else (tr - 2)
+            stop_rank = (tr + 1) if us == chess.WHITE else (tr - 1)
+            can_be_chased = False
+            if 0 <= chaser_rank <= 7 and 0 <= stop_rank <= 7:
+                for adj_f in (tf - 1, tf + 1):
+                    if 0 <= adj_f <= 7:
+                        sq_from = chess.square(adj_f, chaser_rank)
+                        sq_to = chess.square(adj_f, stop_rank)
+                        if chess.Move(sq_from, sq_to) in board.legal_moves and board.piece_at(sq_from) == chess.Piece(chess.PAWN, them):
+                            can_be_chased = True
+                            break
+
+            if can_be_chased:
+                return (0.18, False)
+
+            bonus = 0.46 if tf in (2, 3, 4, 5) else 0.34
+            return (bonus, bonus >= 0.44)
+        finally:
+            board.pop()
+
+    @classmethod
+    def score_human_style(cls, board: chess.Board, move: chess.Move, phase: str, my_eval: float = 0.0, cp_loss: float = 0.0) -> float:
+        prior_sc, dna_sc, _ = cls.score_personal_dna(board, move, phase, my_eval, cp_loss)
+        return prior_sc + dna_sc
+
+    @staticmethod
+    def expected_points(ev_pawns: float, mate: int | None = None) -> float:
+        """
+        Mô hình Xác suất thắng Kỳ vọng (Expected Points E in [0.0, 1.0]) chuẩn Lichess / WintrCat / Chess.com:
+        E(cp) = 1 / (1 + exp(-0.00368208 * cp))
+        """
+        if mate is not None:
+            if mate > 0:
+                return max(0.960, 1.0 - 0.002 * min(15, abs(mate)))
+            return min(0.040, 0.002 * min(15, abs(mate)))
+        return 1.0 / (1.0 + math.exp(-0.368208 * _clamp(ev_pawns, -15.0, 15.0)))
+
+    @staticmethod
+    def compute_move_accuracy(ep_before: float, ep_after: float) -> float:
+        """
+        Công thức tính Độ chính xác nước đi (Accuracy % từ 0..100%) chính thức của Lichess & WintrCat:
+        Accuracy% = 103.1668 * exp(-0.04354 * winPercentLost) - 3.1669
+        """
+        win_pct_lost = max(0.0, (ep_before - ep_after) * 100.0)
+        acc = 103.1668 * math.exp(-0.04354 * win_pct_lost) - 3.1669
+        return _clamp(acc, 0.0, 100.0)
+
+    @classmethod
+    def _is_true_wintrcat_sacrifice(cls, board: chess.Board, move: chess.Move) -> bool:
+        """
+        Thuật toán Danger Levels & SEE Sacrifice chuẩn WintrCat/freechess:
+        Kiểm tra nước đi có thực sự thí quân (cho phép đối phương ăn lời ròng >= 180 cp theo SEE)
+        mà không phải là đổi quân ngang giá!
+        """
+        mover_p = board.piece_at(move.from_square)
+        if not mover_p or mover_p.piece_type == chess.KING:
+            return False
+        cap_p = board.piece_at(move.to_square)
+        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
+
+        board.push(move)
+        try:
+            max_opp_see_gain = 0
+            for opp_m in board.legal_moves:
+                if not board.is_capture(opp_m):
+                    continue
+                victim = board.piece_at(opp_m.to_square)
+                if not victim or PIECE_VALUES.get(victim.piece_type, 0) < 320:
+                    continue
+                see_g = ChessUtils.see_capture_gain(board, opp_m)
+                if see_g > max_opp_see_gain:
+                    max_opp_see_gain = see_g
+            return (max_opp_see_gain - captured_val) >= 180
+        finally:
+            board.pop()
+
+    @classmethod
+    def classify_chesscom_move(cls, board: chess.Board, chosen_c, best_c, gap: float, is_book: bool = False, second_c=None) -> tuple:
+        """
+        Bộ phân loại nước đi chuẩn 10 cấp độ của Chess.com & WintrCat (freechess):
+        - Brilliant (!!): Thí quân qua kiểm định SEE + ep_loss <= 0.020 + Thế cờ không thua (0.44 <= ep_chosen) & chưa thắng trắng trước đó (ep_best <= 0.92).
+        - Great (!)     : Nước đi tốt duy nhất (ep_gap >= 0.16) hoặc cứu vãn thế cờ từ thua sang cân bằng/thắng.
+        - Best (★)      : Nước #1 của Engine hoặc ep_loss <= 0.005 (0 - 0.5% Win%).
+        - Excellent (✓) : 0.005 < ep_loss <= 0.020 (0.5 - 2.0% Win%).
+        - Good (👍)     : 0.020 < ep_loss <= 0.050 (2.0 - 5.0% Win%).
+        - Miss (✖)      : Đang có Mate hoặc thắng rõ (ep_best >= 0.78, ep_gap >= 0.14) mà đánh rơi lợi thế.
+        - Inaccuracy (?!): 0.050 < ep_loss <= 0.100 (5.0 - 10.0% Win%).
+        - Mistake (?)   : 0.100 < ep_loss <= 0.200 (10.0 - 20.0% Win%).
+        - Blunder (??)  : ep_loss > 0.200 (>= 20.0% Win%) hoặc đi vào Mate âm.
+        """
+        if is_book:
+            return ("📖", "Sách", "#d97706")
+        if chosen_c is None or best_c is None:
+            return ("★", "Tốt nhất", "#22c55e")
+
+        n_legal = board.legal_moves.count()
+        if n_legal == 1:
+            return ("□", "Bắt buộc", "#94a3b8")
+
+        m = chosen_c.move
+        ep_best = cls.expected_points(best_c.my_raw_ev, best_c.my_mate)
+        ep_chosen = cls.expected_points(chosen_c.my_raw_ev, chosen_c.my_mate)
+        ep_loss = max(0.0, ep_best - ep_chosen)
+        ep_second = cls.expected_points(second_c.my_raw_ev, second_c.my_mate) if second_c else max(0.0, ep_best - 0.22)
+        ep_gap = max(0.0, ep_best - ep_second)
+
+        last_m = board.peek() if board.move_stack else None
+        is_recap = bool(last_m and m.to_square == last_m.to_square and board.is_capture(m))
+
+        # 1. Nước đi Xuất thần (!! Brilliant) - Chuẩn WintrCat & Chess.com (Không đòi hỏi ep_gap cao)
+        if (not is_recap) and ep_loss <= 0.020 and 0.44 <= ep_chosen and ep_best <= 0.92 and best_c.my_mate is None:
+            if cls._is_true_wintrcat_sacrifice(board, m):
+                return ("!!", "Xuất thần", "#06b6d4")
+
+        # 2. Nước đi Xuất sắc (! Great Move) - Nước duy nhất giữ ưu thế hoặc cứu vãn ván cờ
+        is_only_good_move = (ep_gap >= 0.16 and 0.25 <= ep_chosen <= 0.92)
+        is_saving_move = (ep_best >= 0.46 and ep_second <= 0.34 and ep_gap >= 0.12)
+        if (not is_recap) and (m == best_c.move or ep_loss <= 0.008) and (is_only_good_move or is_saving_move) and n_legal >= 3:
+            return ("!", "Xuất sắc", "#3b82f6")
+
+        # 3. Nước đi Tốt nhất (★ Best), Tuyệt vời (✓ Excellent), Tốt (👍 Good)
+        if m == best_c.move or ep_loss <= 0.005:
+            return ("★", "Tốt nhất", "#22c55e")
+        if ep_loss <= 0.020:
+            return ("✓", "Tuyệt vời", "#84cc16")
+        if ep_loss <= 0.050:
+            return ("👍", "Tốt", "#65a30d")
+
+        # 4. Bỏ lỡ cơ hội thắng / Bỏ lỡ Mate (✖ Miss)
+        missed_mate = (best_c.my_mate is not None and best_c.my_mate > 0 and (chosen_c.my_mate is None or chosen_c.my_mate <= 0))
+        missed_tactical_win = (ep_best >= 0.76 and ep_gap >= 0.14 and ep_loss >= 0.090 and 0.35 <= ep_chosen <= 0.62)
+        if missed_mate or missed_tactical_win:
+            return ("✖", "Bỏ lỡ", "#f43f5e")
+
+        # 5. Hơi yếu (?! Inaccuracy), Sai lầm (? Mistake), Ngớ ngẩn (?? Blunder)
+        if chosen_c.my_mate is not None and chosen_c.my_mate < 0 and (best_c.my_mate is None or best_c.my_mate >= 0):
+            return ("??", "Ngớ ngẩn", "#ef4444")
+        if ep_loss <= 0.100:
+            return ("?!", "Hơi yếu", "#eab308")
+        if ep_loss <= 0.200:
+            return ("?", "Sai lầm", "#f97316")
+        return ("??", "Ngớ ngẩn", "#ef4444")
+
+    @classmethod
+    def evaluate_opponent_last_move(cls, board: chess.Board, prev_info, cur_white_ev: float, cur_white_mate: int | None = None) -> tuple:
+        """
+        Chấm điểm nước vừa đi của Đối thủ bằng đúng hệ quy chiếu WintrCat / Chess.com:
+        prev_info có thể là float (prev_white_ev) hoặc tuple (best_white_ev, second_white_ev, best_uci, best_white_mate).
+        """
+        if not board.move_stack:
+            return ("", None, "", "", 0.0)
+        last_m = board.peek()
+        u_str = last_m.uci()
+        if prev_info is None:
+            return (f"[Địch: {u_str} (★ Tốt nhất)] ", last_m, "★", "#22c55e", 0.0)
+
+        if isinstance(prev_info, tuple):
+            prev_white_ev, sec_white_ev, best_uci, prev_white_mate = prev_info
+        else:
+            prev_white_ev = float(prev_info)
+            sec_white_ev = prev_white_ev
+            best_uci = ""
+            prev_white_mate = None
+
+        opp_is_white = (board.turn == chess.BLACK)
+        sign_opp = 1 if opp_is_white else -1
+        opp_ev_before = prev_white_ev * sign_opp
+        opp_sec_before = sec_white_ev * sign_opp
+        opp_ev_after = cur_white_ev * sign_opp
+        opp_mate_before = (prev_white_mate * sign_opp) if prev_white_mate is not None else None
+        opp_mate_after = (cur_white_mate * sign_opp) if cur_white_mate is not None else None
+
+        # Nếu đối thủ đi đúng nước #1 của Stockfish tại thế cờ trước đó -> ep_loss = 0.0
+        played_engine_top1 = bool(best_uci and u_str == best_uci)
+        opp_cp_loss = 0.0 if played_engine_top1 else max(0.0, opp_ev_before - opp_ev_after)
+
+        ep_before = cls.expected_points(opp_ev_before, opp_mate_before)
+        ep_sec_before = cls.expected_points(opp_sec_before, None)
+        ep_after = ep_before if played_engine_top1 else cls.expected_points(opp_ev_after, opp_mate_after)
+        ep_loss = max(0.0, ep_before - ep_after)
+        ep_gap = max(0.0, ep_before - ep_sec_before)
+        acc_opp = cls.compute_move_accuracy(ep_before, ep_after)
+
+        # Kiểm tra xem đối thủ có vừa đi nước Sách, Xuất thần (!!), hay Xuất sắc (!) không
+        b_before = board.copy()
+        b_before.pop()
+        n_legal_opp = b_before.legal_moves.count()
+        prev_last_m = b_before.peek() if b_before.move_stack else None
+        is_opp_recap = bool(prev_last_m and last_m.to_square == prev_last_m.to_square and b_before.is_capture(last_m))
+        b_key_opp = b_before.board_fen() + (" w" if b_before.turn == chess.WHITE else " b")
+        in_book = (board.fullmove_number <= 6 and ep_loss <= 0.015) or any(u == u_str for u, _ in cls.HUMAN_OPENING_BOOK.get(b_key_opp, []))
+
+        if n_legal_opp == 1:
+            sym, tag, col = ("□", "Bắt buộc", "#94a3b8")
+        elif in_book and board.fullmove_number <= 6:
+            sym, tag, col = ("📖", "Sách", "#d97706")
+        elif (not is_opp_recap) and ep_loss <= 0.020 and 0.44 <= ep_after <= 0.92 and opp_mate_before is None and cls._is_true_wintrcat_sacrifice(b_before, last_m):
+            sym, tag, col = ("!!", "Xuất thần!", "#06b6d4")
+        elif (not is_opp_recap) and (played_engine_top1 or ep_loss <= 0.008) and ep_gap >= 0.16 and 0.25 <= ep_after <= 0.92 and n_legal_opp >= 3:
+            sym, tag, col = ("!", "Xuất sắc!", "#3b82f6")
+        elif played_engine_top1 or ep_loss <= 0.005:
+            sym, tag, col = ("★", "Tốt nhất", "#22c55e")
+        elif ep_loss <= 0.020:
+            sym, tag, col = ("✓", "Tuyệt vời", "#84cc16")
+        elif ep_loss <= 0.050:
+            sym, tag, col = ("👍", "Tốt", "#65a30d")
+        elif ((opp_mate_before is not None and opp_mate_before > 0 and (opp_mate_after is None or opp_mate_after <= 0))
+              or (ep_before >= 0.76 and ep_gap >= 0.14 and ep_loss >= 0.090 and 0.35 <= ep_after <= 0.62)):
+            sym, tag, col = ("✖", "Bỏ lỡ!", "#f43f5e")
+        elif opp_mate_after is not None and opp_mate_after < 0 and (opp_mate_before is None or opp_mate_before >= 0):
+            sym, tag, col = ("??", "Ngớ ngẩn!", "#ef4444")
+        elif ep_loss <= 0.100:
+            sym, tag, col = ("?!", "Hơi yếu", "#eab308")
+        elif ep_loss <= 0.200:
+            sym, tag, col = ("?", "Sai lầm", "#f97316")
+        else:
+            sym, tag, col = ("??", "Ngớ ngẩn!", "#ef4444")
+
+        loss_s = f" -{opp_cp_loss:.1f}" if (ep_loss >= 0.050 and opp_cp_loss >= 0.30) else f" {acc_opp:.0f}%"
+        return (f"[Địch: {u_str} ({sym} {tag}{loss_s})] ", last_m, sym, col, acc_opp)
+
+    @classmethod
+    def analyze_board_state_complexity(cls, board: chess.Board, cs: list, gap: float, phase: str, matched_p: bool) -> tuple:
+        us = board.turn
+        them = not us
+        mv_num = board.fullmove_number
+
+        entropy = 0.0
+        if len(cs) >= 2:
+            best_ev = cs[0].my_raw_ev
+            exps = [math.exp(_clamp(-2.8 * max(0.0, best_ev - c.my_raw_ev), -12.0, 0.0)) for c in cs[:6]]
+            z = sum(exps) or 1.0
+            probs = [e / z for e in exps]
+            entropy = -sum(p * math.log(max(1e-6, p)) for p in probs)
+
+        in_check = board.is_check()
+        threatened_major = sum(
+            1 for sq in chess.SQUARES
+            if board.color_at(sq) == us and PIECE_VALUES.get(board.piece_type_at(sq), 0) >= 320 and ChessUtils.is_threatened(board, sq, us)
+        )
+
+        my_king = board.king(us)
+        king_danger = 0.0
+        if my_king is not None:
+            king_zone = chess.BB_KING_ATTACKS[my_king] | chess.BB_SQUARES[my_king]
+            for sq in chess.scan_forward(king_zone):
+                if board.is_attacked_by(them, sq):
+                    king_danger += 0.22
+
+        t = ChessUtils.compute_board_tension(board)
+        out_of_book_pause = (6 <= mv_num <= 10 and phase == "MIDDLEGAME" and not matched_p)
+
+        mult = 0.75 + 0.65 * entropy + 0.55 * t + min(0.75, king_danger)
+        reason = "Chuẩn"
+
+        if in_check and board.legal_moves.count() >= 3:
+            mult += 0.45
+            reason = "Bị chiếu"
+        elif threatened_major >= 1 and not matched_p:
+            mult += 0.55
+            reason = "Bị đe dọa"
+        elif entropy >= 1.05 and phase == "MIDDLEGAME":
+            mult += 0.65
+            reason = "Nhiều hướng"
+        elif out_of_book_pause:
+            mult += 0.40
+            reason = "Lập kế hoạch"
+        elif not matched_p and mv_num > 6 and t >= 0.45:
+            mult += 0.30
+            reason = "Tính biến"
+
+        return (_clamp(mult, 0.55, 3.60), reason)
+
+    @classmethod
+    def estimate_pacing(cls, board: chess.Board, m: chess.Move, ponder: chess.Move,
+                        gap: float, phase: str, secs_left: float = 180.0,
+                        match_total_secs: float = 180.0, policy_probs: dict = None,
+                        is_book: bool = False, move_sym: str = "★", cs: list = None,
+                        is_signature_move: bool = False) -> tuple:
+        last_m = board.peek() if board.move_stack else None
+        legal_moves = list(board.legal_moves)
+        n_legal = len(legal_moves)
+        is_cap = bool(m and board.is_capture(m))
+        recap = bool(last_m and m and m.to_square == last_m.to_square and is_cap)
+        recap_count = sum(1 for lm in legal_moves if last_m and lm.to_square == last_m.to_square and board.is_capture(lm)) if last_m else 0
+        matched_p = bool(last_m and cls._last_ponder_uci and last_m.uci() == cls._last_ponder_uci)
+        cls._last_ponder_uci = ponder.uci() if ponder else None
+        mv_num = board.fullmove_number
+        is_bullet_1p = (match_total_secs <= 65.0)
+        is_blitz_3p = (match_total_secs <= 195.0)
+
+        # 0. Chế độ Sinh tồn khi đồng hồ còn dưới 15 giây (Kích hoạt ở mọi nước đi)
+        if secs_left < 15.0:
+            s = _clamp(cls._rng.lognormvariate(math.log(0.30), 0.25), 0.18, 0.48)
+            cls._prev_think_s = s
+            return f"Siêu tốc {s:.1f}s", f"{s:.1f}s"
+
+        # 1. Nước đi hợp lệ duy nhất trên bàn cờ
+        if n_legal == 1:
+            low_b, high_b = (0.25, 0.62) if is_blitz_3p else (0.32, 0.78)
+            s = _clamp(cls._rng.lognormvariate(math.log((low_b + high_b) * 0.46), 0.22), low_b, high_b)
+            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
+            return f"Bắt buộc {s:.1f}s", f"{s:.1f}s"
+
+        # 2. Tủ Khai Cuộc Cá Nhân
+        if is_book or move_sym == "📖":
+            base_bk = 0.58 if is_blitz_3p else 0.82
+            s = _clamp(cls._rng.lognormvariate(math.log(base_bk), 0.28), 0.35, 1.35 if is_blitz_3p else 1.75)
+            cls._prev_think_s = s
+            return f"Tủ cá nhân {s:.1f}s", f"{s:.1f}s"
+
+        # 3. Phân biệt "Ăn lại hiển nhiên" và "Ăn lại có tính toán"
+        if recap and not is_signature_move:
+            if recap_count == 1 and gap >= 0.85:
+                low_r, high_r = (0.30, 0.72) if is_blitz_3p else (0.38, 0.90)
+                s = _clamp(cls._rng.lognormvariate(math.log((low_r + high_r) * 0.47), 0.24), low_r, high_r)
+                cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
+                return f"Phản xạ {s:.1f}s", f"{s:.1f}s"
+            elif gap >= 0.35:
+                low_r, high_r = (0.58, 1.28) if is_blitz_3p else (0.75, 1.65)
+                s = _clamp(cls._rng.lognormvariate(math.log((low_r + high_r) * 0.48), 0.26), low_r, high_r)
+                cls._prev_think_s = 0.30 * cls._prev_think_s + 0.70 * s
+                return f"Ăn lại {s:.1f}s", f"{s:.1f}s"
+
+        # 4. Đoán trúng nước Ponder hoặc đang trong Chuỗi Kế Hoạch (_plan_chain_left)
+        if matched_p and not is_signature_move and not board.is_check():
+            low_p, high_p = (0.45, 1.15) if is_blitz_3p else (0.55, 1.38)
+            s = _clamp(cls._rng.lognormvariate(math.log((low_p + high_p) * 0.46), 0.26), low_p, high_p)
+            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
+            return f"Đã tính trước {s:.1f}s", f"{s:.1f}s"
+        if getattr(cls, "_plan_chain_left", 0) > 0 and not board.is_check() and ChessUtils.compute_board_tension(board) < 0.65:
+            cls._plan_chain_left -= 1
+            low_p, high_p = (0.50, 1.25) if is_blitz_3p else (0.62, 1.50)
+            s = _clamp(cls._rng.lognormvariate(math.log((low_p + high_p) * 0.47), 0.25), low_p, high_p)
+            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
+            return f"Theo kế hoạch {s:.1f}s", f"{s:.1f}s"
+
+        # 5. Khi đồng hồ còn dưới 35 giây
+        if secs_left < 35.0:
+            s = _clamp(cls._rng.lognormvariate(math.log(0.58), 0.28), 0.30, 1.15)
+            cls._prev_think_s = s
+            return f"Gấp {s:.1f}s", f"{s:.1f}s"
+
+        # 6. System 2: Phân tích độ phức tạp bàn cờ & Nhịp ngâm ý tưởng cá nhân (chỉ ngâm khi còn >= 50s)
+        state_mult, state_reason = cls.analyze_board_state_complexity(board, cs or [], gap, phase, matched_p)
+        if is_signature_move and secs_left >= 50.0:
+            state_mult *= cls._rng.uniform(1.15, 1.30)
+            state_reason = "Ý tưởng riêng"
+
+        if is_bullet_1p:
+            u_curve = 0.38 + 0.52 * math.exp(-((mv_num - 16.0) ** 2) / (2.0 * (9.5 ** 2)))
+            tc_scale = _clamp(secs_left / 50.0, 0.40, 1.05)
+            best_min_floor = 0.25
+            best_max_cap = min(2.40, max(0.80, secs_left * 0.06))
+        elif is_blitz_3p:
+            u_curve = 0.85 + 1.30 * math.exp(-((mv_num - 17.0) ** 2) / (2.0 * (10.5 ** 2)))
+            tc_scale = _clamp(secs_left / 145.0, 0.55, 1.20)
+            best_min_floor = 0.48 if phase != "OPENING" else 0.38
+            best_max_cap = min(11.50, max(2.60, secs_left * 0.11))
+        else:
+            u_curve = 1.35 + 2.35 * math.exp(-((mv_num - 18.0) ** 2) / (2.0 * (11.5 ** 2)))
+            tc_scale = _clamp((match_total_secs / 180.0) ** 0.45, 1.00, 1.85) * _clamp(secs_left / 180.0, 0.60, 1.25)
+            best_min_floor = 0.85 if phase != "OPENING" else 0.60
+            best_max_cap = min(22.00, max(5.00, secs_left * 0.14))
+
+        type_mod = 0.75 if is_cap else (0.68 if matched_p else 1.05)
+        mean_best = max(best_min_floor, u_curve * state_mult * type_mod * tc_scale * cls._persona["speed"] * (1.0 - 0.12 * cls._tilt))
+
+        sd = 0.28 + 0.52 * mean_best
+        sigma = math.sqrt(math.log(1.0 + (sd / mean_best) ** 2))
+        mu = math.log(mean_best) - 0.5 * (sigma ** 2)
+        sampled_best = cls._rng.lognormvariate(mu, sigma)
+
+        if (not matched_p) and state_mult >= 1.52 and secs_left >= 55.0 and cls._rng.random() < 0.34:
+            sampled_best *= cls._rng.uniform(1.65, 2.45)
+            cls._plan_chain_left = cls._rng.randint(1, 3)
+
+        s = _clamp(0.12 * cls._prev_think_s + 0.88 * sampled_best, best_min_floor, max(best_min_floor + 0.5, best_max_cap))
+        cls._prev_think_s = s
+
+        if s >= 4.5:
+            tag = f"Nghĩ sâu ({state_reason})"
+        elif s >= 2.0:
+            tag = state_reason if state_reason != "Chuẩn" else "Suy nghĩ"
+        elif s <= 0.9:
+            tag = "Nhịp nhanh"
+        else:
+            tag = state_reason
+        return f"{tag} {s:.1f}s", f"{s:.1f}s"
+
+    @classmethod
+    def select_move(cls, board: chess.Board, candidates: list, human_mode: int = 1,
+                    elo_limit=None, secs_left: float = 180.0,
+                    match_total_secs: float = 180.0, maia_probs: dict = None,
+                    maia_logits: dict = None, matilda_probs: dict = None):
+        if not candidates:
+            return None, None, None, 0.0, 0.0, None, "", "", False
+        sign = 1.0 if board.turn == chess.WHITE else -1.0
+        maia_probs = maia_probs or {}
+        phase = ChessUtils.detect_game_phase(board)
+        mode_str = "BOT" if str(elo_limit).upper() == "BOT" else "HUMAN"
+        eff_elo = 2600 if mode_str == "BOT" else 2300
+
+        if matilda_probs is None:
+            matilda_probs = HybridReranker.compute_matilda_policy(
+                board, candidates, maia_logits or {}, phase, eff_elo, secs_left, match_total_secs
+            )
+
+        q_cand_map = {mv.uci()[:4]: (mv, pd, rev, mate) for mv, pd, rev, mate in candidates if mv.promotion == chess.QUEEN}
+        cs = []
+        seen_ucis = set()
+        for idx_raw, (mv, pd, rev, mate) in enumerate(candidates):
+            my_ev = rev * sign
+            my_m = None if mate is None else mate * sign
+            if mv.promotion and mv.promotion != chess.QUEEN:
+                q_mv = chess.Move(mv.from_square, mv.to_square, promotion=chess.QUEEN)
+                causes_stalemate = False
+                if q_mv in board.legal_moves:
+                    board.push(q_mv)
+                    causes_stalemate = board.is_stalemate()
+                    board.pop()
+                q_info = q_cand_map.get(mv.uci()[:4])
+                q_ev = (q_info[2] * sign) if q_info else -99.0
+                if (my_m is not None and my_m > 0) or causes_stalemate or (idx_raw == 0 and my_ev - q_ev >= 0.50):
+                    pass
+                elif q_info is not None:
+                    mv, pd, rev, mate = q_info
+                    my_ev = rev * sign
+                    my_m = None if mate is None else mate * sign
+            u = mv.uci()
+            if u in seen_ucis:
+                continue
+            seen_ucis.add(u)
+            hp = maia_probs.get(u, 0.0)
+            mp = matilda_probs.get(u, hp)
+            cs.append(_Cand(mv, pd, _clamp(rev, -10.0, 10.0), mate, my_ev, my_m, hp, mp))
+
+        cs.sort(key=lambda c: (999.0 if (c.my_mate is not None and c.my_mate > 0) else (-999.0 if (c.my_mate is not None and c.my_mate < 0) else c.my_raw_ev)), reverse=True)
+        best = cs[0]
+
+        pos_key = f"{board.board_fen()}_{int(board.turn)}"
+        if getattr(cls, "_last_eval_pos_key", None) != pos_key:
+            cls._last_eval_pos_key = pos_key
+            if best.my_raw_ev - cls._prev_my_eval <= -1.4:
+                cls._tilt = min(1.0, cls._tilt + 0.35)
+            else:
+                cls._tilt = max(0.0, cls._tilt * 0.80)
+            cls._prev_my_eval = best.my_raw_ev
+
+        second = cs[1] if len(cs) > 1 else None
+        gap = abs(best.my_raw_ev - second.my_raw_ev) if (second and best.my_mate is None and second.my_mate is None) else 9.9
+        chosen, is_sub, is_book = best, False, False
+        is_signature_move = False
+        mv_num = board.fullmove_number
+        pos_rng = random.Random(hash((board.board_fen(), int(board.turn), cls._games_played)))
+
+        # 1. Tu Khai Cuoc Ngoai repertoire.json + Trong so Tu Hoc tu memory.db
+        if human_mode >= 1 and mv_num <= 8 and not board.is_check():
+            b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
+            entry = cls.get_book_entry(b_key)
+            if entry is not None and gap < 0.90:
+                book_opts, entry_tol, eng_ok = entry
+                if mode_str != "BOT" or eng_ok:
+                    book_tol = min(0.22, entry_tol) if mode_str == "BOT" else entry_tol
+                    b_moves, b_weights = [], []
+                    cand_map = {c.move.uci(): c for c in cs}
+                    for u_str, w_prob in book_opts:
+                        mv_b = chess.Move.from_uci(u_str)
+                        if mv_b in board.legal_moves and not ChessUtils.leaves_piece_hanging(board, mv_b):
+                            if u_str in cand_map and (best.my_raw_ev - cand_map[u_str].my_raw_ev) <= book_tol:
+                                mem_mult = ADAPTIVE_MEM.get_opening_weight_mult(b_key, u_str)
+                                b_moves.append(cand_map[u_str])
+                                b_weights.append(max(0.05, float(w_prob) * mem_mult))
+                    if b_moves:
+                        chosen = pos_rng.choices(b_moves, weights=b_weights, k=1)[0]
+                        is_sub = (chosen.move != best.move)
+                        is_book = True
+
+        last_m = board.peek() if board.move_stack else None
+        obvious_recap = bool(last_m and best.move.to_square == last_m.to_square and board.is_capture(best.move) and gap >= 0.75)
+        ep_best = cls.expected_points(best.my_raw_ev, best.my_mate)
+
+        # 2. CHON NUOC: HUMAN 2300 (Maia3-23M Peak) vs ENGINE SF19 Max Styled
+        if (not is_book) and human_mode >= 1 and len(cs) > 1 and board.legal_moves.count() > 1 and not obvious_recap:
+            best_h_prior = max(best.human_prob, best.matilda_prob)
+            if mode_str == "BOT":
+                # ENGINE SF19: Chi linh hoat chon Top-2 khi gap <= 0.08 (ngang ngua tuyet doi) de tao bat trac chien thuat
+                is_tactically_forced = (best.my_mate is not None and best.my_mate > 0) or (gap > 0.08)
+            else:
+                is_tactically_forced = (
+                    (best.my_mate is not None and best.my_mate > 0 and abs(best.my_mate) <= 4)
+                    or (gap >= 1.15 and best_h_prior >= 0.25)
+                )
+            if is_tactically_forced:
+                chosen = best
+            else:
+                allow_inacc = False
+                if mode_str == "BOT":
+                    max_cp_loss, max_ep_loss = 0.08, 0.012
+                elif board.is_check():
+                    max_cp_loss, max_ep_loss = 0.16, 0.022
+                else:
+                    max_cp_loss, max_ep_loss = 0.25, 0.035
+                    if (phase == "MIDDLEGAME" or len(cs) >= 4) and best.my_raw_ev > -1.50 and pos_rng.random() < 0.12:
+                        max_cp_loss, max_ep_loss = 0.50, 0.065
+                        allow_inacc = True
+
+                safe_cands, safe_weights, sig_flags = [], [], []
+                has_maia = bool(maia_probs)
+
+                for idx_c, c in enumerate(cs[:5]):
+                    if c.my_mate is not None and c.my_mate < 0:
+                        continue
+                    cp_loss = max(0.0, best.my_raw_ev - c.my_raw_ev)
+                    ep_c = cls.expected_points(c.my_raw_ev, c.my_mate)
+                    ep_loss = max(0.0, ep_best - ep_c)
+
+                    if idx_c > 0:
+                        if cp_loss > max_cp_loss or ep_loss > max_ep_loss:
+                            continue
+                        if ChessUtils.leaves_piece_hanging(board, c.move):
+                            continue
+
+                    prior_sc, dna_only_sc, is_sig = cls.score_personal_dna(
+                        board, c.move, phase, best.my_raw_ev, cp_loss=cp_loss
+                    )
+
+                    if mode_str == "BOT":
+                        sharp_bonus = 0.30 if (board.gives_check(c.move) or board.is_capture(c.move)) else 0.0
+                        w = math.exp(-1.1 * idx_c - 10.0 * cp_loss + sharp_bonus + 0.35 * dna_only_sc)
+                    elif has_maia:
+                        prior_p = max(0.020, 0.82 * c.human_prob + 0.18 * c.matilda_prob)
+                        cp_pen = 1.90 if allow_inacc else 2.85
+                        w = (prior_p ** 1.15) * math.exp(0.15 * prior_sc + 0.30 * dna_only_sc - cp_pen * cp_loss)
+                    else:
+                        prior_p = max(0.025, c.matilda_prob)
+                        w = (prior_p ** 1.05) * math.exp(0.30 * dna_only_sc - 2.60 * cp_loss - 0.18 * idx_c)
+
+                    safe_cands.append(c)
+                    safe_weights.append(max(0.001, w))
+                    sig_flags.append(is_sig)
+
+                if len(safe_cands) > 1:
+                    chosen_idx = pos_rng.choices(range(len(safe_cands)), weights=safe_weights, k=1)[0]
+                    chosen = safe_cands[chosen_idx]
+                    is_sub = (chosen.move != best.move)
+                    is_signature_move = sig_flags[chosen_idx]
+                else:
+                    chosen = best
+                    is_signature_move = sig_flags[0] if sig_flags else False
+
+        alt = best if chosen.move != best.move else second
+        sym, tag_vi, hex_col = cls.classify_chesscom_move(board, chosen, best, gap, is_book=is_book, second_c=second)
+        if mode_str == "HUMAN" and is_signature_move and sym in ("★", "✓", "👍"):
+            tag_vi = f"{tag_vi} • Cá tính"
+        alt_sym, alt_tag, _ = cls.classify_chesscom_move(board, alt, best, gap, is_book=False, second_c=second) if alt else ("", "", "")
+        cls.last_move_meta = {
+            "sym": sym, "tag": tag_vi, "color": hex_col,
+            "alt_sym": alt_sym, "alt_tag": alt_tag
+        }
+        ps, st = cls.estimate_pacing(
+            board, chosen.move, chosen.ponder, gap, phase, secs_left, match_total_secs,
+            matilda_probs or maia_probs, is_book=is_book, move_sym=sym, cs=cs,
+            is_signature_move=is_signature_move
+        )
+        return chosen.move, (alt.move if alt else None), chosen.ponder, chosen.clamped_ev, (alt.clamped_ev if alt else chosen.clamped_ev), chosen.mate, ps, st, is_sub
+
+
+# ------------------------------------------------------------------------------
+# [2.7] CHESS BRAIN (Bộ điều phối trung tâm: 2 Chế độ HUMAN & BOT)
+# ------------------------------------------------------------------------------
+class ChessBrain:
+    """
+    Bộ điều phối phân tích trung tâm với 2 Chế độ:
+    - Chế độ HUMAN: Kết hợp Maia3 + Matilda + Stockfish Shield (Mạnh, ổn định & giống người thật nhất).
+    - Chế độ BOT  : Thuần Stockfish + Giả lập con người tự làm (Không dùng Maia3, 100% sức mạnh SF + Style/Pacing).
+    """
+
+    def __init__(self, saved_path: str = ""):
+        self.sf_core = StockfishCore()
+        self.maia = MaiaPolicy()
+        self.human_logic = HumanLogicEngine()
+        self.elo_limit = "HUMAN"
+        self._prefetch_cache = {}
+        self._prefetch_lock = threading.Lock()
+        self.maia.start_background_load()
+        if saved_path:
+            self.load_engine(saved_path)
+
+    @property
+    def engine_id_name(self) -> str:
+        has_sf = (self.sf_core.engine is not None or bool(self.sf_core.engine_path))
+        if str(self.elo_limit).upper() == "BOT":
+            return "Pure-SF + HumanSim" if has_sf else "Chưa nạp SF"
+        if self.maia.available and has_sf:
+            return f"{self.maia.status_name}+SF19"
+        if self.maia.available:
+            return self.maia.status_name
+        if has_sf:
+            return "Matilda+SF"
+        return "Chưa nạp SF"
+
+    @engine_id_name.setter
+    def engine_id_name(self, val):
+        pass
+
+    def _on_maia_loaded(self, ok: bool, name: str):
+        pass
+
+    @property
+    def engine(self):
+        return self.sf_core.engine
+
+    @property
+    def last_error(self) -> str:
+        return self.sf_core.last_error
+
+    @property
+    def cancel(self):
+        return self.sf_core.cancel
+
+    @property
+    def using_stockfish(self) -> bool:
+        return self.sf_core.engine is not None or bool(self.sf_core.engine_path) or self.maia.available
+
+    def load_engine(self, sf_path: str) -> bool:
+        self.maia.start_background_load(on_done=self._on_maia_loaded)
+        ok = self.sf_core.load_engine(sf_path)
+        return ok or self.maia.available
+
+    def set_strength(self, mode_val):
+        self.elo_limit = "BOT" if str(mode_val).upper() == "BOT" else "HUMAN"
+        self.sf_core.cancel.set()
+
+    def clear_hash_on_new_game(self):
+        HumanMoveSelector.reset_session_persona()
+        self.human_logic.reset_for_new_game()
+        with self._prefetch_lock:
+            self._prefetch_cache.clear()
+        self.sf_core.clear_hash()
+
+    def has_prefetch(self, board: chess.Board) -> bool:
+        pkey = (board.board_fen(), int(board.turn), int(board.castling_rights))
+        with self._prefetch_lock:
+            return pkey in self._prefetch_cache
+
+    def quick_eval_white(self, board: chess.Board) -> float | None:
+        return self.sf_core.quick_eval_white(board)
+
+    def prefetch_responses(self, board: chess.Board, opp_cands: list, should_abort=None):
+        """Smart Pondering: Tinh truoc Top-2 nuoc doi thu o Depth sau khi dang doi."""
+        if not opp_cands or not self.using_stockfish:
+            return
+        for cand in opp_cands[:2]:
+            if should_abort and should_abort():
+                return
+            mv = cand.move
+            if mv not in board.legal_moves:
+                continue
+            b_next = board.copy(stack=False)
+            b_next.push(mv)
+            if b_next.is_game_over() or not b_next.is_valid():
+                continue
+            pkey = (b_next.board_fen(), int(b_next.turn), int(b_next.castling_rights))
+            with self._prefetch_lock:
+                if pkey in self._prefetch_cache:
+                    continue
+            d_pre = 22 if _popcount(b_next.occupied) <= 8 else 17
+            c_pre = self.sf_core.search_multipv(b_next, depth=d_pre, time_limit=0.35, multipv=5, should_abort=should_abort)
+            if c_pre and not (should_abort and should_abort()):
+                pv_pre = list(getattr(self.sf_core, "last_top_pv", []))
+                with self._prefetch_lock:
+                    if len(self._prefetch_cache) > 24:
+                        self._prefetch_cache.clear()
+                    self._prefetch_cache[pkey] = (c_pre, pv_pre)
+
+    def analyze(self, board: chess.Board, human_mode: int = 0,
+                secs_left: float = 180.0, match_total_secs: float = 180.0, should_abort=None) -> AnalysisResult:
+        if board.is_game_over() or not board.is_valid():
+            return AnalysisResult()
+
+        is_bot_mode = (str(self.elo_limit).upper() == "BOT")
+        maia_probs, maia_logits, maia_ev = {}, {}, None
+        maia_token = None
+
+        if human_mode >= 1 and not is_bot_mode and self.maia.available:
+            maia_token = self.maia.submit_async(
+                board, elo=2300, secs_left=secs_left, total_secs=match_total_secs
+            )
+
+        pkey = (board.board_fen(), int(board.turn), int(board.castling_rights))
+        cands, pv_moves = [], []
+        if human_mode >= 1:
+            with self._prefetch_lock:
+                hit = self._prefetch_cache.pop(pkey, None)
+            if hit is not None:
+                cands, pv_moves = list(hit[0]), list(hit[1])
+
+        if not cands:
+            n_legal = board.legal_moves.count()
+            n_occ = _popcount(board.occupied)
+            is_reflex = ChessUtils.is_fast_reflex_position(board)
+            is_sharp = board.is_check() or (ChessUtils.compute_board_tension(board) >= 0.48)
+
+            if n_legal == 1:
+                t_lim, d_lim, mpv = 0.03, 8, 1
+            elif human_mode == 0:
+                t_lim, d_lim, mpv = 0.16, 13, 2
+            elif n_occ <= 8:
+                t_lim, d_lim, mpv = (0.32 if secs_left >= 25.0 else 0.15), (24 if is_bot_mode else 22), 4
+            elif is_bot_mode:
+                if is_reflex:
+                    t_lim, d_lim, mpv = 0.10, 13, 2
+                elif is_sharp and secs_left >= 30.0:
+                    t_lim, d_lim, mpv = 0.50, 19, 3
+                else:
+                    t_lim, d_lim, mpv = 0.36, 18, 3
+            else:
+                if secs_left < 18.0 or is_reflex:
+                    t_lim, d_lim, mpv = 0.10, 12, 3
+                elif secs_left < 45.0:
+                    t_lim, d_lim, mpv = 0.20, 14, 5
+                elif is_sharp:
+                    t_lim, d_lim, mpv = 0.40, 17, 5
+                else:
+                    t_lim, d_lim, mpv = 0.28, 16, 5
+
+            cands = self.sf_core.search_multipv(board, depth=d_lim, time_limit=t_lim, multipv=mpv, should_abort=should_abort)
+            pv_moves = list(getattr(self.sf_core, "last_top_pv", []))
+
+        if maia_token is not None:
+            m_to = 0.18 if secs_left < 20.0 else 1.25
+            maia_probs, maia_logits, maia_ev = self.maia.collect_async(maia_token, timeout=m_to)
+
+        if not cands:
+            sign = 1.0 if board.turn == chess.WHITE else -1.0
+            if maia_probs:
+                base_ev = maia_ev if maia_ev is not None else 0.0
+                for rk, (u, _) in enumerate(sorted(maia_probs.items(), key=lambda x: x[1], reverse=True)[:4]):
+                    mv_o = chess.Move.from_uci(u)
+                    if mv_o in board.legal_moves:
+                        cands.append(EngineCandidate(mv_o, None, base_ev - rk * 0.12 * sign, None))
+            else:
+                cands = ChessUtils.fallback_tactical_candidates(board)
+
+        if not cands:
+            return AnalysisResult()
+
+        sign_s = 1.0 if board.turn == chess.WHITE else -1.0
+        sorted_true = sorted(
+            cands,
+            key=lambda c: (
+                999.0 if (c.mate is not None and c.mate * sign_s > 0)
+                else (-999.0 if (c.mate is not None and c.mate * sign_s < 0) else c.eval_white * sign_s)
+            ),
+            reverse=True
+        )
+        t_best = sorted_true[0]
+        t_sec = sorted_true[1] if len(sorted_true) > 1 else t_best
+        t_best_ev = _clamp(t_best.eval_white, -12.0, 12.0)
+        t_sec_ev = _clamp(t_sec.eval_white, -12.0, 12.0)
+        t_best_uci = t_best.move.uci()
+        t_best_mate = t_best.mate
+
+        if human_mode == 0:
+            self._opp_turn_t0 = time.perf_counter()
+            self._last_opp_cands = {c.move.uci(): rk for rk, c in enumerate(sorted_true[:4])}
+            ev1 = _clamp(t_best.eval_white, -10.0, 10.0)
+            ev2 = _clamp(t_sec.eval_white, -10.0, 10.0)
+            HumanMoveSelector.last_move_meta = {"sym": "★", "tag": "Dự đoán", "color": "#f87171"}
+            return AnalysisResult(
+                best_move=t_best.move, alt_move=(t_sec.move if t_sec.move != t_best.move else None),
+                ponder_move=t_best.ponder, eval_white=ev1, alt_eval_white=ev2,
+                mate=t_best.mate, candidates=sorted_true, pv_moves=pv_moves,
+                true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
+                true_best_uci=t_best_uci, true_best_mate=t_best_mate
+            )
+
+        phase = ChessUtils.detect_game_phase(board)
+        eff_elo = 2600 if is_bot_mode else 2300
+
+        # CHE DO HUMAN: Dung HumanLogicEngine thuan Maia-3 (Nucleus top_p + Persona + Entropy Pacing + Resign/Draw)
+        # Stockfish chi cham diem Eval Bar & Game Review, KHONG chan hay ep nuoc di cua Maia-3!
+        if (not is_bot_mode) and maia_logits:
+            b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
+            bk_entry = HumanMoveSelector.get_book_entry(b_key)
+            bk_ucis = [u for u, _ in bk_entry[0]] if bk_entry else []
+            opp_think_s = None
+            opp_prob = None
+            if board.move_stack:
+                t_o0 = getattr(self, "_opp_turn_t0", None)
+                if t_o0 is not None:
+                    opp_think_s = max(0.3, min(45.0, time.perf_counter() - t_o0))
+                opp_map = getattr(self, "_last_opp_cands", None)
+                if opp_map:
+                    rk_o = opp_map.get(board.peek().uci())
+                    opp_prob = {0: 0.55, 1: 0.25, 2: 0.12, 3: 0.08}.get(rk_o, 0.04)
+            h_dec = self.human_logic.choose_move(
+                board, maia_logits, maia_ev_white=maia_ev, elo=eff_elo,
+                secs_left=secs_left, match_total_secs=match_total_secs,
+                book_ucis=bk_ucis, top_p=0.90,
+                opp_move_prob=opp_prob, opp_think_s=opp_think_s
+            )
+            if h_dec is not None:
+                cand_by_uci = {c.move.uci(): c for c in sorted_true}
+                chosen_eng = cand_by_uci.get(h_dec.move.uci())
+                if chosen_eng is None and self.sf_core.engine is not None and not (should_abort and should_abort()):
+                    ev_single = self.sf_core.eval_specific_moves(board, [h_dec.move], depth=10, time_limit=0.05, should_abort=should_abort)
+                    if ev_single:
+                        chosen_eng = ev_single[0]
+                ev1 = _clamp(chosen_eng.eval_white, -10.0, 10.0) if chosen_eng else (maia_ev if maia_ev is not None else t_best_ev)
+                mate_in = chosen_eng.mate if chosen_eng else None
+                pm = chosen_eng.ponder if chosen_eng else None
+                is_sub = (h_dec.move != t_best.move)
+                alt_mv = t_best.move if is_sub else (t_sec.move if t_sec.move != h_dec.move else None)
+                ev2 = t_best_ev if is_sub else t_sec_ev
+                sign_c = 1.0 if board.turn == chess.WHITE else -1.0
+                best_c_obj = _Cand(t_best.move, t_best.ponder, t_best_ev, t_best.mate, t_best.eval_white * sign_c, None if t_best.mate is None else t_best.mate * sign_c, maia_probs.get(t_best.move.uci(), 0.0), 0.0)
+                sec_c_obj = _Cand(t_sec.move, t_sec.ponder, t_sec_ev, t_sec.mate, t_sec.eval_white * sign_c, None if t_sec.mate is None else t_sec.mate * sign_c, maia_probs.get(t_sec.move.uci(), 0.0), 0.0) if len(sorted_true) > 1 else None
+                ch_c_obj = _Cand(h_dec.move, pm, ev1, mate_in, ev1 * sign_c, None if mate_in is None else mate_in * sign_c, h_dec.chosen_prob, 0.0)
+                gap_c = abs(best_c_obj.my_raw_ev - sec_c_obj.my_raw_ev) if sec_c_obj else 9.9
+                sym, tag_vi, hex_col = HumanMoveSelector.classify_chesscom_move(board, ch_c_obj, best_c_obj, gap_c, is_book=h_dec.is_book_bias, second_c=sec_c_obj)
+                if h_dec.should_resign:
+                    tag_vi = f"{tag_vi} • 🏳️ Nên đầu hàng"
+                elif h_dec.can_accept_draw:
+                    tag_vi = f"{tag_vi} • 🤝 Có thể hòa"
+                HumanMoveSelector.last_move_meta = {"sym": sym, "tag": tag_vi, "color": hex_col}
+                return AnalysisResult(
+                    best_move=h_dec.move, alt_move=alt_mv, ponder_move=pm,
+                    eval_white=ev1, alt_eval_white=ev2, mate=mate_in,
+                    candidates=sorted_true, maia_probs=maia_probs, maia_logits=maia_logits,
+                    matilda_probs=maia_probs, pacing=h_dec.pacing_label, stime=h_dec.stime_label,
+                    is_human_sub=is_sub, pv_moves=(pv_moves if not is_sub else []),
+                    true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
+                    true_best_uci=t_best_uci, true_best_mate=t_best_mate
+                )
+
+        matilda_probs = HybridReranker.compute_matilda_policy(
+            board, sorted_true, maia_logits, phase, eff_elo, secs_left, match_total_secs
+        )
+        bm, am, pm, ev1, ev2, mate_in, ps, st, is_sub = HumanMoveSelector.select_move(
+            board, sorted_true, 1,
+            self.elo_limit, secs_left, match_total_secs,
+            maia_probs=maia_probs, maia_logits=maia_logits, matilda_probs=matilda_probs
+        )
+        if not is_bot_mode:
+            ps = f"[SF-Fallback] {ps}"
+        return AnalysisResult(
+            best_move=bm, alt_move=am, ponder_move=pm,
+            eval_white=ev1, alt_eval_white=ev2, mate=mate_in,
+            candidates=sorted_true, maia_probs=maia_probs, maia_logits=maia_logits,
+            matilda_probs=matilda_probs, pacing=ps, stime=st, is_human_sub=is_sub,
+            pv_moves=(pv_moves if not is_sub else []),
+            true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
+            true_best_uci=t_best_uci, true_best_mate=t_best_mate
+        )
+
+    def analyze_position(self, board: chess.Board, human_mode: int = 0,
+                         secs_left: float = 180.0, match_total_secs: float = 180.0, should_abort=None):
+        return self.analyze(board, human_mode, secs_left, match_total_secs, should_abort).to_tuple()
+
+    def close(self):
+        self.sf_core.close()
+        self.maia.close()
+StockfishAnalyzer = ChessBrain
+
+
+
+class VisionObservation:
+    def __init__(self, white_bb: int, black_bb: int, occ_prob: np.ndarray,
+                 white_prob: np.ndarray, highlight_bb: int, edge_templates: dict,
+                 raw_bright=None, raw_bgs=None):
+        self.white_bb, self.black_bb = white_bb, black_bb
+        self.occ_prob, self.white_prob = occ_prob, white_prob
+        self.highlight_bb, self.edge_templates = highlight_bb, edge_templates
+        self.raw_bright, self.raw_bgs = raw_bright, raw_bgs
+
+    @property
+    def state(self) -> tuple:
+        return (self.white_bb, self.black_bb)
+
+
+def _hungarian_min_cost(cost):
+    n, m = len(cost), len(cost[0])
+    INF = float("inf")
+    u, v, p, way = [0.0] * (n + 1), [0.0] * (m + 1), [0] * (m + 1), [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0], j0 = i, 0
+        minv, used = [INF] * (m + 1), [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = p[j0], INF, 0
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0], j0 = p[j1], j1
+            if j0 == 0:
+                break
+    res = [None] * n
+    for j in range(1, m + 1):
+        if p[j] != 0:
+            res[p[j] - 1] = j - 1
+    return res
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("mi", _MOUSEINPUT),
+    ]
+
+
+class HumanAutoPlayer:
+    """
+    Ket hop thuat toan vat ly WindMouse (BenLand100) va SigmaDrift (ck0i, 2026):
+    - Mo phong luc hut trong truong (Gravity) + luc day cua gio ngau nhien (Wind) + giam chan Fitts's Law
+    - Khoa luong _mouse_lock chong xung dot tuyet doi giua _auto, pre_hover va ambient_idle_drift
+    """
+    _rng = random.Random()
+    _mouse_lock = threading.Lock()
+    _SQRT3 = math.sqrt(3.0)
+    _SQRT5 = math.sqrt(5.0)
+
+    @classmethod
+    def _send_mouse_input(cls, flags: int, x: int = 0, y: int = 0):
+        if os.name != "nt":
+            return
+        dx = dy = 0
+        if flags & 0x8000:
+            sm_x = max(1, ctypes.windll.user32.GetSystemMetrics(0) - 1)
+            sm_y = max(1, ctypes.windll.user32.GetSystemMetrics(1) - 1)
+            dx = int(round(x * 65535 / sm_x))
+            dy = int(round(y * 65535 / sm_y))
+        inp = _INPUT(type=0, mi=_MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0))
+        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    @staticmethod
+    def get_cursor_pos():
+        if os.name != "nt":
+            return (0, 0)
+        pt = wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+        return (int(pt.x), int(pt.y))
+
+    @classmethod
+    def set_cursor_pos(cls, x: int, y: int):
+        if os.name == "nt":
+            # Dung SendInput (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE = 0x8001) bom su kien di chuyen chuot that vao luong Input
+            cls._send_mouse_input(0x8001, int(x), int(y))
+
+    @classmethod
+    def mouse_click_at(cls, x: int, y: int, hold_sec: float = 0.068):
+        if os.name == "nt":
+            cls.set_cursor_pos(int(x), int(y))
+            time.sleep(cls._rng.uniform(0.045, 0.110))
+            cls._send_mouse_input(0x0002)
+            if cls._rng.random() < 0.12:
+                time.sleep(hold_sec * 0.55)
+                dx = cls._rng.choice((-1, 1))
+                dy = cls._rng.choice((-1, 0, 1))
+                cls.set_cursor_pos(int(x + dx), int(y + dy))
+                time.sleep(hold_sec * 0.45)
+            else:
+                time.sleep(hold_sec)
+            cls._send_mouse_input(0x0004)
+
+
+    @classmethod
+    def square_to_screen_xy(cls, sq: int, roi: dict, flipped: bool, jitter: float = 0.15) -> tuple:
+        f, rk = chess.square_file(sq), chess.square_rank(sq)
+        col, row = (7 - f) if flipped else f, rk if flipped else (7 - rk)
+        sw, sh = roi["width"] / 8.0, roi["height"] / 8.0
+        jx = max(-0.26 * sw, min(0.26 * sw, cls._rng.gauss(0.0, jitter * sw)))
+        jy = max(-0.26 * sh, min(0.26 * sh, cls._rng.gauss(0.0, jitter * sh)))
+        return int(round(roi["left"] + (col + 0.5) * sw + jx)), int(round(roi["top"] + (row + 0.5) * sh + jy))
+
+    @classmethod
+    def _generate_windmouse_path(cls, sx: float, sy: float, tx: float, ty: float,
+                                 gravity: float = 9.5, wind: float = 3.2,
+                                 max_step: float = 16.0, target_area: float = 14.0) -> list:
+        """Quy dao SigmaDrift (ck0i, 2026): Van toc chuong lech Sigma-Lognormal + Ornstein-Uhlenbeck Drift."""
+        dx, dy = float(tx - sx), float(ty - sy)
+        dist = math.hypot(dx, dy)
+        if dist < 2.0:
+            return [(int(tx), int(ty))]
+        ux, uy = dx / dist, dy / dist
+        nx, ny = -uy, ux
+        n_steps = int(_clamp(dist / max(4.5, max_step * 0.42), 14, 75))
+        sigma_ln = cls._rng.uniform(0.38, 0.52)
+        mu_ln = cls._rng.uniform(-0.22, -0.05)
+        arc_amp = cls._rng.gauss(0.0, min(22.0, dist * 0.048) * (wind / 3.2))
+        ou_x = ou_y = 0.0
+        theta_ou, sigma_ou = 0.28, min(2.2, dist * 0.008)
+        cdf, acc = [], 0.0
+        for i in range(1, n_steps + 1):
+            t = max(0.02, (i / float(n_steps)) * 2.4)
+            v_log = (1.0 / (t * sigma_ln)) * math.exp(-((math.log(t) - mu_ln) ** 2) / (2.0 * sigma_ln ** 2))
+            acc += v_log
+            cdf.append(acc)
+        pts = []
+        for s_norm in (c / acc for c in cdf):
+            env = math.sin(math.pi * s_norm) ** 1.15
+            ou_x += -theta_ou * ou_x + sigma_ou * cls._rng.gauss(0.0, 1.0)
+            ou_y += -theta_ou * ou_y + sigma_ou * cls._rng.gauss(0.0, 1.0)
+            lat = arc_amp * env + ou_x * (1.0 - s_norm * 0.85)
+            lon = dist * s_norm + ou_y * (1.0 - s_norm) * 0.4
+            px = int(round(sx + ux * lon + nx * lat))
+            py = int(round(sy + uy * lon + ny * lat))
+            if not pts or pts[-1] != (px, py):
+                pts.append((px, py))
+        if not pts or pts[-1] != (int(tx), int(ty)):
+            pts.append((int(tx), int(ty)))
+        return pts
+
+    @classmethod
+    def smooth_move_to(cls, tx: int, ty: int, duration: float, abort_check=None) -> bool:
+        """Di chuyen chuot theo quy dao Sigma-Lognormal voi buoc thoi gian dang thoi (Isochronous Minimum-Jerk)."""
+        if os.name != "nt":
+            return False
+        sx, sy = cls.get_cursor_pos()
+        dist = math.hypot(tx - sx, ty - sy)
+        if dist < 4.0:
+            cls.set_cursor_pos(tx, ty)
+            return True
+
+        max_step = _clamp(dist / max(10.0, duration * 190.0), 8.0, 26.0)
+        wind = _clamp(dist * 0.012, 1.8, 4.8)
+        pts = cls._generate_windmouse_path(sx, sy, tx, ty, gravity=9.8, wind=wind, max_step=max_step, target_area=max(12.0, dist * 0.14))
+        n_pts = len(pts)
+
+        dt_step = duration / float(max(1, n_pts))
+        cum_t = [
+            (i + 1) * dt_step + cls._rng.gauss(0.0, min(0.0004, dt_step * 0.08))
+            for i in range(n_pts)
+        ]
+
+        t0, last_exp = time.perf_counter(), (sx, sy)
+        for (ix, iy), target_dt in zip(pts, cum_t):
+            if abort_check and abort_check():
+                return False
+            cx, cy = cls.get_cursor_pos()
+            if math.hypot(cx - last_exp[0], cy - last_exp[1]) > 140:
+                return False
+            cls.set_cursor_pos(ix, iy)
+            last_exp = (ix, iy)
+            rem = target_dt - (time.perf_counter() - t0)
+            if rem > 0.0005:
+                time.sleep(rem)
+        cls.set_cursor_pos(tx, ty)
+        return True
+
+
+    @classmethod
+    def pre_hover_near_move(cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None):
+        """Khong bay thang den move.from_square giua luc dang suy nghi de tranh lo y dinh som."""
+        if os.name != "nt" or not move or roi["width"] < 120 or (abort_check and abort_check()):
+            return
+        if cls._rng.random() > 0.65 or not cls._mouse_lock.acquire(blocking=False):
+            return
+        try:
+            tx = roi["left"] + int(roi["width"] * cls._rng.uniform(0.24, 0.76))
+            ty = roi["top"] + int(roi["height"] * cls._rng.uniform(0.24, 0.76))
+            cx, cy = cls.get_cursor_pos()
+            if math.hypot(tx - cx, ty - cy) > 45:
+                cls.smooth_move_to(tx, ty, cls._rng.uniform(0.26, 0.50), abort_check)
+        finally:
+            cls._mouse_lock.release()
+
+
+    @classmethod
+    def ambient_idle_drift(cls, roi: dict, abort_check=None):
+        """Re chuot nhan roi nhe nhang tren ban co khi dang doi doi thu suy nghi (Khong bao gio tranh chap voi _auto)."""
+        if os.name != "nt" or roi["width"] < 150 or (abort_check and abort_check()):
+            return
+        if not cls._mouse_lock.acquire(blocking=False):
+            return
+        try:
+            cx, cy = cls.get_cursor_pos()
+            pad = 120
+            if not (roi["left"] - pad <= cx <= roi["left"] + roi["width"] + pad and roi["top"] - pad <= cy <= roi["top"] + roi["height"] + pad):
+                return
+            tx = int(_clamp(cx + cls._rng.gauss(0, roi["width"] * 0.11), roi["left"] + 40, roi["left"] + roi["width"] - 40))
+            ty = int(_clamp(cy + cls._rng.gauss(0, roi["height"] * 0.11), roi["top"] + 40, roi["top"] + roi["height"] - 40))
+            if math.hypot(tx - cx, ty - cy) >= 28:
+                cls.smooth_move_to(tx, ty, cls._rng.uniform(0.15, 0.30), abort_check)
+        finally:
+            cls._mouse_lock.release()
+
+    @classmethod
+    def execute_human_move(cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None, urgency: float = 1.0) -> bool:
+        if os.name != "nt" or not move or roi["width"] < 120 or (abort_check and abort_check()):
+            return False
+        with cls._mouse_lock:
+            return cls._execute_human_move_locked(move, roi, flipped, abort_check, urgency)
+
+    @classmethod
+    def _execute_human_move_locked(cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None, urgency: float = 1.0) -> bool:
+        if abort_check and abort_check():
+            return False
+        spd = _clamp(urgency, 0.82, 1.38)
+        jitter_scale = 0.13 if spd >= 1.25 else 0.16
+        x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=jitter_scale)
+        x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=jitter_scale)
+        cx, cy = cls.get_cursor_pos()
+
+        d1 = _clamp((0.23 + (math.hypot(x1 - cx, y1 - cy) / 1350.0) * cls._rng.uniform(0.88, 1.15)) / spd, 0.19, 0.52)
+        if not cls.smooth_move_to(x1, y1, d1, abort_check):
+            return False
+
+        d2 = _clamp((0.22 + (math.hypot(x2 - x1, y2 - y1) / 1200.0) * cls._rng.uniform(0.88, 1.15)) / spd, 0.18, 0.48)
+
+        use_drag = (not move.promotion) and (cls._rng.random() < 0.70)
+        if use_drag:
+            time.sleep(cls._rng.uniform(0.045, 0.095))
+            cls._send_mouse_input(0x0002)
+            time.sleep(cls._rng.uniform(0.035, 0.075))
+            ok_drag = cls.smooth_move_to(x2, y2, d2 * cls._rng.uniform(1.04, 1.16), abort_check)
+            time.sleep(cls._rng.uniform(0.045, 0.105))
+            cls._send_mouse_input(0x0004)
+            if not ok_drag:
+                return False
+        else:
+            cls.mouse_click_at(x1, y1, cls._rng.uniform(0.052, 0.096) / (spd ** 0.35))
+            time.sleep(cls._rng.uniform(0.090, 0.210) / spd)
+            if abort_check and abort_check():
+                return False
+            if not cls.smooth_move_to(x2, y2, d2, abort_check):
+                return False
+            cls.mouse_click_at(x2, y2, cls._rng.uniform(0.055, 0.098) / (spd ** 0.35))
+            if move.promotion:
+                time.sleep(cls._rng.uniform(0.095, 0.145))
+                # Menu phong cap tren Chess.com/Lichess xep doc tu o dich vao trong ban co:
+                # 0: Hau (QUEEN), 1: Ma (KNIGHT), 2: Xe (ROOK), 3: Tuong (BISHOP)
+                promo_step = {chess.QUEEN: 0, chess.KNIGHT: 1, chess.ROOK: 2, chess.BISHOP: 3}.get(move.promotion, 0)
+                sh_px = roi["height"] / 8.0
+                # Neu o dich nam o hang tren cung cua man hinh thi menu xo xuong (+1), neu o day man hinh thi menu xo len (-1)
+                dir_y = 1 if (y2 - roi["top"]) < (roi["height"] * 0.5) else -1
+                py_promo = int(round(y2 + dir_y * promo_step * sh_px))
+                if promo_step > 0:
+                    cls.smooth_move_to(x2, py_promo, cls._rng.uniform(0.055, 0.095), abort_check)
+                cls.mouse_click_at(x2, py_promo, 0.040)
+
+        if spd < 1.45 and cls._rng.random() < 0.55:
+            rx = x2 + int(cls._rng.gauss(0, roi["width"] * 0.04))
+            ry = y2 + int(cls._rng.gauss(0, roi["height"] * 0.04))
+            cls.smooth_move_to(rx, ry, cls._rng.uniform(0.045, 0.095), abort_check)
+        return True
+
+
+
+def solve_piece_types(sqs, sims, color=None, hint_board=None, locked_counts=None):
+    n = len(sqs)
+    if n == 0:
+        return None
+    BIG = 1e6
+    if hint_board is not None and color is not None and len(hint_board.piece_map()) > 0:
+        inv = (locked_counts or {}).get(color, {})
+        q_c = min(2, max(1, inv.get(chess.QUEEN, len(hint_board.pieces(chess.QUEEN, color)))))
+        r_c = min(2, max(2, inv.get(chess.ROOK, len(hint_board.pieces(chess.ROOK, color)))))
+        n_c = min(2, max(2, inv.get(chess.KNIGHT, len(hint_board.pieces(chess.KNIGHT, color)))))
+        b_sqs = list(hint_board.pieces(chess.BISHOP, color))
+        b_l = min(1, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 1))
+        b_d = min(1, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 0))
+        slots = (
+            [(chess.KING, None, -50.0)]
+            + [(chess.QUEEN, None, 0.0)] * q_c
+            + [(chess.ROOK, None, 0.0)] * r_c
+            + [(chess.KNIGHT, None, 0.0)] * n_c
+            + [(chess.BISHOP, 1, 0.0)] * max(1, b_l)
+            + [(chess.BISHOP, 0, 0.0)] * max(1, b_d)
+            + [(chess.PAWN, None, 0.0)] * 8
+        )
+    else:
+        slots = (
+            [(chess.KING, None, -50.0)]
+            + [(chess.QUEEN, None, 0.0)]
+            + [(chess.ROOK, None, 0.0)] * 2
+            + [(chess.KNIGHT, None, 0.0)] * 2
+            + [(chess.BISHOP, 1, 0.0), (chess.BISHOP, 0, 0.0)]
+            + [(chess.PAWN, None, 0.0)] * 8
+        )
+        if n <= 8:
+            slots += [(chess.QUEEN, None, 2.20)]
+
+    if n > len(slots):
+        return None
+    cost = []
+    for sq, sim in zip(sqs, sims):
+        f, r = sq & 7, sq >> 3
+        light = (f + r) % 2
+        hp = hint_board.piece_at(sq) if (hint_board and color is not None) else None
+        h_pt = hp.piece_type if (hp and hp.color == color) else None
+        row = []
+        for pt, par, extra in slots:
+            if (pt == chess.PAWN and r in (0, 7)) or (pt == chess.BISHOP and par is not None and light != par):
+                row.append(BIG)
+            else:
+                # Ưu tiên giữ nguyên loại quân ở các ô không di chuyển nếu có hint_board hợp lệ
+                hint_adj = (-0.55 if pt == h_pt else 0.12) if h_pt else 0.0
+                row.append((1.0 - sim[pt]) + extra + hint_adj)
+        cost.append(row)
+    assign = _hungarian_min_cost(cost)
+    out, tot = {}, 0.0
+    for i, j in enumerate(assign):
+        if j is None or cost[i][j] >= BIG:
+            return None
+        pt = slots[j][0]
+        out[sqs[i]] = pt
+        tot += sims[i][pt]
+    return out, tot / n
+
+
+
+class BoardVision:
+    T_V1 = os.path.join(BASE_DIR, "chess_piece_templates.npz")
+    T_V2 = os.path.join(BASE_DIR, "chess_piece_templates_v2.npz")
+
+    def __init__(self):
+        self.is_calibrated = False
+        self.occ_thresh, self.color_thresh = 0.35, 128.0
+        self.white_ref, self.black_ref = 210.0, 55.0
+        self.bg_refs = {
+            0: np.array([220, 235, 235], dtype=np.float32),
+            1: np.array([100, 145, 115], dtype=np.float32),
+        }
+        self.piece_templates = {pt: [] for pt in range(1, 7)}
+        self.templates_c = {}
+        self.moved_castling_sqs = set()
+        self.locked_inventory = None
+        self._load_templates()
+
+    _digit_templates = None
+
+    @classmethod
+    def _init_digit_templates(cls):
+        if cls._digit_templates is not None:
+            return
+        cls._digit_templates = {d: [] for d in range(10)}
+        for font in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+            for thick in (2, 3):
+                for d in range(10):
+                    canvas = np.zeros((48, 36), dtype=np.uint8)
+                    cv2.putText(canvas, str(d), (4, 38), font, 1.15, 255, thick, cv2.LINE_AA)
+                    ys, xs = np.where(canvas > 40)
+                    if ys.size > 0:
+                        crop = cls._pad_and_resize_digit(canvas[ys.min():ys.max()+1, xs.min():xs.max()+1])
+                        if crop is not None:
+                            cls._digit_templates[d].append(crop)
+        # Them mau chu so '1' khong chan ngang (Sans-serif '1' chuan cua Chess.com / Lichess)
+        for w_bar in (4, 6):
+            c1 = np.zeros((32, 16), dtype=np.uint8)
+            cv2.rectangle(c1, (8 - w_bar//2, 2), (8 + w_bar//2, 30), 255, -1)
+            cv2.line(c1, (3, 7), (8, 2), 255, 2)
+            ys, xs = np.where(c1 > 40)
+            if ys.size > 0:
+                crop1 = cls._pad_and_resize_digit(c1[ys.min():ys.max()+1, xs.min():xs.max()+1])
+                if crop1 is not None:
+                    cls._digit_templates[1].append(crop1)
+
+    @staticmethod
+    def _pad_and_resize_digit(crop_u8: np.ndarray):
+        h, w = crop_u8.shape[:2]
+        if h < 4 or w < 2:
+            return None
+        # Giu nguyen ty le khung hinh cho cac chu so hep nhu so '1'
+        target_w = max(w, int(round(h * 0.58)))
+        pad_left = (target_w - w) // 2
+        pad_right = target_w - w - pad_left
+        padded = cv2.copyMakeBorder(crop_u8, 1, 1, pad_left + 1, pad_right + 1, cv2.BORDER_CONSTANT, value=0)
+        rs = cv2.resize(padded, (14, 20), interpolation=cv2.INTER_AREA).astype(np.float32)
+        rs -= float(np.mean(rs))
+        nrm = float(np.linalg.norm(rs))
+        return (rs / nrm) if nrm > 1e-4 else None
+
+    @classmethod
+    def _match_digit(cls, crop_u8: np.ndarray) -> tuple:
+        if cls._digit_templates is None:
+            cls._init_digit_templates()
+        h, w = crop_u8.shape[:2]
+        aspect = w / float(max(1, h))
+        fill_ratio = float(np.mean(crop_u8 > 127))
+        # Nhan dien nhanh chu so '1' dang thanh doc hep cua Chess.com
+        if aspect <= 0.42 and fill_ratio >= 0.42:
+            return 1, 0.92
+        vec = cls._pad_and_resize_digit(crop_u8)
+        if vec is None:
+            return -1, 0.0
+        best_d, best_s = -1, -1.0
+        for d, refs in cls._digit_templates.items():
+            for ref in refs:
+                if (s := float(np.sum(vec * ref))) > best_s:
+                    best_s, best_d = s, d
+        return best_d, best_s
+
+    def read_clock_seconds(self, sct, board_roi: dict) -> float | None:
+        """
+        Quét đồng hồ MM:SS chuẩn xác trên Chess.com & Lichess:
+        - Đã sửa lỗi percentile(88) < 24 làm bỏ sót 100% ảnh Top-Hat / Black-Hat.
+        - Mở rộng ROI bao phủ cả đồng hồ dưới đáy (Trái/Phải) và thanh Sidebar bên phải (màn hình DPI cao).
+        - Hỗ trợ khoảng cách chữ số '1' hẹp (10:00, 01:30, 03:11).
+        """
+        try:
+            l, t, w, h = board_roi["left"], board_roi["top"], board_roi["width"], board_roi["height"]
+            if w < 180 or h < 180:
+                return None
+            pad_h = max(105, int(h * 0.24))
+            rois = [
+                {"left": l + int(w * 0.44), "top": t + h, "width": int(w * 0.58) + 16, "height": pad_h},
+                {"left": l + w, "top": t + int(h * 0.34), "width": max(240, int(w * 0.48)), "height": int(h * 0.68)},
+                {"left": max(0, l - 8), "top": t + h, "width": int(w * 0.56), "height": pad_h},
+            ]
+            max_bh = max(56, int(pad_h * 0.80))
+            kernel_hat = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+            pref_i = getattr(self, "_clock_roi_idx", 0)
+            roi_order = [pref_i] + [i for i in range(len(rois)) if i != pref_i]
+
+            for roi_i in roi_order:
+                r_box = rois[roi_i]
+                try:
+                    raw = np.array(sct.grab(r_box))
+                except Exception:
+                    continue
+                if raw.size == 0:
+                    continue
+                gray = cv2.cvtColor(raw, cv2.COLOR_BGRA2GRAY)
+                tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel_hat)
+                blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel_hat)
+
+                for feat_img in (tophat, blackhat):
+                    p_peak = float(np.percentile(feat_img, 99.2))
+                    if p_peak < 28.0:
+                        continue
+                    th_val = max(26.0, p_peak * 0.48)
+                    _, bw = cv2.threshold(feat_img, th_val, 255, cv2.THRESH_BINARY)
+                    num_l, labels, stats, centroids = cv2.connectedComponentsWithStats(bw)
+                    boxes = [
+                        (int(stats[i][0]), int(stats[i][1]), int(stats[i][2]), int(stats[i][3]), float(centroids[i][1]))
+                        for i in range(1, num_l)
+                        if 10 <= stats[i][3] <= max_bh
+                        and 2 <= stats[i][2] <= int(max_bh * 0.90)
+                        and stats[i][4] >= 10
+                        and 0.10 <= (stats[i][2] / float(stats[i][3])) <= 0.96
+                    ]
+                    if len(boxes) < 3:
+                        continue
+                    boxes.sort(key=lambda b: b[0])
+                    for i in range(len(boxes)):
+                        base_y, base_h = boxes[i][4], boxes[i][3]
+                        line = sorted(
+                            [b for b in boxes if abs(b[4] - base_y) <= 0.25 * base_h and abs(b[3] - base_h) <= 0.25 * base_h],
+                            key=lambda b: b[0]
+                        )
+                        if len(line) < 3:
+                            continue
+                        for start_idx in range(len(line) - 2):
+                            for length in (4, 3):
+                                if start_idx + length > len(line):
+                                    continue
+                                grp = line[start_idx : start_idx + length]
+                                cand_modes = [(2, False), (1, True)] if length == 4 else [(1, False)]
+                                for c_idx, is_tenths in cand_modes:
+                                    s_d2 = 2 if is_tenths else (length - 1)
+                                    s_d1 = s_d2 - 1
+                                    gap_sec = grp[s_d2][0] - (grp[s_d1][0] + grp[s_d1][2])
+                                    if not (0 <= gap_sec <= int(base_h * 0.65)):
+                                        continue
+                                    gap_c = grp[c_idx][0] - (grp[c_idx - 1][0] + grp[c_idx - 1][2])
+                                    if not (max(2, int(base_h * 0.08)) <= gap_c <= int(base_h * 1.15)):
+                                        continue
+                                    gx1, gx2 = grp[c_idx - 1][0] + grp[c_idx - 1][2], grp[c_idx][0]
+                                    gy1 = min(grp[c_idx - 1][1], grp[c_idx][1])
+                                    gy2 = gy1 + max(grp[c_idx - 1][3], grp[c_idx][3])
+                                    if gx2 > gx1 + 1 and gy2 > gy1 + 4:
+                                        colon_slice = bw[gy1:gy2, gx1:gx2]
+                                        ch_h = colon_slice.shape[0]
+                                        top_dots = int(np.sum(colon_slice[int(ch_h * 0.08) : int(ch_h * 0.50), :] > 0))
+                                        bot_dots = int(np.sum(colon_slice[int(ch_h * 0.50) : int(ch_h * 0.92), :] > 0))
+                                        if top_dots < 1 or bot_dots < 1:
+                                            continue
+                                    digits = []
+                                    for bx, by, bw_c, bh_c, _ in grp:
+                                        d_val, sc = self._match_digit(bw[by : by + bh_c, bx : bx + bw_c])
+                                        if d_val < 0 or sc < 0.54:
+                                            break
+                                        digits.append(d_val)
+                                    if len(digits) == length:
+                                        if is_tenths:
+                                            mm = digits[0]
+                                            ss = digits[1] * 10 + digits[2] + digits[3] * 0.1
+                                        else:
+                                            mm = (digits[0] * 10 + digits[1]) if length == 4 else digits[0]
+                                            ss = float(digits[-2] * 10 + digits[-1])
+                                        if 0 <= mm <= 60 and 0.0 <= ss < 60.0 and (mm + ss) > 0:
+                                            self._clock_roi_idx = roi_i
+                                            return float(mm * 60.0 + ss)
+        except Exception:
+            pass
+        return None
+    @staticmethod
+    def rc_to_square(r: int, c: int, flipped: bool) -> int:
+        return chess.square(7 - c if flipped else c, r if flipped else 7 - r)
+
+    def _load_templates(self):
+        try:
+            if os.path.exists(self.T_V2):
+                d = np.load(self.T_V2)
+                tc = {
+                    (c, pt): [np.asarray(v, dtype=np.float32) for v in d[f"{pre}{pt}"]]
+                    for c, pre in ((chess.WHITE, "w"), (chess.BLACK, "b"))
+                    for pt in range(1, 7) if f"{pre}{pt}" in d.files
+                }
+                if len(tc) == 12 and all(tc.values()):
+                    self.templates_c = tc
+                    for pt in range(1, 7):
+                        self.piece_templates[pt] = tc[(chess.WHITE, pt)] + tc[(chess.BLACK, pt)]
+                    return
+        except Exception:
+            pass
+
+    def _learn_from_board(self, obs: VisionObservation, ref_board: chess.Board, is_verified: bool = False):
+        """
+        Chỉ học mẫu quân cờ khi ở thế cờ xuất phát 32 quân (_mismatch(START_STATE) == 0)
+        hoặc khai cuộc <= 4 ply đã xác thực 100%, tuyệt đối không học đè khi resync giữa ván!
+        """
+        if not ref_board or obs is None or _mismatch(_board_state(ref_board), obs.state) != 0:
+            return
+        is_exact_start = (_mismatch(START_STATE, obs.state) == 0)
+        if not is_exact_start and not (is_verified and len(ref_board.move_stack) <= 4 and _popcount(obs.white_bb | obs.black_bb) >= 30):
+            return
+        tc = {k: list(v[:6]) for k, v in self.templates_c.items()} if self.templates_c else {}
+        pm = {pt: list(self.piece_templates.get(pt, [])[:12]) for pt in range(1, 7)}
+        new_tc, new_pm = {}, {pt: [] for pt in range(1, 7)}
+        for sq in chess.SQUARES:
+            if sp := ref_board.piece_at(sq):
+                v = np.asarray(obs.edge_templates[sq], dtype=np.float32)[:400]
+                new_tc.setdefault((sp.color, sp.piece_type), []).append(v)
+                new_pm[sp.piece_type].append(v)
+        for k, lst in new_tc.items():
+            tc[k] = lst
+        for pt, lst in new_pm.items():
+            if lst:
+                pm[pt] = lst
+        self.templates_c = tc
+        self.piece_templates = pm
+        if len(tc) == 12 and all(tc.values()) and is_exact_start:
+            try:
+                np.savez(self.T_V2, **{("w%d" if c == chess.WHITE else "b%d") % pt: np.stack(lst) for (c, pt), lst in tc.items()})
+            except Exception:
+                pass
+
+    def _learn_from_start(self, obs: VisionObservation):
+        if _mismatch(START_STATE, obs.state) == 0:
+            self._learn_from_board(obs, chess.Board(), is_verified=True)
+
+    _ZERO_VEC_406 = np.zeros(406, dtype=np.float32)
+
+    def _grid_features(self, board_img: np.ndarray):
+        if getattr(self, "_cached_img_ref", None) is board_img and getattr(self, "_cached_grid_out", None) is not None:
+            return self._cached_grid_out
+        res = cv2.resize(board_img, (BOARD_SIZE_PX, BOARD_SIZE_PX), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(res, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        grad = cv2.magnitude(gx, gy)
+
+        bgr_g = res.reshape(8, 64, 8, 64, 3).transpose(0, 2, 1, 3, 4).astype(np.float32)
+        gray_g = gray.reshape(8, 64, 8, 64).transpose(0, 2, 1, 3)
+        grad_g = grad.reshape(8, 64, 8, 64).transpose(0, 2, 1, 3)
+
+        occ = np.zeros((8, 8), dtype=np.float32)
+        bright = np.full((8, 8), self.color_thresh, dtype=np.float32)
+        bgs = np.zeros((8, 8, 3), dtype=np.float32)
+        spread = np.zeros((8, 8), dtype=np.float32)
+        vecs = {}
+        cols_idx = np.arange(44)[None, :]
+        kernel_erode = np.ones((3, 3), np.uint8)
+
+        for r in range(8):
+            for c in range(8):
+                sb, sg, sgr = bgr_g[r, c], gray_g[r, c], grad_g[r, c]
+                patches = (
+                    sb[2:8, 18:30].reshape(-1, 3),
+                    sb[2:8, 34:46].reshape(-1, 3),
+                    sb[56:62, 18:30].reshape(-1, 3),
+                    sb[56:62, 34:46].reshape(-1, 3),
+                    sb[22:42, 2:7].reshape(-1, 3),
+                    sb[22:42, 57:62].reshape(-1, 3),
+                )
+                vars_p = [float(p.var(axis=0).sum()) for p in patches]
+                i0, i1, i2 = sorted(range(6), key=vars_p.__getitem__)[:3]
+                m0, m1, m2 = patches[i0].mean(axis=0), patches[i1].mean(axis=0), patches[i2].mean(axis=0)
+                lbg = (m0 + m1 + m2) / 3.0
+                bgs[r, c] = lbg
+                spread[r, c] = float(np.linalg.norm(m0 - m1))
+
+                cb, cg, cgr = sb[10:54, 10:54], sg[10:54, 10:54], sgr[10:54, 10:54]
+                cl2 = np.linalg.norm(cb - lbg, axis=2)
+                bnd = (cgr > 32.0) | (np.max(np.abs(cb - lbg), axis=2) > 26.0) | (cl2 > 38.0)
+
+                fx = np.argmax(bnd, axis=1)
+                lx = 43 - np.argmax(bnd[:, ::-1], axis=1)
+                spans = np.where(bnd.sum(axis=1) >= 2, lx - fx + 1, 0)
+                v_rows = spans >= 6
+
+                act = int(np.sum(v_rows))
+                low_s = int(np.sum(spans[22:38] >= 10))
+                foot = int(np.sum(spans[30:42] >= 9))
+                top_s = int(np.sum(spans[2:18] >= 5))
+                p92 = float(np.percentile(cgr, 92))
+                p98 = float(np.percentile(cgr, 98))
+
+                sc = float(np.clip(
+                    0.32 * (act / 34.0) +
+                    0.34 * (low_s / 12.0) +
+                    0.18 * (foot / 10.0) +
+                    0.16 * min(1.0, p92 / 130.0),
+                    0.0, 1.25
+                ))
+
+                is_center_dot = (
+                    top_s <= 1
+                    and int(np.sum(spans[33:42] >= 8)) <= 1
+                    and act <= 18
+                    and float(np.max(spans)) <= 20.0
+                )
+                if is_center_dot or (foot <= 1 and low_s <= 2 and top_s <= 2):
+                    sc *= 0.10
+                elif p98 < 55.0 and act < 16:
+                    sc *= 0.20
+                occ[r, c] = sc
+
+                # FAST-SKIP EMPTY SQUARES: Bo qua erode/resize/vecs cho cac o trong (Tang toc Vision gap 4 lan!)
+                if sc < 0.16:
+                    vecs[(r, c)] = self._ZERO_VEC_406
+                    continue
+
+                in_c = v_rows[:, None] & (cols_idx >= (fx[:, None] + 2)) & (cols_idx <= (lx[:, None] - 2))
+                fg_mask = (in_c & ((cl2 > 20.0) | (cgr > 22.0))).astype(np.uint8)
+                fg_eroded = cv2.erode(fg_mask, kernel_erode, iterations=1) > 0
+
+                if int(np.sum(fg_eroded)) >= 12:
+                    pix = cg[fg_eroded]
+                elif int(np.sum(fg_mask)) >= 14:
+                    pix = cg[fg_mask > 0]
+                else:
+                    pix = cg[14:38, 12:32].flatten()
+
+                p25, p50, p75 = np.percentile(pix, [25, 50, 75])
+                bright[r, c] = float(0.25 * p25 + 0.50 * p50 + 0.25 * p75)
+
+                sil = cv2.resize(in_c.astype(np.float32), (20, 20), interpolation=cv2.INTER_AREA)
+                grd = cv2.resize(cgr, (20, 20), interpolation=cv2.INTER_AREA)
+                grd_n = grd / (float(np.linalg.norm(grd)) + 1e-5)
+                sil_n = sil / (float(np.linalg.norm(sil)) + 1e-5)
+                combined_vec = 0.60 * grd_n.flatten() + 0.40 * sil_n.flatten()
+                app_vec = combined_vec / (float(np.linalg.norm(combined_vec)) + 1e-5)
+
+                # 6 Dac trung Hinh hoc Chuan Hoa Theo Chieu Cao Thuc cua Quan Co (Height-Normalized Profile):
+                area_norm = float(np.sum(spans[2:41])) / 720.0
+                valid_ys = np.where(spans[:38] >= 4)[0]
+                top_y = int(valid_ys[0]) if valid_ys.size > 0 else 20
+                bot_y = int(valid_ys[-1]) if valid_ys.size > 0 else 40
+                piece_h = max(10, bot_y - top_y + 1)
+                top_reach = float(max(0, 22 - top_y)) / 20.0
+
+                # Lay do rong nua tren tinh tu top_y (khong tinh khoang khong khi trong phia tren dau quan Tot!)
+                u_y1 = min(38, top_y + max(1, int(piece_h * 0.08)))
+                u_y2 = min(40, top_y + max(4, int(piece_h * 0.52)))
+                upper_w = float(np.mean(spans[u_y1:u_y2])) / 22.0 if u_y2 > u_y1 else 0.45
+
+                base_rows = np.where(spans[26:40] >= 8)[0] + 26
+                if base_rows.size >= 2:
+                    mid_x = 0.5 * float(np.median(fx[base_rows]) + np.median(lx[base_rows]))
+                else:
+                    mid_x = 21.5
+                head_rows = np.where(spans[max(4, top_y):min(32, top_y + int(piece_h * 0.65))] >= 5)[0] + max(4, top_y)
+                if head_rows.size >= 3:
+                    l_ext = mid_x - fx[head_rows].astype(np.float32)
+                    r_ext = lx[head_rows].astype(np.float32) - mid_x
+                    contour_asym = float(np.mean(np.abs(l_ext - r_ext))) / 8.0
+                else:
+                    contour_asym = 0.0
+                t_y1 = min(35, top_y + 1)
+                t_y2 = min(38, top_y + 5)
+                max_w = max(8.0, float(np.max(spans[top_y:min(40, bot_y)])) if bot_y > top_y else 12.0)
+                flat_top = float(np.mean(spans[t_y1:t_y2])) / max_w if t_y2 > t_y1 else 0.3
+                crown_w = float(np.max(spans[max(2, top_y+2):min(36, top_y+11)])) / 24.0 if top_y < 24 else 0.4
+
+                geo_feats = np.array([area_norm, top_reach, upper_w, contour_asym, flat_top, crown_w], dtype=np.float32)
+                vecs[(r, c)] = np.concatenate([app_vec, geo_feats])
+
+        self._cached_img_ref = board_img
+        self._cached_grid_out = (occ, bright, bgs, spread, vecs)
+        return self._cached_grid_out
+    @staticmethod
+    def _cluster_1d(vals: np.ndarray):
+        v = np.asarray(vals, dtype=np.float32).flatten()
+        if v.size < 2:
+            return 55.0, 210.0
+        lo, hi = float(np.percentile(v, 22)), float(np.percentile(v, 78))
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            g1, g2 = v[v <= mid], v[v > mid]
+            if not g1.size or not g2.size:
+                break
+            lo, hi = float(np.median(g1)), float(np.median(g2))
+        return lo, hi
+
+    def detect_orientation_from_image(self, img: np.ndarray) -> bool:
+        """Tra ve True neu quan DEN o duoi (flipped=True), False neu quan TRANG o duoi (flipped=False)."""
+        occ, br, *_ = self._grid_features(img)
+        t, b = occ[[0, 1, 2]] > self.occ_thresh, occ[[5, 6, 7]] > self.occ_thresh
+        if int(t.sum()) >= 2 and int(b.sum()) >= 2:
+            return bool(float(np.median(br[[0, 1, 2]][t])) > float(np.median(br[[5, 6, 7]][b])))
+        return False
+
+    @staticmethod
+    def is_orientation_inverted(obs: VisionObservation) -> bool:
+        """
+        Phat hien tuc thi khi self.flipped bi nguoc chieu (nhu trong anh: quan Den 'b' nam o Rank 1-2, quan Trang 'W' nam o Rank 7-8).
+        Trong co vua, quan Trang luon xuat phat o Rank 1-2 va quan Den luon xuat phat o Rank 7-8!
+        """
+        if obs is None:
+            return False
+        ranks_12 = chess.BB_RANK_1 | chess.BB_RANK_2
+        ranks_78 = chess.BB_RANK_7 | chess.BB_RANK_8
+        normal_score = _popcount(obs.white_bb & ranks_12) + _popcount(obs.black_bb & ranks_78)
+        inverted_score = _popcount(obs.white_bb & ranks_78) + _popcount(obs.black_bb & ranks_12)
+        # Neu so quan nam nguoc chuong (Trang o Rank 7-8, Den o Rank 1-2) nhieu hon chieu dung tu 6 quan tro len -> Chắc chắn ngược chiều!
+        return inverted_score >= normal_score + 6 and inverted_score >= 10
+
+    def check_board_alignment(self, img: np.ndarray) -> bool:
+        """
+        Kiem tra ban co 8x8 da nang (Hoat dong tren MOI mau ban co va MOI kieu quan co,
+        kiem tra luan phien Sang-Toi tren CA HANG NGANG va COT DOC de chong nhan nham web 100%).
+        """
+        if img is None or img.size == 0:
+            return False
+        h, w = img.shape[:2]
+        side = min(h, w)
+        if side < 64:
+            return False
+        g = cv2.cvtColor(img[:side, :side], cv2.COLOR_BGR2GRAY)
+        p = cv2.resize(g, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+        cells = p.reshape(8, 16, 8, 16).transpose(0, 2, 1, 3)
+        bg = 0.25 * (
+            cells[:, :, 2:5, 2:5].mean((2, 3))
+            + cells[:, :, 2:5, 11:14].mean((2, 3))
+            + cells[:, :, 11:14, 2:5].mean((2, 3))
+            + cells[:, :, 11:14, 11:14].mean((2, 3))
+        )
+        s_mat = np.where(np.indices((8, 8)).sum(0) % 2 == 0, 1.0, -1.0)
+        rs = ((bg - bg.mean(1, keepdims=True)) * s_mat).mean(1)
+        cs = ((bg - bg.mean(0, keepdims=True)) * s_mat).mean(0)
+        sign = 1.0 if (np.sum(rs) + np.sum(cs)) >= 0 else -1.0
+        ar = rs * sign
+        ac = cs * sign
+
+        # Bat buoc CA HANG NGANG (ar) VA COT DOC (ac) deu phai co quy luat ban co (Chong nhan nham trang web co dong chu ngang)
+        if int(np.sum(ar > 2.0)) < 3 or int(np.sum(ac > 2.0)) < 3:
+            return False
+        if float(np.mean(ar)) < 1.8 or float(np.mean(ac)) < 1.8:
+            return False
+
+        return self._score_board_candidate(g, 0, 0, side) > 7.5
+    def detect_king_resign_or_flag(self, board_img: np.ndarray, board: chess.Board, flipped: bool) -> tuple | None:
+        """
+        Nhan dien Huy hieu tron mau Do (Co trang dau hang / Dong ho het gio tren Chess.com)
+        nam o goc tren-ben phai cua o Vua Trang hoac Vua Den.
+        Tra ve: (loser_color, result_str, reason_vi) hoac None.
+        """
+        if board_img is None or board_img.size == 0 or not board:
+            return None
+        try:
+            res = cv2.resize(board_img, (BOARD_SIZE_PX, BOARD_SIZE_PX), interpolation=cv2.INTER_AREA)
+            for color in (chess.WHITE, chess.BLACK):
+                ksq = board.king(color)
+                if ksq is None:
+                    continue
+                f, rk = chess.square_file(ksq), chess.square_rank(ksq)
+                col = (7 - f) if flipped else f
+                row = rk if flipped else (7 - rk)
+                x0, y0 = col * 64, row * 64
+
+                # Vung goc tren-phai cua o Vua (noi Chess.com ve icon tron mau do khi dau hang / het gio)
+                tr_x1 = max(0, x0 + 34)
+                tr_x2 = min(BOARD_SIZE_PX, x0 + 70)
+                tr_y1 = max(0, y0 - 8)
+                tr_y2 = min(BOARD_SIZE_PX, y0 + 30)
+                patch_tr = res[tr_y1:tr_y2, tr_x1:tr_x2].astype(np.int16)
+                if patch_tr.size == 0:
+                    continue
+
+                # Vung goc duoi-trai cua cung o Vua (de phan biet voi o co bi to do toan bo khi chuot phai)
+                bl_patch = res[min(BOARD_SIZE_PX - 1, y0 + 34):min(BOARD_SIZE_PX, y0 + 58), max(0, x0 + 6):min(BOARD_SIZE_PX, x0 + 30)].astype(np.int16)
+
+                b_tr, g_tr, r_tr = patch_tr[:, :, 0], patch_tr[:, :, 1], patch_tr[:, :, 2]
+                red_mask_tr = (r_tr > 172) & ((r_tr - g_tr) > 85) & ((r_tr - b_tr) > 85) & (g_tr < 95)
+                red_cnt_tr = int(np.sum(red_mask_tr))
+
+                b_bl, g_bl, r_bl = bl_patch[:, :, 0], bl_patch[:, :, 1], bl_patch[:, :, 2]
+                red_mask_bl = (r_bl > 172) & ((r_bl - g_bl) > 85) & ((r_bl - b_bl) > 85)
+                red_cnt_bl = int(np.sum(red_mask_bl))
+
+                # Icon dau hang / het gio la 1 hinh tron do co 40..650 pixel o goc tren-phai, trong khi goc duoi-trai khong do
+                if 42 <= red_cnt_tr <= 680 and red_cnt_bl <= 12:
+                    if color == chess.WHITE:
+                        return (chess.WHITE, "0-1", "Trắng đầu hàng / Hết giờ (0-1)")
+                    else:
+                        return (chess.BLACK, "1-0", "Đen đầu hàng / Hết giờ (1-0)")
+        except Exception:
+            pass
+        return None
+
+    def calibrate_from_board(self, img: np.ndarray, force_flipped=None):
+        occ, br, bgs, _, _ = self._grid_features(img)
+        s_occ = np.sort(occ.flatten())
+        p15 = float(np.percentile(occ[[0, 1, 6, 7]], 15))
+        p85 = float(np.percentile(occ[[2, 3, 4, 5]], 85))
+        if p15 > p85 + 0.08:
+            nth = p85 + 0.45 * (p15 - p85)
+        else:
+            best_g, s_idx = -1.0, 32
+            for idx in range(16, 60):
+                g = float(s_occ[idx + 1] - s_occ[idx])
+                if s_occ[idx + 1] > 0.22 and g > best_g:
+                    best_g, s_idx = g, idx
+            base = float(np.percentile(s_occ[:max(8, s_idx)], 90))
+            cp15 = float(np.percentile(s_occ[s_idx + 1:], 15))
+            if cp15 <= base + 0.05:
+                return False, False, None, "⚠️ Chưa phân biệt được quân cờ và ô trống. Hãy căn khít 8x8 ô bàn cờ!"
+            nth = base + 0.45 * (cp15 - base)
+
+        mask = occ > nth
+        if int(mask.sum()) < 4:
+            return False, False, None, "⚠️ Không tìm thấy đủ quân cờ trên bàn cờ!"
+        b_ref, w_ref = self._cluster_1d(br[mask])
+        if abs(w_ref - b_ref) < 14.0:
+            return False, False, None, "⚠️ Độ sáng quân Trắng và Đen quá gần nhau!"
+
+        self.occ_thresh = nth
+        self.white_ref = w_ref
+        self.black_ref = b_ref
+        self.color_thresh = 0.5 * (w_ref + b_ref)
+
+        if force_flipped is not None:
+            flipped = bool(force_flipped)
+        else:
+            t, b = occ[[0, 1, 2]] > nth, occ[[5, 6, 7]] > nth
+            if int(t.sum()) >= 3 and int(b.sum()) >= 3:
+                flipped = bool(float(np.median(br[[0, 1, 2]][t])) > float(np.median(br[[5, 6, 7]][b])))
+            else:
+                wr = [r for r in range(8) for c in range(8) if occ[r, c] > nth and br[r, c] >= self.color_thresh]
+                br_l = [r for r in range(8) for c in range(8) if occ[r, c] > nth and br[r, c] < self.color_thresh]
+                flipped = (np.mean(wr) < np.mean(br_l)) if (wr and br_l) else False
+
+        for par in (0, 1):
+            smp = [bgs[r, c] for r in range(8) for c in range(8) if (r + c) % 2 == par and occ[r, c] < nth]
+            if smp:
+                self.bg_refs[par] = np.median(np.array(smp), axis=0)
+
+        self.is_calibrated = True
+        self.moved_castling_sqs = set()
+        ADAPTIVE_MEM.save_vision_theme(self.occ_thresh, self.color_thresh, self.white_ref, self.black_ref, self.bg_refs[0], self.bg_refs[1])
+        self.locked_inventory = None
+        obs = self.observe(img, flipped)
+        if _mismatch(START_STATE, obs.state) <= 10:
+            matched = self._match_opening_board(obs, max_plies=6)
+            if matched and _mismatch(obs.state, _board_state(matched)) == 0:
+                self._learn_from_board(obs, matched, is_verified=True)
+                ply = len(matched.move_stack)
+                side_s = "ĐEN ở dưới" if flipped else "TRẮNG ở dưới"
+                return True, flipped, matched, f"✅ Đã học chuẩn bàn cờ ({side_s}){f' (khớp {ply} nước)' if ply else ''}!"
+
+        side_s = "ĐEN ở dưới" if flipped else "TRẮNG ở dưới"
+        my_turn_c = chess.BLACK if flipped else chess.WHITE
+        built = self.build_board_from_image(obs, hint_board=None, default_turn=my_turn_c)
+        return True, flipped, (built or chess.Board()), f"✅ Đã học & đồng bộ bàn cờ ({side_s})!"
+
+    def _match_opening_board(self, obs: VisionObservation, max_plies: int = 6):
+        b0 = chess.Board()
+        if _mismatch(_board_state(b0), obs.state) == 0:
+            return b0
+        best_b, best_mm, best_cost = b0.copy(), _mismatch(_board_state(b0), obs.state), self.state_cost(b0, obs)
+
+        def dfs(b: chess.Board, d: int):
+            nonlocal best_b, best_mm, best_cost
+            cw, cb = _board_state(b)
+            diff = (cw ^ obs.white_bb) | (cb ^ obs.black_bb)
+            if diff == 0:
+                c = self.state_cost(b, obs, b.peek() if b.move_stack else None)
+                if best_mm > 0 or c < best_cost:
+                    best_mm, best_cost, best_b = 0, c, b.copy()
+                return
+            if d <= 0:
+                return
+            for m in b.legal_moves:
+                if (m.promotion and m.promotion != chess.QUEEN) or not ((chess.BB_SQUARES[m.from_square] | chess.BB_SQUARES[m.to_square]) & diff):
+                    continue
+                b.push(m)
+                mm, c = _mismatch(_board_state(b), obs.state), self.state_cost(b, obs, m)
+                if mm < best_mm or (mm == best_mm and c < best_cost):
+                    best_mm, best_cost, best_b = mm, c, b.copy()
+                if mm <= d * 2:
+                    dfs(b, d - 1)
+                b.pop()
+
+        dfs(b0, max_plies)
+        return best_b
+
+    def observe(self, img: np.ndarray, flipped: bool = False) -> VisionObservation:
+        if not self.is_calibrated:
+            return None
+        occ, br, bgs, spread, vecs = self._grid_features(img)
+        w_bb = b_bb = hl_bb = 0
+        occ_p = np.zeros(64, dtype=np.float32)
+        w_p = np.zeros(64, dtype=np.float32)
+        edges = {}
+        span = max(20.0, abs(self.white_ref - self.black_ref))
+        hl_cands = []
+        for r in range(8):
+            for c in range(8):
+                sq = self.rc_to_square(r, c, flipped)
+                bb = chess.BB_SQUARES[sq]
+                edges[sq] = vecs[(r, c)]
+                occ_p[sq] = 1.0 / (1.0 + math.exp(-14.0 * (float(occ[r, c]) - self.occ_thresh)))
+                w_p[sq] = 1.0 / (1.0 + math.exp(-6.0 * (float(br[r, c]) - self.color_thresh) / (span * 0.5)))
+                if occ[r, c] > self.occ_thresh:
+                    if br[r, c] >= self.color_thresh:
+                        w_bb |= bb
+                    else:
+                        b_bb |= bb
+                bg_diff = float(np.linalg.norm(bgs[r, c] - self.bg_refs[(r + c) % 2]))
+                if bg_diff > 18.0 and spread[r, c] < 35.0:
+                    hl_cands.append((bg_diff, bb))
+        if hl_cands:
+            hl_cands.sort(key=lambda x: x[0], reverse=True)
+            for _, bb in hl_cands[:2]:
+                hl_bb |= bb
+        return VisionObservation(w_bb, b_bb, occ_p, w_p, hl_bb, edges, raw_bright=br, raw_bgs=bgs)
+
+    def adapt_calibration_ema(self, obs: VisionObservation, flipped: bool):
+        """Tu thich nghi do sang/mau nen theo thoi gian thuc (EMA) khi ban co khop 100%."""
+        if not self.is_calibrated or obs is None or obs.raw_bright is None or obs.raw_bgs is None:
+            return
+        alpha = 0.04
+        w_vals, b_vals = [], []
+        bg_samples = {0: [], 1: []}
+        for r in range(8):
+            for c in range(8):
+                sq = self.rc_to_square(r, c, flipped)
+                bb = chess.BB_SQUARES[sq]
+                if obs.highlight_bb & bb:
+                    continue
+                if obs.white_bb & bb:
+                    w_vals.append(float(obs.raw_bright[r, c]))
+                elif obs.black_bb & bb:
+                    b_vals.append(float(obs.raw_bright[r, c]))
+                else:
+                    bg_samples[(r + c) % 2].append(obs.raw_bgs[r, c])
+        if len(w_vals) >= 3 and len(b_vals) >= 3:
+            nw, nb = float(np.median(w_vals)), float(np.median(b_vals))
+            if nw - nb >= 22.0:
+                self.white_ref = (1.0 - alpha) * self.white_ref + alpha * nw
+                self.black_ref = (1.0 - alpha) * self.black_ref + alpha * nb
+                self.color_thresh = 0.5 * (self.white_ref + self.black_ref)
+        for par in (0, 1):
+            if len(bg_samples[par]) >= 4:
+                med_bg = np.median(np.array(bg_samples[par], dtype=np.float32), axis=0)
+                self.bg_refs[par] = (1.0 - alpha) * self.bg_refs[par] + alpha * med_bg
+
+    def score_legal_move(self, board: chess.Board, move: chess.Move, obs: VisionObservation, prev_obs: VisionObservation = None) -> float:
+        fsq, tsq = move.from_square, move.to_square
+        mover = board.turn
+        is_cap = board.is_capture(move)
+        is_castle = board.is_castling(move)
+        is_ep = board.is_en_passant(move)
+
+        b_next = board.copy(stack=False)
+        b_next.push(move)
+        exp_w, exp_b = _board_state(b_next)
+        exact_mm = _mismatch((exp_w, exp_b), obs.state)
+
+        po_from = float(obs.occ_prob[fsq])
+        po_to = float(obs.occ_prob[tsq])
+        pw_to = float(obs.white_prob[tsq])
+        mover_color_prob = pw_to if mover == chess.WHITE else (1.0 - pw_to)
+
+        # Neu nuoc di tao ra Bitboard KHOP 100% (exact_mm == 0) voi CAMERA NHIN THAY (obs.state),
+        # KHONG BAO GIO loai bo no do nguong phu po_from/po_to!
+        if exact_mm > 0:
+            if po_from > 0.68:
+                return float("inf")
+            if po_to < 0.28:
+                return float("inf")
+            if mover_color_prob < (0.22 if is_cap else 0.30):
+                return float("inf")
+
+            exp_occ = exp_w | exp_b
+            active_mask = chess.BB_SQUARES[fsq] | chess.BB_SQUARES[tsq]
+            if is_castle:
+                rk = chess.square_rank(fsq)
+                if chess.square_file(tsq) == 6:
+                    active_mask |= chess.BB_SQUARES[chess.square(7, rk)] | chess.BB_SQUARES[chess.square(5, rk)]
+                else:
+                    active_mask |= chess.BB_SQUARES[chess.square(0, rk)] | chess.BB_SQUARES[chess.square(3, rk)]
+            elif is_ep:
+                ep_victim = chess.square(chess.square_file(tsq), chess.square_rank(fsq))
+                active_mask |= chess.BB_SQUARES[ep_victim]
+
+            obs_occ = obs.white_bb | obs.black_bb
+            if _popcount((exp_occ ^ obs_occ) & ~active_mask) > 1:
+                return float("inf")
+            if _popcount(((exp_w ^ obs.white_bb) | (exp_b ^ obs.black_bb)) & ~active_mask) > 1:
+                return float("inf")
+
+        cost = self.state_cost(b_next, obs, move)
+        if exact_mm == 0:
+            cost -= 2.50
+        cost += 1.8 * (po_from ** 2)
+        cost += 1.8 * ((1.0 - po_to) ** 2)
+        cost += 1.5 * ((1.0 - mover_color_prob) ** 2)
+
+        if obs.highlight_bb & chess.BB_SQUARES[fsq]:
+            cost -= 0.75
+        if obs.highlight_bb & chess.BB_SQUARES[tsq]:
+            cost -= 0.85
+
+        if is_cap and prev_obs is not None:
+            prev_pw = float(prev_obs.white_prob[tsq])
+            delta_w = pw_to - prev_pw
+            if (mover == chess.WHITE and delta_w > 0.10) or (mover == chess.BLACK and delta_w < -0.10):
+                cost -= 0.90
+
+        return cost
+
+    def state_cost(self, board: chess.Board, obs: VisionObservation, last_move: chess.Move = None) -> float:
+        w_bb, b_bb = _board_state(board)
+        cost = 0.0
+        for sq in chess.SQUARES:
+            bb = chess.BB_SQUARES[sq]
+            po, pw = float(obs.occ_prob[sq]), float(obs.white_prob[sq])
+            if w_bb & bb:
+                cost += (1.0 - po) ** 2 + 0.75 * ((1.0 - pw) ** 2)
+            elif b_bb & bb:
+                cost += (1.0 - po) ** 2 + 0.75 * (pw ** 2)
+            else:
+                cost += po ** 2
+        if last_move and obs.highlight_bb:
+            if obs.highlight_bb & chess.BB_SQUARES[last_move.from_square]:
+                cost -= 0.25
+            if obs.highlight_bb & chess.BB_SQUARES[last_move.to_square]:
+                cost -= 0.25
+        if last_move and last_move.promotion in (chess.QUEEN, chess.KNIGHT):
+            vec_to = obs.edge_templates.get(last_move.to_square)
+            if vec_to is not None and len(vec_to) >= 406:
+                asym = float(vec_to[403])
+                crown = float(vec_to[405])
+                if last_move.promotion == chess.KNIGHT:
+                    cost += -0.35 if (asym >= 0.22 and crown <= 0.55) else 0.25
+                else:
+                    cost += -0.15 if (asym < 0.22 or crown > 0.55) else 0.15
+        return cost
+
+    @staticmethod
+    def _estimate_fullmove(board: chess.Board) -> int:
+        st = chess.Board()
+        disp = sum(1 for sq in chess.SQUARES if (p := board.piece_at(sq)) and st.piece_at(sq) != p)
+        return max(1, (disp + max(0, 32 - len(board.piece_map()))) // 2 + 1)
+
+    def lock_piece_inventory(self, board: chess.Board):
+        if not board or not board.is_valid():
+            return
+        inv = {}
+        for c in (chess.WHITE, chess.BLACK):
+            pr = 1 if (board.pieces_mask(chess.PAWN, c) & (chess.BB_RANK_7 if c == chess.WHITE else chess.BB_RANK_2)) else 0
+            inv[c] = {
+                chess.QUEEN: min(2, len(board.pieces(chess.QUEEN, c)) + pr),
+                chess.ROOK: min(2, len(board.pieces(chess.ROOK, c))),
+                chess.BISHOP: min(2, len(board.pieces(chess.BISHOP, c))),
+                chess.KNIGHT: min(2, len(board.pieces(chess.KNIGHT, c)) + pr),
+                chess.PAWN: min(8, len(board.pieces(chess.PAWN, c))),
+            }
+        self.locked_inventory = inv
+
+    @staticmethod
+    def _can_piece_reach_quickly(pt: int, from_sq: int, to_sq: int, color: chess.Color) -> float:
+        """Kiem tra xem quan `pt` xuat phat tu `from_sq` co the di toi `to_sq` trong vai nuoc dau khong."""
+        ff, fr = chess.square_file(from_sq), chess.square_rank(from_sq)
+        tf, tr = chess.square_file(to_sq), chess.square_rank(to_sq)
+        df, dr = abs(tf - ff), abs(tr - fr)
+        adv = (tr - fr) if color == chess.WHITE else (fr - tr)
+
+        if pt == chess.PAWN:
+            if df == 0 and 1 <= adv <= 4:
+                return 2.2 if adv <= 2 else 1.4
+            if df == 1 and 1 <= adv <= 3:
+                return 1.8
+            if df == 2 and 2 <= adv <= 4:
+                return 0.8
+            return -2.5
+        if pt == chess.KNIGHT:
+            if (df == 1 and dr == 2) or (df == 2 and dr == 1):
+                return 2.6  # Nuoc nhay Ma 1 buoc (VD: b1->c3, g1->f3, b8->c6, g8->f6)
+            # Nhay Ma 2 buoc
+            for mid_sq in chess.SQUARES:
+                mf, mr = chess.square_file(mid_sq), chess.square_rank(mid_sq)
+                if ((abs(mf - ff) == 1 and abs(mr - fr) == 2) or (abs(mf - ff) == 2 and abs(mr - fr) == 1)):
+                    if ((abs(tf - mf) == 1 and abs(tr - mr) == 2) or (abs(tf - mf) == 2 and abs(tr - mr) == 1)):
+                        return 1.5
+            return -1.5
+        if pt == chess.BISHOP:
+            # Tuong luon di tren cung mau o!
+            if ((ff + fr) % 2) != ((tf + tr) % 2):
+                return -10.0
+            if df == dr and df > 0:
+                return 2.5  # Duong cheo 1 buoc (VD: f1->c4, f8->c5, c1->f4)
+            return 1.1
+        if pt == chess.QUEEN:
+            if df == dr or df == 0 or dr == 0:
+                return 2.4  # Hau di thang hoac cheo 1 buoc (VD: d8->h4, d1->h5, d1->e2)
+            return 1.2
+        if pt == chess.ROOK:
+            if df == 0 or dr == 0:
+                return 2.0
+            return 0.6
+        if pt == chess.KING:
+            if df <= 1 and dr <= 1:
+                return 2.2
+            if dr == 0 and df == 2:
+                return 2.2  # Nhap thanh
+            return -2.0
+        return 0.0
+
+    @classmethod
+    def _compute_color_piece_sims(cls, sqs: list, edge_templates: dict, color: chess.Color,
+                                  hint_board: chess.Board = None, prep_tpl: dict = None, mu_tpl: np.ndarray = None) -> list:
+        """
+        Kết hợp:
+        1. Khấu trừ vị trí xuất phát thông minh (Chỉ áp dụng nhẹ ở giai đoạn Khai cuộc >= 12 quân,
+           đã sửa triệt để lỗi cộng cứng +2.25 làm Xe/Vua/Mã di chuyển ở hàng đáy bị nhận nhầm!).
+        2. Live Pawn Prototype + 6 Đặc trưng Hình học Vật lý + Template Matcher.
+        """
+        n = len(sqs)
+        if n == 0:
+            return []
+        sq_set = set(sqs)
+        app_vecs, geos = [], []
+        for sq in sqs:
+            full_v = np.asarray(edge_templates[sq], dtype=np.float32)
+            app_v = full_v[:400]
+            app_v = app_v / (float(np.linalg.norm(app_v)) + 1e-6)
+            app_vecs.append(app_v)
+            if full_v.size >= 406:
+                geos.append(full_v[400:406])
+            else:
+                geos.append(np.array([0.65, 0.50, 0.65, 0.10, 0.50, 0.60], dtype=np.float32))
+
+        app_mat = np.stack(app_vecs)
+        sim_mat = app_mat @ app_mat.T
+        pawn_rk = 1 if color == chess.WHITE else 6
+
+        start_board = chess.Board()
+        start_map = {
+            s_i: start_board.piece_type_at(s_i)
+            for s_i in chess.SQUARES if start_board.color_at(s_i) == color
+        }
+        still_on_start = [s_i for s_i in start_map if s_i in sq_set]
+        vacated_start = [s_i for s_i in start_map if s_i not in sq_set]
+        moved_out_sqs = [s_i for s_i in sqs if s_i not in start_map]
+
+        castled_map = {}
+        k_start = chess.E1 if color == chess.WHITE else chess.E8
+        ks_rook = chess.H1 if color == chess.WHITE else chess.H8
+        qs_rook = chess.A1 if color == chess.WHITE else chess.A8
+        ks_k_to = chess.G1 if color == chess.WHITE else chess.G8
+        ks_r_to = chess.F1 if color == chess.WHITE else chess.F8
+        qs_k_to = chess.C1 if color == chess.WHITE else chess.C8
+        qs_r_to = chess.D1 if color == chess.WHITE else chess.D8
+
+        if (k_start not in sq_set) and (ks_rook not in sq_set) and (ks_k_to in sq_set) and (ks_r_to in sq_set):
+            castled_map[ks_k_to] = chess.KING
+            castled_map[ks_r_to] = chess.ROOK
+        elif (k_start not in sq_set) and (qs_rook not in sq_set) and (qs_k_to in sq_set) and (qs_r_to in sq_set):
+            castled_map[qs_k_to] = chess.KING
+            castled_map[qs_r_to] = chess.ROOK
+
+        deductive_bonus = {s_i: {pt: 0.0 for pt in range(1, 7)} for s_i in sqs}
+        for s_i, c_pt in castled_map.items():
+            deductive_bonus[s_i][c_pt] += 0.85
+
+        # Chỉ dùng điểm cộng vị trí xuất phát khi vẫn còn trong khai cuộc (>= 11 quân ở hàng 1-2 / 7-8)
+        if len(still_on_start) >= 11:
+            w_scale = 0.75 if len(still_on_start) >= 14 else 0.42
+            for s_i in still_on_start:
+                if s_i not in castled_map:
+                    orig_pt = start_map[s_i]
+                    deductive_bonus[s_i][orig_pt] += w_scale
+            for to_sq in moved_out_sqs:
+                for from_sq in vacated_start:
+                    vac_pt = start_map[from_sq]
+                    reach_sc = cls._can_piece_reach_quickly(vac_pt, from_sq, to_sq, color)
+                    if reach_sc > 0:
+                        deductive_bonus[to_sq][vac_pt] = max(deductive_bonus[to_sq][vac_pt], reach_sc * 0.32)
+
+        areas = np.array([g[0] for g in geos], dtype=np.float32)
+        upper_ws = np.array([g[2] for g in geos], dtype=np.float32)
+        size_score = 0.65 * areas + 0.35 * upper_ws
+
+        rank_pawns = [
+            i for i, sq in enumerate(sqs)
+            if chess.square_rank(sq) == pawn_rk and geos[i][3] < 0.25 and size_score[i] <= float(np.median(size_score)) * 1.15
+        ]
+        if len(rank_pawns) >= 2:
+            pawn_proto = np.mean(app_mat[rank_pawns], axis=0)
+            pawn_proto /= (float(np.linalg.norm(pawn_proto)) + 1e-6)
+            ref_pawn_size = float(np.median(size_score[rank_pawns]))
+        else:
+            non_back = [i for i, sq in enumerate(sqs) if chess.square_rank(sq) not in (0, 7)]
+            if non_back:
+                min_sz = float(np.min(size_score[non_back]))
+                small_idxs = [i for i in non_back if size_score[i] <= min_sz * 1.18 and geos[i][3] < 0.25]
+                pawn_proto = np.mean(app_mat[small_idxs], axis=0)
+                pawn_proto /= (float(np.linalg.norm(pawn_proto)) + 1e-6)
+                ref_pawn_size = float(np.median(size_score[small_idxs]))
+            else:
+                pawn_proto = None
+                ref_pawn_size = 0.52
+
+        max_size_on_board = max(ref_pawn_size * 1.38, float(np.max(size_score)))
+        sims_list = []
+
+        for i, sq in enumerate(sqs):
+            area_n, top_reach, upper_w, asym, flat_top, crown_w = [float(x) for x in geos[i]]
+            sz_i = float(size_score[i])
+            rk = chess.square_rank(sq)
+
+            pawn_sim = float(app_mat[i] @ pawn_proto) if pawn_proto is not None else 0.0
+            twin_count = int(np.sum(sim_mat[i] >= 0.88)) - 1
+            rel_size = (sz_i - ref_pawn_size) / max(0.12, max_size_on_board - ref_pawn_size)
+
+            sc_pawn = (
+                0.75 + 1.35 * max(0.0, pawn_sim - 0.75) + 0.18 * min(4, twin_count)
+                - 1.45 * max(0.0, rel_size - 0.14) - 1.30 * max(0.0, asym - 0.18)
+                - 0.85 * max(0.0, upper_w - 0.65) + (0.35 if rk == pawn_rk else 0.0)
+            )
+            if rk in (0, 7):
+                sc_pawn = -10.0
+
+            sc_knight = (
+                0.30 + 2.35 * asym + 0.75 * upper_w + 0.65 * min(0.8, max(0.0, rel_size - 0.15))
+                - 1.25 * max(0.0, 0.20 - rel_size) - (0.85 if (pawn_sim >= 0.91 and rel_size <= 0.16) else 0.0)
+            )
+            sc_bishop = (
+                0.35 + 0.90 * top_reach + 0.70 * min(0.8, max(0.0, rel_size - 0.18))
+                - 1.50 * asym - 0.85 * max(0.0, flat_top - 0.62) - 1.15 * max(0.0, 0.18 - rel_size)
+            )
+            sc_rook = (
+                0.32 + 1.45 * flat_top + 0.65 * upper_w + 0.65 * min(0.8, max(0.0, rel_size - 0.20))
+                - 1.55 * asym - 0.65 * max(0.0, top_reach - 0.78) - 1.20 * max(0.0, 0.20 - rel_size)
+            )
+            sc_queen = (
+                0.25 + 1.25 * crown_w + 1.05 * top_reach + 0.95 * max(0.0, rel_size - 0.35)
+                - 1.35 * asym - 1.35 * max(0.0, 0.32 - rel_size)
+            )
+            sc_king = (
+                0.25 + 1.55 * top_reach + 1.15 * max(0.0, rel_size - 0.40)
+                - 1.40 * asym - 0.45 * max(0.0, flat_top - 0.65)
+            )
+
+            d_bon = deductive_bonus[sq]
+            geo_s = {
+                chess.PAWN: sc_pawn + d_bon[chess.PAWN],
+                chess.KNIGHT: sc_knight + d_bon[chess.KNIGHT],
+                chess.BISHOP: sc_bishop + d_bon[chess.BISHOP],
+                chess.ROOK: sc_rook + d_bon[chess.ROOK],
+                chess.QUEEN: sc_queen + d_bon[chess.QUEEN],
+                chess.KING: sc_king + d_bon[chess.KING],
+            }
+
+            if prep_tpl is not None and mu_tpl is not None:
+                q = app_vecs[i] - mu_tpl
+                q = q / (float(np.linalg.norm(q)) + 1e-6)
+                combined_s = {}
+                for pt in range(1, 7):
+                    if (color, pt) in prep_tpl:
+                        t_sc = float(np.max(prep_tpl[(color, pt)] @ q))
+                        combined_s[pt] = 0.68 * t_sc + 0.32 * geo_s[pt]
+                    else:
+                        combined_s[pt] = geo_s[pt]
+                sims_list.append(combined_s)
+            else:
+                sims_list.append(geo_s)
+
+        return sims_list
+
+    @staticmethod
+    def _resolve_check_validity_by_swap(board: chess.Board, sims_by_sq: dict) -> chess.Board:
+        """
+        Confidence-based Swap theo Review GPT:
+        TUYET DOI KHONG tu y bien Hau/Xe/Tuong thanh Ma/Tot!
+        Chi dao luot (turn) neu STATUS_OPPOSITE_CHECK hoac hoan doi cap quan co chenh lech diem sims nho nhat.
+        """
+        saved_ep = board.ep_square
+        board.ep_square = None
+        if board.status() & chess.STATUS_OPPOSITE_CHECK:
+            board.turn = not board.turn
+            saved_ep = None
+        if board.is_valid():
+            if saved_ep is not None:
+                board.ep_square = saved_ep
+                if not board.is_valid():
+                    board.ep_square = None
+            return board
+
+        for check_target_color in (not board.turn, board.turn):
+            ksq = board.king(check_target_color)
+            if ksq is None:
+                continue
+            atk_color = not check_target_color
+            atks = list(board.attackers(atk_color, ksq))
+            same_color_sqs = [s_i for s_i in chess.SQUARES if board.color_at(s_i) == atk_color and s_i != board.king(atk_color)]
+            for asq in atks:
+                p_a = board.piece_at(asq)
+                if not p_a or p_a.piece_type == chess.KING:
+                    continue
+                best_swap_sq = None
+                best_swap_gain = -1e9
+                for bsq in same_color_sqs:
+                    if bsq == asq:
+                        continue
+                    p_b = board.piece_at(bsq)
+                    if not p_b or p_b.piece_type == p_a.piece_type:
+                        continue
+                    if (p_a.piece_type == chess.PAWN and chess.square_rank(bsq) in (0, 7)) or (p_b.piece_type == chess.PAWN and chess.square_rank(asq) in (0, 7)):
+                        continue
+                    board.set_piece_at(asq, p_b)
+                    board.set_piece_at(bsq, p_a)
+                    is_ok = board.is_valid() or ((board.status() & ~chess.STATUS_OPPOSITE_CHECK) == chess.STATUS_VALID)
+                    board.set_piece_at(asq, p_a)
+                    board.set_piece_at(bsq, p_b)
+                    if is_ok:
+                        sa = sims_by_sq.get(asq, {})
+                        sb = sims_by_sq.get(bsq, {})
+                        gain = (sa.get(p_b.piece_type, 0.0) + sb.get(p_a.piece_type, 0.0)) - (sa.get(p_a.piece_type, 0.0) + sb.get(p_b.piece_type, 0.0))
+                        if gain > best_swap_gain:
+                            best_swap_gain = gain
+                            best_swap_sq = bsq
+                if best_swap_sq is not None:
+                    p_b = board.piece_at(best_swap_sq)
+                    board.set_piece_at(asq, p_b)
+                    board.set_piece_at(best_swap_sq, p_a)
+                    if board.status() & chess.STATUS_OPPOSITE_CHECK:
+                        board.turn = not board.turn
+                    if board.is_valid():
+                        return board
+        return board
+
+    def build_board_from_image(self, obs: VisionObservation, hint_board=None, default_turn=None):
+        if obs is None:
+            return None
+        mu = prep = None
+        if self.templates_c:
+            try:
+                all_vecs = [v[:400] for lst in self.templates_c.values() for v in lst if len(v) >= 400]
+                if len(all_vecs) >= 4:
+                    mu = np.mean(np.stack(all_vecs), axis=0)
+                    prep = {
+                        k: (arr := np.stack([v[:400] for v in lst]) - mu) / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-6)
+                        for k, lst in self.templates_c.items() if lst
+                    }
+            except Exception:
+                mu = prep = None
+
+        board = chess.Board(None)
+        sims_by_sq = {}
+        conf_list = []
+
+        for color, bb in ((chess.WHITE, obs.white_bb), (chess.BLACK, obs.black_bb)):
+            sqs = list(chess.scan_forward(bb))
+            if not sqs:
+                return None
+            if len(sqs) > 16:
+                sqs.sort(key=lambda s_idx: float(obs.occ_prob[s_idx]), reverse=True)
+                sqs = sqs[:16]
+            sims = self._compute_color_piece_sims(sqs, obs.edge_templates, color, hint_board=hint_board, prep_tpl=prep, mu_tpl=mu)
+            for s_idx, sim_d in zip(sqs, sims):
+                sims_by_sq[s_idx] = sim_d
+            res = solve_piece_types(sqs, sims, color=color, hint_board=hint_board, locked_counts=self.locked_inventory)
+            if not res:
+                res = solve_piece_types(sqs, sims, color=color, hint_board=None, locked_counts=None)
+            if not res:
+                return None
+            conf_list.append(float(res[1]))
+            for sq, pt in res[0].items():
+                board.set_piece_at(sq, chess.Piece(pt, color))
+
+        self.last_build_confidence = float(np.mean(conf_list)) if conf_list else 0.0
+
+        turn = default_turn if default_turn is not None else (hint_board.turn if hint_board else chess.WHITE)
+        if obs.highlight_bb:
+            hw, hb = _popcount(obs.highlight_bb & obs.white_bb), _popcount(obs.highlight_bb & obs.black_bb)
+            if hw != hb:
+                turn = chess.BLACK if hw > hb else chess.WHITE
+        board.turn = turn
+
+        rights = 0
+        for c, ksq, rsqs in ((chess.WHITE, chess.E1, (chess.A1, chess.H1)), (chess.BLACK, chess.E8, (chess.A8, chess.H8))):
+            if board.piece_at(ksq) == chess.Piece(chess.KING, c):
+                for rsq in rsqs:
+                    if board.piece_at(rsq) == chess.Piece(chess.ROOK, c):
+                        rights |= chess.BB_SQUARES[rsq]
+        board.castling_rights = rights
+        self.enforce_castling_locks(board)
+        board.ep_square, board.halfmove_clock, board.fullmove_number = None, 0, self._estimate_fullmove(board)
+        if obs.highlight_bb and _popcount(obs.highlight_bb) == 2:
+            hl_sqs = list(chess.scan_forward(obs.highlight_bb))
+            f0, f1 = chess.square_file(hl_sqs[0]), chess.square_file(hl_sqs[1])
+            r0, r1 = chess.square_rank(hl_sqs[0]), chess.square_rank(hl_sqs[1])
+            if f0 == f1 and {r0, r1} == {1, 3} and board.piece_at(chess.square(f0, 3)) == chess.Piece(chess.PAWN, chess.WHITE) and board.turn == chess.BLACK:
+                board.ep_square = chess.square(f0, 2)
+            elif f0 == f1 and {r0, r1} == {6, 4} and board.piece_at(chess.square(f0, 4)) == chess.Piece(chess.PAWN, chess.BLACK) and board.turn == chess.WHITE:
+                board.ep_square = chess.square(f0, 5)
+        board = self._resolve_check_validity_by_swap(board, sims_by_sq)
+        return board if board.is_valid() else None
+
+    def reconstruct_board_from_observation(self, obs: VisionObservation, current_board: chess.Board) -> chess.Board:
+        return self.build_board_from_image(obs, current_board) or current_board.copy()
+
+    def update_castling_tracker(self, obs: VisionObservation):
+        if not obs:
+            return
+        if _mismatch(START_STATE, obs.state) == 0:
+            self.moved_castling_sqs = set()
+            return
+        for sq in (chess.E1, chess.A1, chess.H1):
+            if not (obs.white_bb & chess.BB_SQUARES[sq]):
+                self.moved_castling_sqs.add(sq)
+        for sq in (chess.E8, chess.A8, chess.H8):
+            if not (obs.black_bb & chess.BB_SQUARES[sq]):
+                self.moved_castling_sqs.add(sq)
+
+    def enforce_castling_locks(self, board: chess.Board):
+        m = self.moved_castling_sqs
+        if chess.E1 in m or board.piece_at(chess.E1) != chess.Piece(chess.KING, chess.WHITE):
+            board.castling_rights &= ~(chess.BB_A1 | chess.BB_H1)
+        if chess.A1 in m or board.piece_at(chess.A1) != chess.Piece(chess.ROOK, chess.WHITE):
+            board.castling_rights &= ~chess.BB_A1
+        if chess.H1 in m or board.piece_at(chess.H1) != chess.Piece(chess.ROOK, chess.WHITE):
+            board.castling_rights &= ~chess.BB_H1
+        if chess.E8 in m or board.piece_at(chess.E8) != chess.Piece(chess.KING, chess.BLACK):
+            board.castling_rights &= ~(chess.BB_A8 | chess.BB_H8)
+        if chess.A8 in m or board.piece_at(chess.A8) != chess.Piece(chess.ROOK, chess.BLACK):
+            board.castling_rights &= ~chess.BB_A8
+        if chess.H8 in m or board.piece_at(chess.H8) != chess.Piece(chess.ROOK, chess.BLACK):
+            board.castling_rights &= ~chess.BB_H8
+
+    @staticmethod
+    def _score_board_candidate(gray: np.ndarray, left: int, top: int, side: int) -> float:
+        h, w = gray.shape[:2]
+        if side < 64 or left < 0 or top < 0 or left + side > w or top + side > h:
+            return -1e9
+        p = cv2.resize(gray[top:top + side, left:left + side], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        cells = p.reshape(8, 16, 8, 16).transpose(0, 2, 1, 3)
+        bg = 0.25 * (cells[:, :, 2:5, 2:5].mean((2, 3)) + cells[:, :, 2:5, 11:14].mean((2, 3)) + cells[:, :, 11:14, 2:5].mean((2, 3)) + cells[:, :, 11:14, 11:14].mean((2, 3)))
+        s_mat = np.where(np.indices((8, 8)).sum(0) % 2 == 0, 1.0, -1.0)
+        rs = ((bg - bg.mean(1, keepdims=True)) * s_mat).mean(1)
+        ar = rs * (1.0 if np.sum(rs) >= 0 else -1.0)
+        gx, gy = np.mean(np.abs(np.diff(p, axis=1)), 0), np.mean(np.abs(np.diff(p, axis=0)), 1)
+        ge = float(np.mean([np.max(gx[k-1:k+2]) + np.max(gy[k-1:k+2]) for k in (15, 31, 47, 63, 79, 95, 111)]))
+        return float(np.mean(ar)) * 2.5 + min(float(ar[0]), float(ar[7])) * 4.0 + int(np.sum(ar > 3.0)) * 6.0 + ge * 0.5
+
+    @classmethod
+    def _snap_edges_to_board_border(cls, full_gray: np.ndarray, x0: int, y0: int, side0: int) -> tuple:
+        """
+        Can chinh xac 4 canh (Left, Top, Side) den tung pixel tren anh full-resolution:
+        Ban co 8x8 co do sang 85th-percentile cao (> 145) tren tat ca cac dong va cot,
+        trong khi nen web ben ngoai ban co co mau toi (< 75).
+        """
+        fh, fw = full_gray.shape[:2]
+        pad = max(16, int(side0 * 0.06))
+        xa = max(0, x0 - pad)
+        xb = min(fw, x0 + side0 + pad)
+        ya = max(0, y0 - pad)
+        yb = min(fh, y0 + side0 + pad)
+        roi = full_gray[ya:yb, xa:xb]
+        if roi.size == 0:
+            return x0, y0, side0
+
+        # Tinh do sang 80th percentile theo tung cot (ngang) va tung hang (doc) trong vung trung tam
+        h_roi, w_roi = roi.shape[:2]
+        col_p80 = np.percentile(roi[int(h_roi*0.15):int(h_roi*0.85), :], 80, axis=0)
+        row_p80 = np.percentile(roi[:, int(w_roi*0.15):int(w_roi*0.85)], 80, axis=1)
+
+        th_x = 0.45 * (float(np.max(col_p80)) + float(np.min(col_p80)))
+        th_y = 0.45 * (float(np.max(row_p80)) + float(np.min(row_p80)))
+
+        valid_cols = np.where(col_p80 >= max(85.0, th_x))[0]
+        valid_rows = np.where(row_p80 >= max(85.0, th_y))[0]
+
+        # Neu nen web la Light Mode (valid_cols tran ra sat mep pad), giu nguyen khung Canny Goc (x0, y0, side0)
+        if valid_cols.size >= (w_roi - 4) or valid_rows.size >= (h_roi - 4):
+            return x0, y0, side0
+
+        if valid_cols.size >= int(side0 * 0.85) and valid_rows.size >= int(side0 * 0.85):
+            true_l = xa + int(valid_cols[0])
+            true_r = xa + int(valid_cols[-1])
+            true_t = ya + int(valid_rows[0])
+            true_b = ya + int(valid_rows[-1])
+            w_new = true_r - true_l + 1
+            h_new = true_b - true_t + 1
+            if abs(w_new - h_new) <= max(10, int(side0 * 0.03)) and abs(w_new - side0) <= int(side0 * 0.06):
+                s_new = int(round(0.5 * (w_new + h_new)))
+                return true_l, true_t, s_new
+            if w_new > h_new and abs(h_new - side0) <= int(side0 * 0.06):
+                # Kiem tra xem Eval Bar nam ben trai hay ben phai so voi x0 ban dau
+                if abs(true_l - x0) > abs(true_r - (x0 + side0)):
+                    return true_r - h_new + 1, true_t, h_new
+                else:
+                    return true_l, true_t, h_new
+        return x0, y0, side0
+
+    @classmethod
+    def auto_find_chessboard_on_screen(cls) -> dict:
+        best_r, best_s = None, -1.0
+        gl, ngl = (15, 31, 47, 63, 79, 95, 111), (7, 23, 39, 55, 71, 87, 103, 119)
+        sc = 0.5
+        with mss.mss() as sct:
+            monitors = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+            for mon in monitors:
+                try:
+                    raw_bgra = np.array(sct.grab(mon))
+                except Exception:
+                    continue
+                hs, ws = raw_bgra.shape[:2]
+                full_gray = cv2.cvtColor(raw_bgra, cv2.COLOR_BGRA2GRAY)
+                gray = cv2.resize(full_gray, (int(ws * sc), int(hs * sc)), interpolation=cv2.INTER_AREA)
+                edges = cv2.Canny(gray, 35, 120)
+                edges = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
+                cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                for cnt in cnts:
+                    x, y, w, h = cv2.boundingRect(cnt)
+                    if w < 110 or h < 110 or w > int(hs * sc * 0.98) or not (0.88 <= w / float(h) <= 1.12):
+                        continue
+                    side_half = int(round(0.5 * (w + h)))
+                    p128 = cv2.resize(gray[y:y+h, x:x+w], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+                    gx = np.mean(np.abs(np.diff(p128[32:96, :], axis=1)), 0)
+                    gy = np.mean(np.abs(np.diff(p128, axis=0)), 1)
+                    rs = (np.mean([np.max(gx[k-1:k+2]) for k in gl]) / (np.mean([gx[k] for k in ngl]) + 1.0)) + (np.mean([np.max(gy[k-1:k+2]) for k in gl]) / (np.mean([gy[k] for k in ngl]) + 1.0))
+                    cand_sc = cls._score_board_candidate(gray, x, y, side_half)
+                    tot = rs + max(0.0, cand_sc) * 0.04 + 1.2 * ((w * h) / float((hs * sc) ** 2))
+                    if rs > 2.2 and cand_sc > 7.5 and tot > best_s:
+                        best_s = tot
+                        fx0, fy0, fside0 = int(round(x / sc)), int(round(y / sc)), int(round(side_half / sc))
+                        tx, ty, tside = cls._snap_edges_to_board_border(full_gray, fx0, fy0, fside0)
+                        best_r = {"left": tx + mon["left"], "top": ty + mon["top"], "width": tside, "height": tside}
+        return best_r
+
+
+# ==============================================================================
+class LogDrawerWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(470, 630)
+        self.paused = False
+        self.current_fen = chess.STARTING_FEN
+        self.current_pgn = ""
+        self.container = QWidget(self)
+        self.container.setGeometry(0, 0, 470, 630)
+        self.container.setObjectName("DrawerCard")
+        self.container.setStyleSheet("""
+            QWidget#DrawerCard {
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 rgba(11, 15, 25, 252), stop:1 rgba(17, 24, 39, 252));
+                border: 1.5px solid rgba(56, 189, 248, 0.35);
+                border-radius: 14px;
+                color: #f1f5f9;
+                font-family: 'Segoe UI';
+            }
+            QPushButton {
+                background-color: rgba(30, 41, 59, 210);
+                border: 1px solid rgba(148, 163, 184, 0.25);
+                border-radius: 10px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: bold;
+                color: #e2e8f0;
+            }
+            QPushButton:hover {
+                background-color: rgba(51, 65, 85, 240);
+                border-color: rgba(56, 189, 248, 0.6);
+            }
+        """)
+        vbox = QVBoxLayout(self.container)
+        vbox.setContentsMargins(10, 8, 10, 10)
+        vbox.setSpacing(6)
+        top = QHBoxLayout()
+        t = QLabel("📊 BẢNG ĐIỀU KHIỂN & PHÂN TÍCH")
+        t.setStyleSheet("color: #38bdf8; font-weight: 800; font-size: 12px; border: none; background: transparent;")
+        top.addWidget(t)
+        top.addStretch()
+        self.btn_pause = QPushButton("⏸ Dừng")
+        self.btn_pause.clicked.connect(self._toggle_pause)
+        btn_pgn = QPushButton("📑 PGN")
+        btn_pgn.setStyleSheet(
+            "QPushButton { background-color: #059669; border: 1px solid #34d399; color: #ffffff; border-radius: 9px; padding: 3px 9px; }"
+            "QPushButton:hover { background-color: #10b981; }"
+        )
+        btn_pgn.clicked.connect(self._copy_pgn)
+        btn_cp = QPushButton("📋 FEN")
+        btn_cp.clicked.connect(lambda: (QApplication.clipboard().setText(self.current_fen), self.append_log_lines(["[SYSTEM] Đã copy FEN!"])))
+        btn_cl = QPushButton("🗑")
+        btn_cl.setToolTip("Xóa Log")
+        btn_cl.clicked.connect(lambda: self.txt_log.clear())
+        for b in (self.btn_pause, btn_pgn, btn_cp, btn_cl):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            top.addWidget(b)
+        vbox.addLayout(top)
+
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabWidget::pane { border: 1px solid rgba(56,189,248,0.22); border-radius: 9px; background: rgba(9,13,22,220); }"
+            "QTabBar::tab { background: rgba(30,41,59,200); color: #94a3b8; padding: 5px 12px; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; font-weight: 700; font-size: 11px; }"
+            "QTabBar::tab:selected { background: rgba(14,116,144,230); color: #f8fafc; }"
+        )
+        # Tab 1: Live Diagnostics & Log
+        tab_live = QWidget()
+        vl1 = QVBoxLayout(tab_live)
+        vl1.setContentsMargins(6, 6, 6, 6)
+        vl1.setSpacing(6)
+        self.lbl_metrics = QLabel("⚡ FPS: --")
+        self.lbl_metrics.setWordWrap(True)
+        self.lbl_metrics.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 220); color: #7dd3fc; font-family: 'Consolas'; "
+            "font-size: 11px; padding: 7px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.2);"
+        )
+        vl1.addWidget(self.lbl_metrics)
+        self.lbl_ascii = QLabel("Chưa có dữ liệu bàn cờ")
+        self.lbl_ascii.setStyleSheet(
+            "background-color: rgba(7, 10, 18, 230); color: #94a3b8; font-family: 'Consolas'; "
+            "font-size: 11px; padding: 7px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.14);"
+        )
+        vl1.addWidget(self.lbl_ascii)
+        self.txt_log = QPlainTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.txt_log.setMaximumBlockCount(500)
+        self.txt_log.setStyleSheet(
+            "background-color: rgba(7, 10, 18, 245); color: #cbd5e1; font-family: 'Consolas'; "
+            "font-size: 11px; border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 8px; padding: 5px;"
+        )
+        vl1.addWidget(self.txt_log, stretch=1)
+
+        # Tab 2: PGN & Bien ban
+        tab_pgn = QWidget()
+        vl2 = QVBoxLayout(tab_pgn)
+        vl2.setContentsMargins(6, 6, 6, 6)
+        self.txt_pgn_view = QPlainTextEdit()
+        self.txt_pgn_view.setReadOnly(True)
+        self.txt_pgn_view.setPlaceholderText("Biên bản PGN ván đấu hiện tại sẽ tự cập nhật tại đây...")
+        self.txt_pgn_view.setStyleSheet(
+            "background-color: rgba(7, 10, 18, 245); color: #e2e8f0; font-family: 'Consolas'; "
+            "font-size: 12px; border: 1px solid rgba(56, 189, 248, 0.18); border-radius: 8px; padding: 8px;"
+        )
+        vl2.addWidget(self.txt_pgn_view, stretch=1)
+
+        # Tab 3: Bo nho tu hoc (memory.db)
+        tab_mem = QWidget()
+        vl3 = QVBoxLayout(tab_mem)
+        vl3.setContentsMargins(6, 6, 6, 6)
+        vl3.setSpacing(6)
+        mem_btns = QHBoxLayout()
+        btn_ref_mem = QPushButton("🔄 Làm mới")
+        btn_ref_mem.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ref_mem.clicked.connect(self.refresh_memory_tab)
+        btn_clr_mem = QPushButton("🗑 Dọn bộ nhớ")
+        btn_clr_mem.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clr_mem.setStyleSheet("QPushButton { background-color: rgba(153,27,27,200); border: 1px solid #f87171; color: #fecaca; border-radius: 9px; padding: 3px 9px; }")
+        btn_clr_mem.clicked.connect(self._clear_memory_clicked)
+        mem_btns.addWidget(btn_ref_mem)
+        mem_btns.addWidget(btn_clr_mem)
+        mem_btns.addStretch()
+        vl3.addLayout(mem_btns)
+        self.txt_memory_view = QPlainTextEdit()
+        self.txt_memory_view.setReadOnly(True)
+        self.txt_memory_view.setStyleSheet(
+            "background-color: rgba(7, 10, 18, 245); color: #a7f3d0; font-family: 'Consolas'; "
+            "font-size: 11px; border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 8px; padding: 8px;"
+        )
+        vl3.addWidget(self.txt_memory_view, stretch=1)
+
+        self.tabs.addTab(tab_live, "⚡ Live")
+        self.tabs.addTab(tab_pgn, "📜 PGN")
+        self.tabs.addTab(tab_mem, "🧠 Tự học")
+        self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 2 else None)
+        vbox.addWidget(self.tabs, stretch=1)
+        self.refresh_memory_tab()
+
+    def refresh_memory_tab(self):
+        if hasattr(self, "txt_memory_view"):
+            self.txt_memory_view.setPlainText(ADAPTIVE_MEM.get_dashboard_text())
+
+    def _clear_memory_clicked(self):
+        ADAPTIVE_MEM.clear_all()
+        self.refresh_memory_tab()
+        self.append_log_lines(["[MEMORY] Đã dọn sạch dữ liệu memory.db!"], force=True)
+
+    def _copy_pgn(self):
+        txt = self.current_pgn.strip() if self.current_pgn else self.current_fen
+        QApplication.clipboard().setText(txt)
+        self.append_log_lines(["[SYSTEM] Đã copy Lịch sử nước đi (PGN) vào Clipboard!"])
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        exclude_window_from_capture(self)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.container.setGeometry(0, 0, self.width(), self.height())
+
+    def _toggle_pause(self):
+        self.paused = not self.paused
+        self.btn_pause.setText("▶ Tiếp" if self.paused else "⏸ Dừng")
+
+    def update_diagnostics(self, m: str, a: str, f: str, pgn_str: str = ""):
+        self.lbl_metrics.setText(m)
+        self.lbl_ascii.setText(a)
+        self.current_fen = f
+        if pgn_str:
+            self.current_pgn = pgn_str
+            if hasattr(self, "txt_pgn_view") and self.txt_pgn_view.toPlainText() != pgn_str:
+                self.txt_pgn_view.setPlainText(pgn_str)
+
+    def append_log_lines(self, lines: list, force: bool = False):
+        if not self.paused or force:
+            for l in lines:
+                self.txt_log.appendPlainText(l)
+
+
+class BoardCanvasOverlay(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.flipped = False
+        self.show_grid = False
+        self.show_arrows = self.is_my_turn = True
+        self.best_move = self.alt_move = self.ponder_move = None
+        self.best_label = self.alt_label = ""
+        self.best_sym = "★"
+        self.best_color = "#10b981"
+        self.opp_last_move = None
+        self.opp_sym = ""
+        self.opp_color = "#22c55e"
+        self.vision_state = (0, 0)
+        self._badges = []
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        exclude_window_from_capture(self)
+        set_window_click_through(self, True)
+
+    def _sq_rect(self, sq: int) -> QRectF:
+        f, rk = chess.square_file(sq), chess.square_rank(sq)
+        col, row = (7 - f if self.flipped else f), (rk if self.flipped else 7 - rk)
+        sw, sh = self.width() / 8.0, self.height() / 8.0
+        return QRectF(col * sw, row * sh, sw, sh)
+
+    def _draw_hud_square(self, painter: QPainter, r: QRectF, color: QColor, is_target: bool = False, dashed: bool = False):
+        """Ve o co toi gian sach se (khong che quan co)."""
+        box = r.adjusted(2.5, 2.5, -2.5, -2.5)
+        fill_alpha = 34 if is_target else (18 if not dashed else 12)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color.red(), color.green(), color.blue(), fill_alpha))
+        painter.drawRoundedRect(box, 6.0, 6.0)
+
+        if dashed:
+            painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 120), 1.4, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(box, 6.0, 6.0)
+            return
+        if not is_target:
+            return
+
+        clen = min(box.width(), box.height()) * 0.22
+        pen_hud = QPen(QColor(color.red(), color.green(), color.blue(), 210), 1.8)
+        pen_hud.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen_hud)
+        x0, y0, x1, y1 = box.left(), box.top(), box.right(), box.bottom()
+        for cx, cy, dx, dy in ((x0, y0, clen, clen), (x1, y0, -clen, clen), (x0, y1, clen, -clen), (x1, y1, -clen, -clen)):
+            painter.drawLine(QPointF(cx, cy), QPointF(cx + dx, cy))
+            painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy))
+
+    def _draw_chesscom_circle_badge(self, painter: QPainter, sq_rect: QRectF, sym: str, color: QColor, align_left: bool = False):
+        if not sym:
+            return
+        diam = max(21.0, min(27.0, sq_rect.width() * 0.35))
+        if align_left:
+            cx = max(diam / 2 + 2, sq_rect.left() + diam * 0.40)
+        else:
+            cx = min(self.width() - diam / 2 - 2, sq_rect.right() - diam * 0.35)
+        cy = max(diam / 2 + 2, sq_rect.top() + diam * 0.35)
+        circle_rect = QRectF(cx - diam / 2, cy - diam / 2, diam, diam)
+        self._badges.append(circle_rect.adjusted(-3, -3, 3, 3))
+
+        # Hieu ung bong do mem + Vong sang ngoai
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 175))
+        painter.drawEllipse(circle_rect.translated(1.2, 2.2))
+
+        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 65))
+        painter.drawEllipse(circle_rect.adjusted(-2.5, -2.5, 2.5, 2.5))
+
+        painter.setPen(QPen(QColor(255, 255, 255, 248), 2.0))
+        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 250))
+        painter.drawEllipse(circle_rect)
+
+        font_sz = 9 if len(sym) >= 2 else 10
+        painter.setFont(QFont("Segoe UI", font_sz, QFont.Weight.Black))
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(circle_rect, Qt.AlignmentFlag.AlignCenter, sym)
+
+    def _draw_arrow(self, painter: QPainter, move: chess.Move, color: QColor, width: int, dashed: bool = False, badge: str = "", circle_sym: str = ""):
+        if not move:
+            return
+        r1, r2 = self._sq_rect(move.from_square), self._sq_rect(move.to_square)
+        p1, p2 = r1.center(), r2.center()
+        self._draw_hud_square(painter, r1, color, is_target=False, dashed=dashed)
+        self._draw_hud_square(painter, r2, color, is_target=True, dashed=dashed)
+
+        df = abs(chess.square_file(move.from_square) - chess.square_file(move.to_square))
+        dr = abs(chess.square_rank(move.from_square) - chess.square_rank(move.to_square))
+        hl, hw = (21.0 if not dashed else 16.0), (12.0 if not dashed else 9.0)
+        path = QPainterPath()
+        path.moveTo(p1)
+
+        if ((df == 1 and dr == 2) or (df == 2 and dr == 1)) and not dashed:
+            # Bo cong mem mai khuc cua chu L cua quan Ma (Smooth Quadratic Curve)
+            c_pt = QPointF(p1.x(), p2.y()) if dr == 2 else QPointF(p2.x(), p1.y())
+            v1x, v1y = c_pt.x() - p1.x(), c_pt.y() - p1.y()
+            l1 = max(1.0, math.hypot(v1x, v1y))
+            dx, dy = p2.x() - c_pt.x(), p2.y() - c_pt.y()
+            sl = max(1.0, math.hypot(dx, dy))
+            ux, uy = dx / sl, dy / sl
+            r_curve = min(18.0, l1 * 0.32, sl * 0.32)
+            pre_c = QPointF(c_pt.x() - (v1x / l1) * r_curve, c_pt.y() - (v1y / l1) * r_curve)
+            post_c = QPointF(c_pt.x() + ux * r_curve, c_pt.y() + uy * r_curve)
+            path.lineTo(pre_c)
+            path.quadTo(c_pt, post_c)
+            anchor = QPointF(c_pt.x() * 0.52 + p2.x() * 0.48, c_pt.y() * 0.52 + p2.y() * 0.48)
+        else:
+            dx, dy = p2.x() - p1.x(), p2.y() - p1.y()
+            sl = math.hypot(dx, dy)
+            if sl < 1e-3:
+                return
+            ux, uy = dx / sl, dy / sl
+            tp = 0.38 if sl < (self.width() / 5.5) else 0.52
+            anchor = QPointF(p1.x() * (1.0 - tp) + p2.x() * tp, p1.y() * (1.0 - tp) + p2.y() * tp)
+
+        nx, ny, ang = -uy, ux, math.atan2(dy, dx)
+        shaft_end = QPointF(p2.x() - hl * 0.78 * ux, p2.y() - hl * 0.78 * uy)
+        path.lineTo(shaft_end)
+        self._badges.append(QRectF(p2.x() - 15, p2.y() - 15, 30, 30))
+
+        # 1. Lop Glow & Shadow mem mai ben duoi mui ten
+        if not dashed:
+            painter.setPen(QPen(QColor(0, 0, 0, 140), width + 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 60), width + 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+
+        # 2. Than mui ten voi mau chuyen sac
+        painter.setPen(QPen(color, width, Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        # 3. Dau mui ten vat canh en khi dong hoc (Swept-back Winged Arrowhead)
+        ap1 = QPointF(p2.x() - hl * math.cos(ang) + hw * math.sin(ang), p2.y() - hl * math.sin(ang) - hw * math.cos(ang))
+        ap_notch = QPointF(p2.x() - hl * 0.76 * math.cos(ang), p2.y() - hl * 0.76 * math.sin(ang))
+        ap2 = QPointF(p2.x() - hl * math.cos(ang) - hw * math.sin(ang), p2.y() - hl * math.sin(ang) + hw * math.cos(ang))
+        painter.setPen(QPen(QColor(0, 0, 0, 165), 1.3))
+        painter.setBrush(color)
+        painter.drawPolygon(QPolygonF([p2, ap1, ap_notch, ap2]))
+
+        if circle_sym and not dashed:
+            self._draw_chesscom_circle_badge(painter, r2, circle_sym, color)
+
+        if badge:
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+            fm = painter.fontMetrics()
+            tw, th = fm.horizontalAdvance(badge) + 18, fm.height() + 6
+            brect = QRectF(anchor.x() - tw / 2, anchor.y() - th / 2, tw, th)
+            for pt in (
+                anchor,
+                QPointF(anchor.x() + nx * (th + 7), anchor.y() + ny * (th + 7)),
+                QPointF(anchor.x() - nx * (th + 7), anchor.y() - ny * (th + 7)),
+                QPointF(anchor.x(), anchor.y() - th - 7),
+                QPointF(anchor.x(), anchor.y() + th + 7),
+            ):
+                cx = max(tw / 2 + 4, min(self.width() - tw / 2 - 4, pt.x()))
+                cy = max(th / 2 + 4, min(self.height() - th / 2 - 4, pt.y()))
+                cand = QRectF(cx - tw / 2, cy - th / 2, tw, th)
+                if not any(cand.adjusted(-4, -3, 4, 3).intersects(o) for o in self._badges):
+                    brect = cand
+                    break
+            self._badges.append(brect)
+            radius_pill = th / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 150))
+            painter.drawRoundedRect(brect.translated(1.0, 2.0), radius_pill, radius_pill)
+
+            painter.setPen(QPen(color, 1.6))
+            painter.setBrush(QColor(11, 15, 25, 242))
+            painter.drawRoundedRect(brect, radius_pill, radius_pill)
+            painter.setPen(QColor(248, 250, 252))
+            painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge)
+
+    def paintEvent(self, e):
+        if getattr(self, "stealth_hidden", False):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._badges = []
+        w, h = self.width(), self.height()
+        if self.show_grid:
+            painter.setPen(QPen(QColor(56, 189, 248, 105), 1, Qt.PenStyle.DotLine))
+            for i in range(1, 8):
+                painter.drawLine(int(i * w / 8.0), 0, int(i * w / 8.0), h)
+                painter.drawLine(0, int(i * h / 8.0), w, int(i * h / 8.0))
+        if not self.show_arrows:
+            return
+        if self.opp_last_move and self.opp_sym:
+            opp_c = QColor(self.opp_color) if self.opp_color else QColor(234, 179, 8)
+            r_opp = self._sq_rect(self.opp_last_move.to_square)
+            self._draw_hud_square(painter, r_opp, opp_c, is_target=False, dashed=True)
+            same_sq = bool(self.is_my_turn and self.best_move and self.best_move.to_square == self.opp_last_move.to_square)
+            self._draw_chesscom_circle_badge(painter, r_opp, self.opp_sym, opp_c, align_left=same_sq)
+
+        if self.is_my_turn:
+            main_col = QColor(self.best_color) if self.best_color else QColor(16, 185, 129)
+            main_col.setAlpha(248)
+            self._draw_arrow(painter, self.best_move, main_col, 7, False, self.best_label, circle_sym=self.best_sym)
+            if self.alt_move and self.alt_move != self.best_move:
+                self._draw_arrow(painter, self.alt_move, QColor(56, 189, 248, 130), 3, False, self.alt_label, circle_sym="")
+        else:
+            self._draw_arrow(painter, self.best_move, QColor(244, 63, 94, 230), 6, False, f"Địch: {self.best_label}", circle_sym=self.best_sym)
+            self._draw_arrow(painter, self.ponder_move, QColor(16, 185, 129, 200), 5, True, "Đáp trả", circle_sym="")
+
+
+class GlassFrameWindow(QWidget):
+    request_start_or_sync = pyqtSignal()
+    request_toggle_autoplay = pyqtSignal()
+    request_autosnap = pyqtSignal()
+    request_select_tc = pyqtSignal(int)
+    request_select_elo = pyqtSignal(int)
+
+    def __init__(self, canvas: BoardCanvasOverlay, log_drawer: LogDrawerWindow):
+        super().__init__()
+        self.canvas, self.log_drawer = canvas, log_drawer
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        self.PAD = 6
+        self.HEADER_H = 82
+        self.FOOTER_H = 24
+        self.LEFT_BAR_W = 14
+        self.BORDER_W = 8
+        self.setMinimumSize(320, 320 + self.HEADER_H + self.FOOTER_H - 2 * self.BORDER_W)
+
+        cfg = load_config()
+        init_w = max(340, cfg.get("win_w", 560))
+        board_side = max(260, init_w - self.LEFT_BAR_W - self.BORDER_W - 2 * self.PAD)
+        init_h = board_side + self.HEADER_H + self.FOOTER_H + 2 * self.PAD
+        self.setGeometry(cfg.get("win_x", 180), cfg.get("win_y", 90), board_side + self.LEFT_BAR_W + self.BORDER_W + 2 * self.PAD, init_h)
+
+        self.dragging = self.resizing = self.locked = self.flipped = False
+        self.drag_offset = QPoint()
+        self.eval_score = 0.0
+        self.screen_roi = {"left": 0, "top": 0, "width": 0, "height": 0}
+
+        self.top_bar = QWidget(self)
+        self.top_bar.setObjectName("TopBarContainer")
+        self.top_bar.setStyleSheet("""
+            QWidget#TopBarContainer {
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 rgba(11, 15, 25, 250), stop:0.55 rgba(17, 24, 39, 250), stop:1 rgba(23, 31, 52, 250));
+                border-top-left-radius: 13px;
+                border-top-right-radius: 13px;
+                border-top: 1px solid rgba(255, 255, 255, 0.14);
+                color: #f8fafc;
+                font-family: 'Segoe UI';
+            }
+            QPushButton {
+                background-color: rgba(30, 41, 59, 215);
+                border: 1px solid rgba(148, 163, 184, 0.28);
+                border-radius: 11px;
+                padding: 3px 10px;
+                font-weight: 700;
+                font-size: 11px;
+                color: #f1f5f9;
+            }
+            QPushButton:hover {
+                background-color: rgba(51, 65, 85, 245);
+                border-color: rgba(56, 189, 248, 0.65);
+            }
+            QComboBox {
+                background-color: rgba(30, 41, 59, 230);
+                border: 1px solid rgba(99, 102, 241, 0.55);
+                border-radius: 11px;
+                padding: 2px 9px;
+                font-weight: 700;
+                font-size: 11px;
+                color: #e0e7ff;
+            }
+            QComboBox:hover {
+                background-color: rgba(43, 55, 79, 250);
+                border-color: #818cf8;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 16px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #0f172a;
+                color: #f8fafc;
+                selection-background-color: #4f46e5;
+                selection-color: #ffffff;
+                border: 1px solid #6366f1;
+                border-radius: 8px;
+                padding: 3px;
+                outline: 0;
+            }
+        """)
+        self._last_clock_str = "03:00"
+        vbox = QVBoxLayout(self.top_bar)
+        vbox.setContentsMargins(8, 6, 8, 5)
+        vbox.setSpacing(5)
+
+        # TANG 1: Compact Pro Toolbar (1 hang duy nhat)
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(5)
+
+        self.btn_start = QPushButton("⚡ Sync")
+        self.btn_start.setFixedHeight(26)
+        self.btn_start.setToolTip("Bắt đầu ván mới / Đồng bộ bàn cờ (Alt+3)")
+        self.btn_start.setStyleSheet(
+            "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #10b981); "
+            "border: 1px solid #34d399; color: #ffffff; border-radius: 10px; padding: 2px 9px; }"
+            "QPushButton:hover { background-color: #10b981; }"
+        )
+        self.btn_start.clicked.connect(self.request_start_or_sync.emit)
+
+        self.cmb_elo = QComboBox()
+        self.cmb_elo.setFixedSize(124, 26)
+        self.cmb_elo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for ev in ELO_PRESETS:
+            if ev == "HUMAN":
+                self.cmb_elo.addItem("👤 Human 2300")
+            elif ev == "BOT":
+                self.cmb_elo.addItem("🤖 Engine SF19")
+            else:
+                self.cmb_elo.addItem(f"🧠 {ev}")
+        self.cmb_elo.setCurrentIndex(0)
+        self.cmb_elo.currentIndexChanged.connect(self.request_select_elo.emit)
+        self.cmb_elo.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.cmb_tc = QComboBox()
+        self.cmb_tc.setFixedSize(84, 26)
+        self.cmb_tc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cmb_tc.setStyleSheet(
+            "QComboBox { background-color: rgba(13, 74, 74, 185); border: 1px solid rgba(45, 212, 191, 0.5); color: #99f6e4; border-radius: 10px; padding: 1px 6px; font-weight: 700; font-size: 11px; }"
+            "QComboBox:hover { background-color: rgba(15, 95, 95, 220); }"
+            "QComboBox QAbstractItemView { background-color: #0f172a; color: #99f6e4; selection-background-color: #0d9488; }"
+        )
+        self.cmb_tc.addItems(["⏱ Auto", "⏱ 3p", "⏱ 10p", "⏱ 5p", "⏱ 1p"])
+        self.cmb_tc.currentIndexChanged.connect(self.request_select_tc.emit)
+        self.cmb_tc.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        for cmb_w in (self.cmb_tc, self.cmb_elo):
+            try:
+                popup_w = cmb_w.view().window()
+                popup_w.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+                exclude_window_from_capture(popup_w)
+            except Exception:
+                pass
+
+        self.btn_autoplay = QPushButton("🤖 Auto")
+        self.btn_autoplay.setFixedHeight(26)
+        self.btn_autoplay.setToolTip("Bật/Tắt tự động đi quân (Alt+1)")
+        self.btn_autoplay.clicked.connect(self.request_toggle_autoplay.emit)
+
+        self.btn_snap = QPushButton("🎯")
+        self.btn_snap.setFixedSize(28, 26)
+        self.btn_snap.setToolTip("Tự động bắt khung 8x8")
+        self.btn_snap.setStyleSheet(
+            "QPushButton { background-color: rgba(15, 23, 42, 225); border: 1px solid rgba(56, 189, 248, 0.45); color: #bae6fd; border-radius: 10px; padding: 0px; }"
+            "QPushButton:hover { background-color: rgba(30, 58, 95, 240); border-color: #38bdf8; }"
+        )
+        self.btn_snap.clicked.connect(self.request_autosnap.emit)
+
+        self.btn_log = QPushButton("📊")
+        self.btn_log.setFixedSize(28, 26)
+        self.btn_log.setToolTip("Mở Panel 3 Tab (Live / PGN / Tự học)")
+        self.btn_log.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.3); color: #e2e8f0; border-radius: 10px; padding: 0px; }"
+            "QPushButton:hover { background-color: rgba(51, 65, 85, 240); }"
+        )
+        self.btn_log.clicked.connect(self._toggle_log)
+
+        btn_close = QPushButton("✕")
+        btn_close.setFixedSize(26, 26)
+        btn_close.setToolTip("Đóng công cụ")
+        btn_close.setStyleSheet(
+            "QPushButton { background-color: rgba(127, 29, 29, 190); border: 1px solid rgba(248, 113, 113, 0.45); color: #fecaca; border-radius: 13px; padding: 0px; font-size: 12px; }"
+            "QPushButton:hover { background-color: #dc2626; color: #ffffff; }"
+        )
+        btn_close.clicked.connect(QApplication.quit)
+
+        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_snap, self.btn_log):
+            w_item.setCursor(Qt.CursorShape.PointingHandCursor)
+            row1.addWidget(w_item)
+        row1.addStretch(1)
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        row1.addWidget(btn_close)
+
+        # TANG 2: Dual HUD Chips (Trai: Chien thuat + PV | Phai: Canh bao De doa + Eval/Dong ho)
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(5)
+
+        self.lbl_status = QLabel("✨ Bấm [🎯] → [⚡ Sync] để bắt đầu.")
+        self.lbl_status.setFixedHeight(34)
+        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_status.setStyleSheet(
+            "background-color: rgba(9, 14, 24, 205); border: 1px solid rgba(56, 189, 248, 0.24); "
+            "border-radius: 9px; padding: 2px 9px; color: #bae6fd; font-size: 11px; font-weight: 700;"
+        )
+        row2.addWidget(self.lbl_status, stretch=1)
+
+        self.lbl_threat_pill = QLabel("")
+        self.lbl_threat_pill.setFixedHeight(34)
+        self.lbl_threat_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_threat_pill.setStyleSheet(
+            "background-color: rgba(153, 27, 27, 235); border: 1px solid #f87171; "
+            "border-radius: 9px; padding: 0px 8px; color: #fef2f2; font-size: 11px; font-weight: 800;"
+        )
+        self.lbl_threat_pill.hide()
+        row2.addWidget(self.lbl_threat_pill)
+
+        self.lbl_eval_pill = QLabel("⚖️ 0.00 | 03:00")
+        self.lbl_eval_pill.setFixedHeight(34)
+        self.lbl_eval_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_eval_pill.setStyleSheet(
+            "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.3); "
+            "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;"
+        )
+        row2.addWidget(self.lbl_eval_pill)
+
+        vbox.addLayout(row1)
+        vbox.addLayout(row2)
+        self.canvas.show()
+        self._sync_canvas_and_hole(update_mask=True)
+
+    def _toggle_log(self):
+        if self.log_drawer.isVisible():
+            self.log_drawer.hide()
+            self.btn_log.setStyleSheet(
+                "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.3); color: #e2e8f0; border-radius: 11px; }"
+                "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #94a3b8; }"
+            )
+        else:
+            self.log_drawer.move(self.frameGeometry().right() + 8, self.frameGeometry().top())
+            self.log_drawer.show()
+            self.btn_log.setStyleSheet(
+                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #0ea5e9); "
+                "border: 1px solid #7dd3fc; color: #ffffff; border-radius: 11px; }"
+            )
+
+    def toggle_lock_mode(self):
+        self.locked = not self.locked
+        set_window_click_through(self, self.locked)
+        self.update()
+        return self.locked
+
+    def snap_to_physical_board(self, r: dict):
+        dpr = max(1.0, self.devicePixelRatioF())
+        p = self.PAD
+        phys_side = int(round(0.5 * (r["width"] + r["height"])))
+        bx = int(round(r["left"] / dpr))
+        by = int(round(r["top"] / dpr))
+        b_side = int(round(phys_side / dpr))
+
+        win_w = b_side + self.LEFT_BAR_W + self.BORDER_W + 2 * p
+        win_h = b_side + self.HEADER_H + self.FOOTER_H + 2 * p
+        self.setGeometry(bx - self.LEFT_BAR_W - p, by - self.HEADER_H - p, win_w, win_h)
+        self._sync_canvas_and_hole(update_mask=True)
+        QApplication.processEvents()
+
+        act = get_physical_window_rect(self.canvas)
+        dx = int(round((r["left"] - act["left"]) / dpr))
+        dy = int(round((r["top"] - act["top"]) / dpr))
+        ds = int(round((phys_side - act["width"]) / dpr))
+        if max(abs(dx), abs(dy), abs(ds)) >= 1:
+            self.setGeometry(self.x() + dx, self.y() + dy, self.width() + ds, self.height() + ds)
+            self._sync_canvas_and_hole(update_mask=True)
+        save_config({"win_x": self.x(), "win_y": self.y(), "win_w": self.width(), "win_h": self.height()})
+
+    def get_board_local_rect(self) -> QRect:
+        p = self.PAD
+        avail_w = max(120, self.width() - self.LEFT_BAR_W - self.BORDER_W - 2 * p)
+        avail_h = max(120, self.height() - self.HEADER_H - self.FOOTER_H - 2 * p)
+        side = min(avail_w, avail_h)
+        left_x = self.LEFT_BAR_W + p + (avail_w - side) // 2
+        top_y = self.HEADER_H + p + (avail_h - side) // 2
+        return QRect(left_x, top_y, side, side)
+
+    def get_board_screen_roi(self) -> dict:
+        return dict(self.screen_roi)
+
+    def _sync_canvas_and_hole(self, update_mask: bool = True):
+        if not hasattr(self, "top_bar"):
+            return
+        br = self.get_board_local_rect()
+        if update_mask:
+            self.top_bar.setGeometry(0, 0, self.width(), self.HEADER_H)
+            hole = QRect(self.LEFT_BAR_W, self.HEADER_H, self.width() - self.LEFT_BAR_W - self.BORDER_W, self.height() - self.HEADER_H - self.FOOTER_H)
+            self.setMask(QRegion(self.rect()).subtracted(QRegion(hole)))
+            exclude_window_from_capture(self)
+        tl = self.mapToGlobal(br.topLeft())
+        if update_mask:
+            self.canvas.setGeometry(tl.x(), tl.y(), br.width(), br.height())
+            self.canvas.update()
+        else:
+            self.canvas.move(tl.x(), tl.y())
+        self.screen_roi = get_physical_window_rect(self.canvas)
+        if self.log_drawer.isVisible():
+            self.log_drawer.move(self.frameGeometry().right() + 8, self.frameGeometry().top())
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        exclude_window_from_capture(self)
+        self._sync_canvas_and_hole(update_mask=True)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._sync_canvas_and_hole(update_mask=True)
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self._sync_canvas_and_hole(update_mask=False)
+
+    def closeEvent(self, e):
+        save_config({"win_x": self.x(), "win_y": self.y(), "win_w": self.width(), "win_h": self.height()})
+        self.log_drawer.close()
+        self.canvas.close()
+        super().closeEvent(e)
+
+    def set_stealth_hidden(self, hidden: bool):
+        """An/Hien bang Paint-Mute & Widget Visibility (KHONG goi setWindowOpacity de tranh xung dot DWM DisplayAffinity)."""
+        if getattr(self, "_stealth_hidden", False) == hidden:
+            return
+        self._stealth_hidden = hidden
+        self.canvas.stealth_hidden = hidden
+        if hidden:
+            self.top_bar.setVisible(False)
+            set_window_click_through(self, True)
+            if self.log_drawer.isVisible():
+                self.log_drawer.container.setVisible(False)
+                set_window_click_through(self.log_drawer, True)
+        else:
+            self.top_bar.setVisible(True)
+            set_window_click_through(self, self.locked)
+            if self.log_drawer.isVisible():
+                self.log_drawer.container.setVisible(True)
+                set_window_click_through(self.log_drawer, False)
+        self.canvas.update()
+        self.update()
+
+    def update_ui_data(self, data: dict):
+        if "stealth_hidden" in data:
+            self.set_stealth_hidden(bool(data["stealth_hidden"]))
+        if "status_text" in data:
+            self.lbl_status.setText(data["status_text"])
+        if "flipped" in data:
+            self.flipped = self.canvas.flipped = data["flipped"]
+        if "clock_text" in data:
+            self._last_clock_str = str(data["clock_text"])
+        if "threat_text" in data:
+            tt = str(data["threat_text"] or "").strip()
+            if tt:
+                self.lbl_threat_pill.setText(tt)
+                self.lbl_threat_pill.show()
+            else:
+                self.lbl_threat_pill.hide()
+        if "eval_score" in data or "clock_text" in data:
+            if "eval_score" in data:
+                self.eval_score = float(data["eval_score"])
+            my_persp = -self.eval_score if self.flipped else self.eval_score
+            if my_persp >= 0.45:
+                self.lbl_eval_pill.setStyleSheet(
+                    "background-color: rgba(6, 78, 59, 225); border: 1px solid #10b981; "
+                    "border-radius: 9px; padding: 0px 8px; color: #6ee7b7; font-size: 11px; font-weight: 800;"
+                )
+            elif my_persp <= -0.45:
+                self.lbl_eval_pill.setStyleSheet(
+                    "background-color: rgba(127, 29, 29, 225); border: 1px solid #f43f5e; "
+                    "border-radius: 9px; padding: 0px 8px; color: #fda4af; font-size: 11px; font-weight: 800;"
+                )
+            else:
+                self.lbl_eval_pill.setStyleSheet(
+                    "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.35); "
+                    "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;"
+                )
+            self.lbl_eval_pill.setText(f"⚖️ {self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
+        for k in ("is_my_turn", "best_move", "best_label", "best_sym", "best_color", "opp_last_move", "opp_sym", "opp_color", "alt_move", "alt_label", "ponder_move", "vision_state", "show_grid"):
+            if k in data:
+                setattr(self.canvas, k, data[k])
+        if "elo_idx" in data and 0 <= data["elo_idx"] < self.cmb_elo.count():
+            self.cmb_elo.blockSignals(True)
+            self.cmb_elo.setCurrentIndex(data["elo_idx"])
+            self.cmb_elo.blockSignals(False)
+        if "tc_label" in data:
+            if self.cmb_tc.currentIndex() == 0:
+                self.cmb_tc.setItemText(0, data["tc_label"])
+        if "auto_play" in data:
+            on = bool(data["auto_play"])
+            self.btn_autoplay.setText("🔥 Auto" if on else "🤖 Auto")
+            self.btn_autoplay.setStyleSheet(
+                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7c3aed, stop:1 #6d28d9); "
+                "border: 1px solid #c4b5fd; color: #ffffff; border-radius: 10px; padding: 2px 9px; }" if on
+                else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
+                     "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }"
+            )
+        if "set_pgn" in data:
+            self.log_drawer.current_pgn = data["set_pgn"]
+            if hasattr(self.log_drawer, "txt_pgn_view"):
+                self.log_drawer.txt_pgn_view.setPlainText(data["set_pgn"])
+        if data.get("force_log_lines"):
+            self.log_drawer.append_log_lines(data["force_log_lines"], force=True)
+        if data.get("refresh_memory"):
+            self.log_drawer.refresh_memory_tab()
+        if data.get("show_log_drawer") and not self.log_drawer.isVisible():
+            self._toggle_log()
+        if data.get("snap_rect"):
+            self.snap_to_physical_board(data["snap_rect"])
+        self.canvas.update()
+        self.update()
+
+    def paintEvent(self, e):
+        if getattr(self, "_stealth_hidden", False):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        br = self.get_board_local_rect()
+
+        # 1. Ve khung Glassmorphism ben trai, ben phai va Footer
+        p.setBrush(QColor(11, 15, 25, 245))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRect(0, self.HEADER_H, self.LEFT_BAR_W, self.height() - self.HEADER_H)
+        p.drawRect(self.width() - self.BORDER_W, self.HEADER_H, self.BORDER_W, self.height() - self.HEADER_H)
+        p.drawRoundedRect(QRectF(0, self.height() - self.FOOTER_H - 6, self.width(), self.FOOTER_H + 6), 12.0, 12.0)
+
+        # 2. Ve Thanh Evaluation Bar (Doc suon ben trai ban co)
+        eb_x = 3.5
+        eb_y = float(br.top())
+        eb_w = 7.0
+        eb_h = float(br.height())
+        eb_rect = QRectF(eb_x, eb_y, eb_w, eb_h)
+        p.setPen(QPen(QColor(148, 163, 184, 80), 1.0))
+        p.setBrush(QColor(30, 41, 59, 245))
+        p.drawRoundedRect(eb_rect, 3.5, 3.5)
+
+        # Tinh ty le % cua Trang (Sigmoid tu eval_score)
+        w_ratio = 1.0 / (1.0 + math.exp(-0.38 * max(-12.0, min(12.0, self.eval_score))))
+        bot_ratio = (1.0 - w_ratio) if self.flipped else w_ratio
+        bot_h = max(4.0, min(eb_h - 4.0, eb_h * bot_ratio))
+        bot_rect = QRectF(eb_x + 0.5, eb_y + eb_h - bot_h, eb_w - 1.0, bot_h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(56, 189, 248, 230) if self.flipped else QColor(248, 250, 252, 240))
+        p.drawRoundedRect(bot_rect, 3.0, 3.0)
+
+        # Vach 0.0 chinh giua Eval Bar
+        mid_y = eb_y + eb_h * 0.5
+        p.setPen(QPen(QColor(16, 185, 129, 210), 1.5))
+        p.drawLine(QPointF(eb_x, mid_y), QPointF(eb_x + eb_w, mid_y))
+
+        # 3. Vien bo quanh ban co (Xanh Ngoc khi mo, Vang Ho Phach khi Khoa khung)
+        border_col = QColor(245, 158, 11, 225) if self.locked else QColor(16, 185, 129, 205)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(border_col, 1.8))
+        p.drawRoundedRect(QRectF(br).adjusted(-1.5, -1.5, 1.5, 1.5), 4.0, 4.0)
+
+        # 4. Thanh Footer & 3 vach cheo Resize Grip tinh te (Thay cho cuc mau cam cu)
+        p.setPen(QColor(251, 191, 36) if self.locked else QColor(148, 163, 184))
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        p.drawText(
+            14, self.height() - 8,
+            "🔒 ĐÃ KHÓA KHUNG XUYÊN CHUỘT (Alt+2 để mở)" if self.locked
+            else "⌨️ Phím ` (~): Cưỡng ép Hiện  •  Alt+1: Auto  •  Alt+2: Khóa  •  Alt+3: Đồng bộ"
+        )
+
+        grip_pen = QPen(QColor(56, 189, 248, 180) if not self.locked else QColor(245, 158, 11, 180), 1.6)
+        grip_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(grip_pen)
+        gx, gy = self.width() - 6, self.height() - 6
+        for offset in (4, 8, 12):
+            p.drawLine(gx - offset, gy, gx, gy - offset)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            if e.pos().x() >= self.width() - 30 and e.pos().y() >= self.height() - 30:
+                self.resizing, self.drag_offset = True, e.globalPosition().toPoint()
+            else:
+                self.dragging, self.drag_offset = True, e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self.resizing:
+            c = e.globalPosition().toPoint()
+            d = c - self.drag_offset
+            cur_br = self.get_board_local_rect()
+            delta_side = int(round(0.5 * (d.x() + d.y())))
+            new_side = max(240, cur_br.width() + delta_side)
+            new_w = new_side + self.LEFT_BAR_W + self.BORDER_W + 2 * self.PAD
+            new_h = new_side + self.HEADER_H + self.FOOTER_H + 2 * self.PAD
+            self.resize(new_w, new_h)
+            self.drag_offset = c
+        elif self.dragging:
+            self.move(e.globalPosition().toPoint() - self.drag_offset)
+
+    def mouseReleaseEvent(self, e):
+        if self.dragging or self.resizing:
+            save_config({"win_x": self.x(), "win_y": self.y(), "win_w": self.width(), "win_h": self.height()})
+        self.dragging = self.resizing = False
+
+# ==============================================================================
+# 6. BỘ ĐIỀU KHIỂN TRUNG TÂM (CONTROLLER)
+# ==============================================================================
+class AssistantController:
+    def __init__(self, frame: GlassFrameWindow, log_drawer: LogDrawerWindow):
+        self.frame, self.log_drawer = frame, log_drawer
+        self.signals = WorkerSignals()
+        self.signals.update_ui.connect(self.frame.update_ui_data)
+
+        self.frame.request_start_or_sync.connect(self._on_click_start_or_sync)
+        self.frame.request_toggle_autoplay.connect(self.trigger_toggle_autoplay)
+        self.frame.request_autosnap.connect(lambda: setattr(self, "need_autosnap", True))
+        self.frame.request_select_tc.connect(self.on_select_tc_idx)
+        self.frame.request_select_elo.connect(self.on_select_elo_idx)
+
+        cfg = load_config()
+        self.human_mode = 1
+        self.auto_play = self.auto_moving = self.flipped = False
+        self.last_auto_fen = ""
+        self.elo_idx = 0
+        self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0]
+        self.tc_idx = 0
+        self.match_total_secs = 180.0
+        self.virtual_secs_left = 180.0
+        self.last_clock_tick = time.perf_counter()
+        self.last_ocr_clock_t = 0.0
+        self._ocr_buf = deque(maxlen=3)
+        self._eval_cache = {}
+        self.move_review_history = {}
+        self.game_opening_log = {}
+        self.game_finished_reported = False
+        self.resign_streak = 0
+
+        self.vision = BoardVision()
+        self.browser_detector = BrowserChessDetector()
+        self.is_on_chess_site = False
+        self.is_auto_hidden = False
+        self.force_show_override = False
+        self.analyzer = StockfishAnalyzer()
+        self.analyzer.set_strength(ELO_PRESETS[self.elo_idx])
+
+        self.board_lock = threading.RLock()
+        self.board = chess.Board()
+        self.board_snapshot = self.board.copy()
+        self.board_history = deque(maxlen=60)
+        self.beam_boards = []
+        self.confirmed_obs = None
+        self.clip_fen_board = None
+
+        self.need_calibrate = self.need_autosnap = self.need_resync = self.need_force_my_turn = False
+        self.my_turn_stuck_t0 = None
+        self.auto_deadline = 0.0
+        self.next_idle_drift_t = time.perf_counter() + 5.0
+        self.running = True
+        self.log_queue = deque(maxlen=200)
+        self.log_lock = threading.Lock()
+        self.last_vision_ms = self.current_fps = 0.0
+        self.last_obs_state = (0, 0)
+
+        self.analysis_lock = threading.Lock()
+        self.analysis_version = 0
+        self.analysis_event = threading.Event()
+        self.pending_board = self.pending_prefix = None
+
+        self.signals.update_ui.emit({"elo_idx": self.elo_idx, "tc_label": "⏱ Auto", "auto_play": self.auto_play})
+        # Khong tu ep mau ban co cu luc khoi dong de ho tro doi mau ban co bat ky
+        self.hotkey_state = {}
+        self._last_slow_tick = 0.0
+        self.ui_timer = QTimer()
+        self.ui_timer.timeout.connect(self._flush_logs_and_hotkeys)
+        self.ui_timer.start(45)
+
+        self._clock_roi_shared = None
+        threading.Thread(target=self._init_engine_async, args=(cfg.get("stockfish_path", ""),), daemon=True).start()
+        threading.Thread(target=self.scan_loop, daemon=True).start()
+        threading.Thread(target=self.analysis_loop, daemon=True).start()
+        threading.Thread(target=self._clock_ocr_loop, daemon=True).start()
+
+    def _clock_ocr_loop(self):
+        sct_clk = None
+        while self.running:
+            time.sleep(1.15)
+            if not self.running:
+                break
+            if not self.vision.is_calibrated or not getattr(self, "is_on_chess_site", False) or getattr(self, "is_auto_hidden", False):
+                continue
+            roi = getattr(self, "_clock_roi_shared", None)
+            if not roi or roi.get("width", 0) < 150:
+                continue
+            try:
+                if sct_clk is None:
+                    sct_clk = mss.mss()
+                ocr_s = self.vision.read_clock_seconds(sct_clk, roi)
+                if ocr_s is not None:
+                    self._ocr_buf.append(ocr_s)
+                    med_s = float(np.median(self._ocr_buf))
+                    mv_no = self.board_snapshot.fullmove_number
+                    prev_s = getattr(self, "virtual_secs_left", 180.0)
+                    consistent = (len(self._ocr_buf) >= 2 and abs(self._ocr_buf[-1] - self._ocr_buf[-2]) <= 4.0)
+                    valid_jump = (abs(med_s - prev_s) <= 30.0) or (mv_no <= 4 and med_s >= 40.0) or (consistent and med_s >= 3.0)
+                    if valid_jump:
+                        self.virtual_secs_left = med_s
+                        self.signals.update_ui.emit({"clock_text": f"{int(med_s // 60):02d}:{int(med_s % 60):02d}"})
+                        if self.tc_presets[self.tc_idx] is None and (consistent or mv_no <= 4):
+                            old_tc = self.match_total_secs
+                            if med_s > 320:
+                                self.match_total_secs = 600.0
+                            elif med_s > 190:
+                                if mv_no <= 8 or self.match_total_secs > 300.0:
+                                    self.match_total_secs = 300.0
+                            elif med_s > 68:
+                                if mv_no <= 10 or self.match_total_secs > 180.0:
+                                    self.match_total_secs = 180.0
+                            elif mv_no <= 3 and 35.0 <= med_s <= 65.0:
+                                self.match_total_secs = 60.0
+                            if self.match_total_secs != old_tc:
+                                self.signals.update_ui.emit({"tc_label": f"⏱ Auto ({int(self.match_total_secs // 60)}p)"})
+            except Exception:
+                try:
+                    if sct_clk is not None:
+                        sct_clk.close()
+                except Exception:
+                    pass
+                sct_clk = None
+
+    def _init_engine_async(self, saved_path: str):
+        def _when_maia_ready(ok: bool, status_name: str):
+            if ok:
+                self.log("MAIA-3", f"✅ Đã nạp thành công mạng nơ-ron Maia-3 (5M) -> Engine: {self.analyzer.engine_id_name}")
+            else:
+                err_m = getattr(self.analyzer.maia, "last_load_error", "") or "Chưa tìm thấy môi trường torch/maia3"
+                self.log("MAIA-3", f"ℹ️ Đang chạy chế độ Matilda+SF ({err_m})")
+
+        self.analyzer.maia.start_background_load(on_done=_when_maia_ready)
+        sf = find_stockfish(saved_path)
+        if sf and self.analyzer.load_engine(sf):
+            self.log("ENGINE", f"Đã nạp Engine: {self.analyzer.engine_id_name} ({sf})")
+        else:
+            err = self.analyzer.last_error or "Không tìm thấy stockfish.exe!"
+            self.log("WARN", err)
+            self.signals.update_ui.emit({"status_text": f"Cảnh báo: {err}"})
+
+    def log(self, tag: str, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        with self.log_lock:
+            self.log_queue.append(f"[{ts}] [{tag}] {msg}")
+
+    def _commit_board(self, board_obj: chess.Board, obs: VisionObservation = None, clear_hist: bool = False):
+        with self.board_lock:
+            self.board = board_obj
+            if clear_hist:
+                self.board_history.clear()
+            st = _board_state(board_obj)
+            if not self.board_history or _board_state(self.board_history[-1]) != st or self.board_history[-1].turn != board_obj.turn:
+                self.board_history.append(board_obj.copy())
+            if obs is not None:
+                if _mismatch(_board_state(board_obj), obs.state) == 0:
+                    self.vision.update_castling_tracker(obs)
+                    self.vision.adapt_calibration_ema(obs, self.flipped)
+                self.confirmed_obs = obs
+                self.last_obs_state = obs.state
+            self.vision.enforce_castling_locks(self.board)
+            if self.board.ep_square is not None and not self.board.is_valid():
+                self.board.ep_square = None
+            if self.board.status() & chess.STATUS_OPPOSITE_CHECK:
+                self.board.turn = not self.board.turn
+                self.board.ep_square = None
+            self.vision.lock_piece_inventory(self.board)
+            self.board_snapshot = self.board.copy()
+        self.save_session_memory()
+
+    def save_session_memory(self, force: bool = False):
+        if not self.vision.is_calibrated:
+            return
+        try:
+            with self.board_lock:
+                cur_fen = self.board.fen()
+                if not force and cur_fen == getattr(self, "_last_saved_mem_fen", None) and self.flipped == getattr(self, "_last_saved_mem_flip", None):
+                    return
+                self._last_saved_mem_fen = cur_fen
+                self._last_saved_mem_flip = self.flipped
+                b_root = self.board.root()
+                moves_u = [m.uci() for m in self.board.move_stack[-40:]]
+                root_fen = b_root.fen()
+            save_config({
+                "mem_calibrated": True,
+                "mem_occ_thresh": float(self.vision.occ_thresh),
+                "mem_color_thresh": float(self.vision.color_thresh),
+                "mem_white_ref": float(self.vision.white_ref),
+                "mem_black_ref": float(self.vision.black_ref),
+                "mem_bg_0": [float(x) for x in self.vision.bg_refs[0]],
+                "mem_bg_1": [float(x) for x in self.vision.bg_refs[1]],
+                "mem_flipped": bool(self.flipped),
+                "mem_root_fen": root_fen,
+                "mem_moves_uci": moves_u,
+                "mem_fen": cur_fen,
+                "mem_ts": time.time(),
+            })
+        except Exception:
+            pass
+
+    def restore_session_memory(self):
+        try:
+            cfg = load_config()
+            if not cfg.get("mem_calibrated"):
+                return
+            if (time.time() - float(cfg.get("mem_ts", 0))) > 7200:
+                return
+            self.vision.occ_thresh = float(cfg.get("mem_occ_thresh", 0.35))
+            self.vision.color_thresh = float(cfg.get("mem_color_thresh", 128.0))
+            self.vision.white_ref = float(cfg.get("mem_white_ref", 210.0))
+            self.vision.black_ref = float(cfg.get("mem_black_ref", 55.0))
+            if "mem_bg_0" in cfg and "mem_bg_1" in cfg:
+                self.vision.bg_refs[0] = np.array(cfg["mem_bg_0"], dtype=np.float32)
+                self.vision.bg_refs[1] = np.array(cfg["mem_bg_1"], dtype=np.float32)
+            self.flipped = bool(cfg.get("mem_flipped", False))
+            b_restored = chess.Board(cfg.get("mem_root_fen", chess.STARTING_FEN))
+            for u_m in cfg.get("mem_moves_uci", []):
+                mv_o = chess.Move.from_uci(u_m)
+                if mv_o in b_restored.legal_moves:
+                    b_restored.push(mv_o)
+                else:
+                    b_restored = chess.Board(cfg.get("mem_fen", chess.STARTING_FEN))
+                    break
+            if b_restored.is_valid():
+                self.vision.is_calibrated = True
+                self._commit_board(b_restored, None, clear_hist=True)
+                self.signals.update_ui.emit({
+                    "flipped": self.flipped,
+                    "status_text": "💾 Đã khôi phục Bàn cờ & Thông số Camera từ bộ nhớ phiên trước!"
+                })
+        except Exception:
+            pass
+
+    def _flush_logs_and_hotkeys(self):
+        # 1. Kiểm tra phím Khóa An Toàn ` (~) [VK_OEM_3 = 0xC0] bất kể đang ở cửa sổ nào!
+        if os.name == "nt":
+            tilde_down = bool(ctypes.windll.user32.GetAsyncKeyState(0xC0) & 0x8000)
+            if tilde_down and not self.hotkey_state.get(0xC0, False):
+                self.force_show_override = not getattr(self, "force_show_override", False)
+                if self.force_show_override:
+                    self.is_on_chess_site = True
+                    self.is_auto_hidden = False
+                    self.my_turn_stuck_t0 = time.perf_counter()
+                    msg_f = "🔓 [KHÓA AN TOÀN: BẬT] Đã cưỡng ép hiện Tool cố định (Bấm phím ` lần nữa để tự động ẩn/hiện)!"
+                    self.log("FORCE-SHOW", msg_f)
+                    self.signals.update_ui.emit({"stealth_hidden": False, "status_text": msg_f})
+                else:
+                    msg_f = "🔒 [KHÓA AN TOÀN: TẮT] Đã quay về chế độ tự động ẩn/hiện theo web cờ vua."
+                    self.log("FORCE-SHOW", msg_f)
+                    self.signals.update_ui.emit({"status_text": msg_f})
+            self.hotkey_state[0xC0] = tilde_down
+
+        # 2. Kiểm tra trạng thái trang web & cập nhật Log (throttle 140ms để không tốn CPU)
+        now_ui = time.perf_counter()
+        if (now_ui - getattr(self, "_last_slow_tick", 0.0)) >= 0.14:
+            self._last_slow_tick = now_ui
+            if getattr(self, "force_show_override", False):
+                on_chess_now = True
+            else:
+                on_chess_now = self.browser_detector.is_chess_context_active()
+            self.is_on_chess_site = on_chess_now
+
+            if not on_chess_now:
+                if not getattr(self, "is_auto_hidden", False):
+                    self.is_auto_hidden = True
+                    self.my_turn_stuck_t0 = None
+                    self.analyzer.cancel.set()
+                    if hasattr(self, "save_session_memory"):
+                        self.save_session_memory()
+                    self.signals.update_ui.emit({"stealth_hidden": True})
+                    self.log("STEALTH", "Không ở trang web cờ vua -> Tự động ẩn Tool hoàn toàn (Bấm phím ` nếu muốn ép hiện)!")
+            else:
+                if getattr(self, "is_auto_hidden", False):
+                    self.is_auto_hidden = False
+                    self.my_turn_stuck_t0 = time.perf_counter()
+                    self.signals.update_ui.emit({"stealth_hidden": False})
+                    self.log("STEALTH", "Đang ở trang cờ vua -> Tự động hiện Tool!")
+
+            lines = []
+            with self.log_lock:
+                while self.log_queue:
+                    lines.append(self.log_queue.popleft())
+            if lines:
+                self.log_drawer.append_log_lines(lines)
+
+            if self.log_drawer.isVisible():
+                eng_s = self.analyzer.engine_id_name if self.analyzer.using_stockfish else "Chưa nạp SF"
+                elo_v = ELO_PRESETS[self.elo_idx]
+                calib_s = f"Occ>{self.vision.occ_thresh:.2f} | Màu>{self.vision.color_thresh:.0f}" if self.vision.is_calibrated else "Chưa học bàn cờ"
+                lock_s = " | 🔓 ÉP HIỆN" if getattr(self, "force_show_override", False) else ""
+                metrics = f"FPS: {self.current_fps:.1f} | Vision: {self.last_vision_ms:.1f}ms | Chế độ: {elo_v} ({eng_s}){lock_s} | Auto: {'BẬT' if self.auto_play else 'TẮT'}\n{calib_s}"
+                snap = self.board_snapshot
+                self.log_drawer.update_diagnostics(metrics, build_side_by_side_ascii(self.last_obs_state, snap, self.flipped), snap.fen(), self._format_live_pgn(snap))
+
+        if os.name == "nt":
+            alt = bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
+            vk_map = {
+                0x31: self.trigger_toggle_autoplay,
+                0x32: lambda: self.log("HOTKEY", f"Alt+2 -> {'KHÓA' if self.frame.toggle_lock_mode() else 'MỞ'}"),
+                0x33: self._on_click_start_or_sync,
+                0x34: lambda: setattr(self.frame.canvas, "show_arrows", not self.frame.canvas.show_arrows) or self.frame.canvas.update(),
+                0x35: self._on_click_start_or_sync,
+            }
+            for vk, fn in vk_map.items():
+                pressed = alt and bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+                if pressed and not self.hotkey_state.get(vk, False) and getattr(self, "is_on_chess_site", False):
+                    fn()
+                self.hotkey_state[vk] = pressed
+
+    def trigger_toggle_autoplay(self):
+        self.auto_play = not self.auto_play
+        self.last_auto_fen = ""
+        st = "BẬT (Tự động đi quân như người thật)" if self.auto_play else "TẮT"
+        self.log("AUTO-PLAY", f"Giả lập Tự đánh: {st}")
+        self.signals.update_ui.emit({"auto_play": self.auto_play, "status_text": f"Giả lập Tự đánh: {st}"})
+        if self.auto_play and self.vision.is_calibrated and not self.game_finished_reported:
+            self.request_analysis(self.board_snapshot.copy())
+
+    def _sync_clock_immediate(self, sct, roi: dict, is_new_game: bool = False):
+        if is_new_game:
+            self._ocr_buf.clear()
+            self.virtual_secs_left = self.match_total_secs
+        ocr_s = self.vision.read_clock_seconds(sct, roi)
+        if ocr_s is not None and ocr_s >= 5.0:
+            self._ocr_buf.append(ocr_s)
+            med_s = float(np.median(self._ocr_buf))
+            if self.tc_presets[self.tc_idx] is None:
+                if med_s > 320:
+                    self.match_total_secs = 600.0
+                elif med_s > 190:
+                    self.match_total_secs = 300.0
+                elif med_s > 68:
+                    self.match_total_secs = 180.0
+                elif is_new_game and 40.0 <= med_s <= 65.0:
+                    self.match_total_secs = 60.0
+                self.signals.update_ui.emit({"tc_label": f"⏱ Auto ({int(self.match_total_secs // 60)}p)"})
+            if is_new_game or abs(med_s - self.virtual_secs_left) <= 45.0 or len(self._ocr_buf) >= 2:
+                self.virtual_secs_left = med_s
+
+    def on_select_tc_idx(self, idx: int):
+        if 0 <= idx < len(self.tc_presets):
+            self.tc_idx = idx
+            tc_val = self.tc_presets[idx]
+            if tc_val is None:
+                lbl = "⏱ Auto"
+                msg = "Chế độ thời gian: Tự động nhận diện qua Camera OCR"
+                self.signals.update_ui.emit({"tc_label": lbl, "status_text": msg})
+            else:
+                self.match_total_secs = tc_val
+                if self.virtual_secs_left > tc_val or self.board.fullmove_number <= 3:
+                    self.virtual_secs_left = tc_val
+                msg = f"Đã khóa chế độ thời gian: {int(tc_val//60)} phút"
+                self.signals.update_ui.emit({"status_text": msg})
+            self.log("CLOCK", msg)
+            if self.vision.is_calibrated:
+                self.request_analysis(self.board_snapshot.copy())
+
+    def trigger_toggle_tc(self):
+        self.on_select_tc_idx((self.tc_idx + 1) % len(self.tc_presets))
+
+    def on_select_elo_idx(self, idx: int):
+        if 0 <= idx < len(ELO_PRESETS):
+            self.elo_idx = idx
+            mode_val = ELO_PRESETS[idx]
+            self.analyzer.set_strength(mode_val)
+            if mode_val == "BOT":
+                msg = "🤖 Chế độ BOT: Thuần Stockfish + Giả lập con người tự làm (Tắt Maia3)"
+            else:
+                msg = "👤 Chế độ HUMAN: Fake Người Thật + Dấu Ấn Cá Nhân Độc Lạ + Khiên Stockfish"
+            self.log("MODE", msg)
+            self.signals.update_ui.emit({"elo_idx": idx, "status_text": msg})
+            if self.vision.is_calibrated:
+                self.request_analysis(self.board_snapshot.copy())
+    def trigger_toggle_elo(self):
+        self.on_select_elo_idx((self.elo_idx + 1) % len(ELO_PRESETS))
+
+    def _format_live_pgn(self, board: chess.Board) -> str:
+        tmp = board.root()
+        san_tokens = []
+        for ply_i, mv in enumerate(board.move_stack):
+            if mv not in tmp.legal_moves:
+                break
+            san_s = tmp.san(mv)
+            rec = self.move_review_history.get(ply_i + 1)
+            sym_s = f"{rec['sym']}" if (rec and rec.get("sym")) else ""
+            if tmp.turn == chess.WHITE:
+                san_tokens.append(f"{tmp.fullmove_number}. {san_s}{sym_s}")
+            else:
+                san_tokens.append(f"{san_s}{sym_s}")
+            tmp.push(mv)
+        return " ".join(san_tokens)
+
+    def _report_game_over_history(self, board: chess.Board, reason_str: str):
+        if getattr(self, "game_finished_reported", False):
+            return
+        self.game_finished_reported = True
+        tmp = board.root()
+        move_lines = []
+        counts = {chess.WHITE: {}, chess.BLACK: {}}
+        pair_str = ""
+        for ply_i, mv in enumerate(board.move_stack):
+            if mv not in tmp.legal_moves:
+                break
+            san_s = tmp.san(mv)
+            c_side = tmp.turn
+            rec = self.move_review_history.get(ply_i + 1, {})
+            sym = rec.get("sym", "★")
+            tag = rec.get("tag", "Tốt")
+            counts[c_side][sym] = counts[c_side].get(sym, 0) + 1
+            entry = f"{san_s:<7} [{sym} {tag}]"
+            if c_side == chess.WHITE:
+                pair_str = f"  {tmp.fullmove_number:>2}. {entry:<24}"
+            else:
+                move_lines.append(f"{pair_str} | {entry}")
+                pair_str = ""
+            tmp.push(mv)
+        if pair_str:
+            move_lines.append(pair_str)
+
+        my_c = chess.BLACK if self.flipped else chess.WHITE
+        opp_c = not my_c
+        def _fmt_cnt(d):
+            return " ".join(f"{k}:{v}" for k, v in d.items() if v > 0) or "Chưa có"
+
+        pgn_text = self._format_live_pgn(board)
+        report = [
+            "=" * 54,
+            f"🏁 TỔNG KẾT VÁN ĐẤU: {reason_str}",
+            f"   • Bạn ({'Đen' if self.flipped else 'Trắng'}): {_fmt_cnt(counts[my_c])}",
+            f"   • Đối thủ    : {_fmt_cnt(counts[opp_c])}",
+            "-" * 54,
+            "📜 LỊCH SỬ NƯỚC ĐI CHI TIẾT:",
+        ] + (move_lines if move_lines else ["  (Chưa ghi nhận danh sách nước đi)"]) + [
+            "-" * 54,
+            f"PGN: {pgn_text}",
+            "=" * 54,
+        ]
+        res_code = "1-0" if "1-0" in reason_str else ("0-1" if "0-1" in reason_str else ("1/2-1/2" if "1/2" in reason_str else board.result()))
+        my_side_s = "BLACK" if self.flipped else "WHITE"
+        my_good = sum(counts[my_c].get(k, 0) for k in ("!!", "!", "★", "✓", "📖", "👍", "□"))
+        my_tot = max(1, sum(counts[my_c].values()))
+        opp_good = sum(counts[opp_c].get(k, 0) for k in ("!!", "!", "★", "✓", "📖", "👍", "□"))
+        opp_tot = max(1, sum(counts[opp_c].values()))
+        ADAPTIVE_MEM.record_game_summary(
+            my_side_s, res_code, len(board.move_stack),
+            (my_good * 100.0 / my_tot), (opp_good * 100.0 / opp_tot),
+            list(self.game_opening_log.values()), note=reason_str[:40]
+        )
+        self.game_opening_log.clear()
+        self.signals.update_ui.emit({
+            "best_move": None, "alt_move": None, "ponder_move": None,
+            "threat_text": "",
+            "set_pgn": pgn_text,
+            "force_log_lines": report,
+            "refresh_memory": True,
+            "show_log_drawer": True,
+            "status_text": f"🏁 KẾT THÚC ({reason_str}) • Đã lưu vào bộ nhớ Tự học!"
+        })
+
+    def shutdown(self):
+        self.running = False
+        self.analyzer.cancel.set()
+        self.analysis_event.set()
+        self.analyzer.close()
+        if os.name == "nt":
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+    def _grab_clip_fen(self):
+        self.clip_fen_board = None
+        try:
+            txt = (QApplication.clipboard().text() or "").strip()
+            if txt and len(txt) <= 120 and txt.count("/") == 7:
+                b = chess.Board(txt)
+                if b.is_valid():
+                    self.clip_fen_board = b
+        except Exception:
+            pass
+
+    def _on_click_start_or_sync(self):
+        self._grab_clip_fen()
+        w_bb, b_bb = self.last_obs_state
+        occ = w_bb | b_bb
+        ranks_edge = chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_7 | chess.BB_RANK_8
+        is_fresh_start = (_popcount(occ) >= 28 and _popcount(occ & ranks_edge) >= 24)
+        inverted_now = (
+            _popcount(w_bb & (chess.BB_RANK_7 | chess.BB_RANK_8)) + _popcount(b_bb & (chess.BB_RANK_1 | chess.BB_RANK_2))
+            >= _popcount(w_bb & (chess.BB_RANK_1 | chess.BB_RANK_2)) + _popcount(b_bb & (chess.BB_RANK_7 | chess.BB_RANK_8)) + 6
+        )
+        # Chỉ chạy Calibrate lại từ đầu khi chưa học bàn cờ, ván mới, hoặc bị ngược chiều.
+        # Giữa ván luôn dùng Resync thông minh để bảo toàn lịch sử và các quân không di chuyển!
+        if not self.vision.is_calibrated or is_fresh_start or inverted_now or _popcount(occ) < 4:
+            self.need_calibrate = True
+        else:
+            self.need_resync = True
+            self.need_force_my_turn = True
+    def _on_click_force_my_turn(self):
+        self._on_click_start_or_sync()
+
+    def _adopt_clip_fen(self, obs: VisionObservation) -> bool:
+        cb, self.clip_fen_board = self.clip_fen_board, None
+        if cb and obs and _mismatch(_board_state(cb), obs.state) <= 2:
+            self._commit_board(cb.copy(), obs, clear_hist=True)
+            self.log("FEN-IMPORT", f"Nạp FEN từ Clipboard -> {self.board.fen()}")
+            return True
+        return False
+
+    @staticmethod
+    def _legal_cands(board: chess.Board):
+        return [m for m in board.legal_moves if not m.promotion or m.promotion in (chess.QUEEN, chess.KNIGHT)]
+
+    def _find_best_transition_from_board(self, base_board: chess.Board, obs: VisionObservation) -> list:
+        # Buoc 1: Kiem tra khop Bitboard tuyet doi 1-ply (_mismatch == 0 voi CAMERA NHIN THAY)
+        exact_1ply = []
+        for m in self._legal_cands(base_board):
+            b_test = base_board.copy(stack=False)
+            b_test.push(m)
+            if _mismatch(_board_state(b_test), obs.state) == 0:
+                exact_1ply.append((self.vision.state_cost(b_test, obs, m), m))
+        if exact_1ply:
+            exact_1ply.sort(key=lambda x: x[0])
+            return [exact_1ply[0][1]]
+
+        # Buoc 2: Kiem tra khop Bitboard tuyet doi 2-ply (Minh di + Dich di hoac nguoc lai)
+        cw, cb = _board_state(base_board)
+        w_diff = _popcount(cw ^ obs.white_bb)
+        b_diff = _popcount(cb ^ obs.black_bb)
+        if (w_diff + b_diff) <= 8:
+            own_vac = (cw & ~obs.white_bb) if base_board.turn == chess.WHITE else (cb & ~obs.black_bb)
+            exact_2ply = []
+            for m1 in self._legal_cands(base_board):
+                if own_vac and not (chess.BB_SQUARES[m1.from_square] & own_vac):
+                    continue
+                b1 = base_board.copy(stack=False)
+                b1.push(m1)
+                opp_vac = (b1.occupied_co[chess.WHITE] & ~obs.white_bb) if b1.turn == chess.WHITE else (b1.occupied_co[chess.BLACK] & ~obs.black_bb)
+                for m2 in self._legal_cands(b1):
+                    if opp_vac and not (chess.BB_SQUARES[m2.from_square] & opp_vac):
+                        continue
+                    b2 = b1.copy(stack=False)
+                    b2.push(m2)
+                    if _mismatch(_board_state(b2), obs.state) == 0:
+                        exact_2ply.append((self.vision.state_cost(b2, obs, m2), [m1, m2]))
+            if exact_2ply:
+                exact_2ply.sort(key=lambda x: x[0])
+                return exact_2ply[0][1]
+
+        # Buoc 3: Local Bayesian Log-Likelihood Ratio (bat nuoc di chuan ke ca khi 1 goc khac bi nhieu/che)
+        best_llr = -2.2
+        best_1ply_move = None
+        eps = 1e-4
+        for m in self._legal_cands(base_board):
+            c = self.vision.score_legal_move(base_board, m, obs, self.confirmed_obs)
+            if c >= 5.5:
+                continue
+            p_empty = max(eps, 1.0 - float(obs.occ_prob[m.from_square]))
+            p_occ = max(eps, float(obs.occ_prob[m.to_square]))
+            pw = float(obs.white_prob[m.to_square])
+            p_col = max(eps, pw if base_board.turn == chess.WHITE else (1.0 - pw))
+            llr = math.log(p_empty) + math.log(p_occ) + math.log(p_col)
+            if obs.highlight_bb & chess.BB_SQUARES[m.from_square]:
+                llr += 0.35
+            if obs.highlight_bb & chess.BB_SQUARES[m.to_square]:
+                llr += 0.45
+            if llr > best_llr:
+                best_llr = llr
+                best_1ply_move = m
+        return [best_1ply_move] if best_1ply_move is not None else None
+
+    def _find_best_transition(self, obs: VisionObservation) -> list:
+        with self.board_lock:
+            cur = self.board.copy()
+            beams = [bb.copy() for bb in getattr(self, "beam_boards", [])]
+
+        if seq := self._find_best_transition_from_board(cur, obs):
+            # Neu la phong cap, luu them gia thuyet phong Ma vao beam de tu sua sai o luot sau
+            if len(seq) == 1 and seq[0].promotion == chess.QUEEN:
+                kn_mv = chess.Move(seq[0].from_square, seq[0].to_square, promotion=chess.KNIGHT)
+                if kn_mv in cur.legal_moves:
+                    b_alt = cur.copy()
+                    b_alt.push(kn_mv)
+                    with self.board_lock:
+                        self.beam_boards = [b_alt]
+            else:
+                with self.board_lock:
+                    self.beam_boards = []
+            return seq
+
+        # Kiem tra cac gia thuyet thay the trong Beam (tu hoi phuc sau phong cap/mo ho)
+        for hb in beams:
+            if seq := self._find_best_transition_from_board(hb, obs):
+                b_chk = hb.copy(stack=False)
+                for m in seq:
+                    b_chk.push(m)
+                if _mismatch(_board_state(b_chk), obs.state) == 0:
+                    with self.board_lock:
+                        self.board = hb
+                        self.beam_boards = []
+                    return seq
+
+        # Neu luot noi bo (cur.turn) dang bi lech so voi ben thuc su vua di tren man hinh,
+        # thu dao luot (not cur.turn) de bat nuoc di 1-ply / 2-ply!
+        cur_flip = cur.copy()
+        cur_flip.turn = not cur.turn
+        cur_flip.ep_square = None
+        if not (cur_flip.status() & chess.STATUS_OPPOSITE_CHECK):
+            if seq_f := self._find_best_transition_from_board(cur_flip, obs):
+                b_chk_f = cur_flip.copy(stack=False)
+                for m in seq_f:
+                    b_chk_f.push(m)
+                if _mismatch(_board_state(b_chk_f), obs.state) == 0:
+                    with self.board_lock:
+                        self.board.turn = cur_flip.turn
+                        self.board.ep_square = None
+                    return seq_f
+
+        with self.board_lock:
+            hist = [hb.copy() for hb in list(reversed(self.board_history))[:5]]
+        for hb in hist:
+            if seq := self._find_best_transition_from_board(hb, obs):
+                b_chk = hb.copy(stack=False)
+                for m in seq:
+                    b_chk.push(m)
+                if _mismatch(_board_state(b_chk), obs.state) == 0:
+                    with self.board_lock:
+                        self.board = hb
+                    return seq
+        return None
+
+    def _manual_resync(self, obs: VisionObservation, allow_hint: bool = True):
+        with self.board_lock:
+            cur = self.board.copy()
+
+        if _mismatch(START_STATE, obs.state) <= 8:
+            if (m0 := self.vision._match_opening_board(obs, 6)) and _mismatch(_board_state(m0), obs.state) == 0 and m0.is_valid():
+                self.vision._learn_from_board(obs, m0, is_verified=True)
+                self._commit_board(m0, obs, clear_hist=True)
+                return
+
+        for hb in list(reversed(self.board_history))[:12]:
+            if seq := self._find_best_transition_from_board(hb, obs):
+                nb = hb.copy()
+                if all(m in nb.legal_moves and (nb.push(m) or True) for m in seq) and _mismatch(_board_state(nb), obs.state) == 0:
+                    self._commit_board(nb, obs)
+                    return
+
+        cur_w, cur_b = _board_state(cur)
+        changed_sqs = _popcount((cur_w ^ obs.white_bb) | (cur_b ^ obs.black_bb))
+        use_hint = allow_hint and (len(cur.piece_map()) >= 6 and changed_sqs <= 12)
+        if not use_hint:
+            self.vision.locked_inventory = None
+        hint_b = cur if use_hint else None
+
+        # Suy luận lượt đi chuẩn từ 2 ô highlight nước vừa đi (nếu có)
+        inferred_turn = chess.BLACK if self.flipped else chess.WHITE
+        if obs.highlight_bb:
+            hw = _popcount(obs.highlight_bb & obs.white_bb)
+            hb_c = _popcount(obs.highlight_bb & obs.black_bb)
+            if hw != hb_c:
+                inferred_turn = chess.BLACK if hw > hb_c else chess.WHITE
+
+        if ib := self.vision.build_board_from_image(obs, hint_b, default_turn=inferred_turn):
+            if use_hint and changed_sqs <= 8:
+                ib_merged = ib.copy()
+                unchanged_w = cur_w & obs.white_bb
+                unchanged_b = cur_b & obs.black_bb
+                for sq_u in chess.scan_forward(unchanged_w | unchanged_b):
+                    if p_old := cur.piece_at(sq_u):
+                        ib_merged.set_piece_at(sq_u, p_old)
+                ib_merged.turn = inferred_turn
+                if ib_merged.status() & chess.STATUS_OPPOSITE_CHECK:
+                    ib_merged.turn = not ib_merged.turn
+                if ib_merged.is_valid():
+                    ib = ib_merged
+            if ib.is_valid():
+                self._commit_board(ib, obs, clear_hist=(not use_hint))
+
+    def _check_undo_or_new_game(self, obs: VisionObservation, frame_bgr: np.ndarray) -> bool:
+        occ_all = obs.white_bb | obs.black_bb
+        ranks_edge = chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_7 | chess.BB_RANK_8
+        # Kiem tra van moi ca khi doi mau quan (Trang <-> Den) giua 2 van dau!
+        mm_start_normal = _mismatch(START_STATE, obs.state)
+        mm_start_flipped = _mismatch((START_STATE[1], START_STATE[0]), obs.state)
+        mm_start = min(mm_start_normal, mm_start_flipped)
+        with self.board_lock:
+            occ_cnt = _popcount(self.board.occupied)
+            ply_cnt = len(self.board.move_stack)
+            game_over = self.board.is_game_over()
+            cur_mm_start = _mismatch(START_STATE, _board_state(self.board))
+
+        is_new = (
+            mm_start <= 2
+            and _popcount(occ_all) >= 30
+            and (occ_cnt <= 29 or ply_cnt >= 4 or game_over or self.game_finished_reported or mm_start_flipped <= 2 or (mm_start == 0 and cur_mm_start > 0))
+        )
+        if is_new:
+            self.flipped = self.vision.detect_orientation_from_image(frame_bgr)
+            self.vision.moved_castling_sqs = set()
+            self.vision.locked_inventory = None
+            obs = self.vision.observe(frame_bgr, self.flipped)
+            m_b = self.vision._match_opening_board(obs, 4) if obs else None
+            nb = m_b if (m_b and _mismatch(_board_state(m_b), obs.state) == 0) else chess.Board()
+            self._commit_board(nb, obs, clear_hist=True)
+            self.last_auto_fen = ""
+            self.analyzer.clear_hash_on_new_game()
+            self._eval_cache.clear()
+            self.move_review_history.clear()
+            self.game_opening_log.clear()
+            self.game_finished_reported = False
+            self.resign_streak = 0
+            self.virtual_secs_left = self.match_total_secs
+            side_s = "ĐEN" if self.flipped else "TRẮNG"
+            self.signals.update_ui.emit({"flipped": self.flipped, "vision_state": self.last_obs_state, "opp_last_move": None, "opp_sym": ""})
+            self.request_analysis(self.board_snapshot.copy(), prefix=f"[Ván mới - Cầm {side_s}]")
+            return True
+
+        with self.board_lock:
+            bc = self.board.copy()
+        if bc.move_stack:
+            for steps in (1, 2, 3):
+                if not bc.move_stack:
+                    break
+                bc.pop()
+                if _mismatch(_board_state(bc), obs.state) == 0:
+                    self._commit_board(bc, obs)
+                    self.request_analysis(self.board_snapshot.copy(), prefix=f"[Lùi {steps} nước]")
+                    return True
+        return False
+
+    def request_analysis(self, board_copy: chess.Board, prefix: str = None, force: bool = False):
+        req_key = (board_copy.board_fen(), int(board_copy.turn), bool(self.flipped), int(self.elo_idx), bool(self.auto_play), int(self.tc_idx))
+        with self.analysis_lock:
+            if (not force) and prefix is None and getattr(self, "_last_req_key", None) == req_key and self.pending_board is not None:
+                return
+            self._last_req_key = req_key
+            self.analysis_version += 1
+            self.pending_board, self.pending_prefix = board_copy, prefix
+            self.analyzer.cancel.set()
+        self.analysis_event.set()
+
+    def analysis_loop(self):
+        last_ver = 0
+        while self.running:
+            self.analysis_event.wait(timeout=0.2)
+            self.analysis_event.clear()
+            if not self.running:
+                break
+            with self.analysis_lock:
+                ver = self.analysis_version
+                if ver == last_ver or self.pending_board is None:
+                    continue
+                last_ver = ver
+                b_an, pref = self.pending_board.copy(), self.pending_prefix
+
+            if not b_an.is_valid():
+                self.signals.update_ui.emit({
+                    "best_move": None, "alt_move": None, "ponder_move": None,
+                    "status_text": "Thế cờ chưa hợp lệ! Hãy bấm [⚡ Đồng bộ]."
+                })
+                continue
+
+            my_c = chess.BLACK if self.flipped else chess.WHITE
+            my_turn = (b_an.turn == my_c)
+            t0 = time.perf_counter()
+            if my_turn and (not b_an.is_game_over()) and b_an.legal_moves.count() > 1 and (not self.analyzer.has_prefetch(b_an)) and getattr(self, "virtual_secs_left", 180.0) >= 20.0:
+                fast_c = self.analyzer.sf_core.search_multipv(
+                    b_an, depth=10, time_limit=0.04, multipv=1,
+                    should_abort=lambda: self.analysis_version != ver or not self.running
+                )
+                if fast_c and self.analysis_version == ver and fast_c[0].move in b_an.legal_moves:
+                    f_ev = _clamp(fast_c[0].eval_white, -10.0, 10.0)
+                    self.signals.update_ui.emit({
+                        "is_my_turn": True,
+                        "best_move": fast_c[0].move,
+                        "best_label": f"⚡ {b_an.san(fast_c[0].move)} ({f_ev:+.1f})…",
+                        "best_sym": "⚡", "best_color": "#38bdf8",
+                        "eval_score": f_ev,
+                    })
+
+            res = self.analyzer.analyze(
+                b_an, human_mode=(self.human_mode if my_turn else 0),
+                secs_left=getattr(self, "virtual_secs_left", 180.0),
+                match_total_secs=getattr(self, "match_total_secs", 180.0),
+                should_abort=lambda: self.analysis_version != ver or not self.running
+            )
+            bm, am, pm, ev1, ev2, mate_in, pacing, stime, is_hp = res.to_tuple()
+            el_s = time.perf_counter() - t0
+            if self.analysis_version != ver:
+                continue
+
+            bar_ev = res.true_best_ev
+            meta = getattr(HumanMoveSelector, "last_move_meta", {})
+            m_sym = meta.get("sym", "★")
+            m_tag = meta.get("tag", "Tốt nhất")
+            m_col = meta.get("color", "#22c55e") if my_turn else "#f87171"
+
+            true_white_ev = res.true_best_ev
+            sec_white_ev = res.true_second_ev
+            top1_uci = res.true_best_uci or (bm.uci() if bm else "")
+            if len(self._eval_cache) > 160:
+                self._eval_cache.clear()
+            self._eval_cache[b_an.board_fen()] = (true_white_ev, sec_white_ev, top1_uci, res.true_best_mate)
+
+            opp_tag = ""
+            opp_mv_obj = None
+            opp_sym = ""
+            opp_col = ""
+            if my_turn and b_an.move_stack:
+                b_prev = b_an.copy()
+                b_prev.pop()
+                prev_fen_k = b_prev.board_fen()
+                prev_info = self._eval_cache.get(prev_fen_k)
+                if prev_info is None:
+                    prev_info = self.analyzer.sf_core.quick_eval_details(b_prev)
+                    if prev_info is not None:
+                        self._eval_cache[prev_fen_k] = prev_info
+                if self.analysis_version != ver:
+                    continue
+                opp_tag, opp_mv_obj, opp_sym, opp_col, opp_acc = HumanMoveSelector.evaluate_opponent_last_move(
+                    b_an, prev_info, true_white_ev, mate_in
+                )
+                self.move_review_history[len(b_an.move_stack)] = {"sym": opp_sym, "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt"}
+            elif b_an.move_stack:
+                opp_tag = f"[Vừa đi: {b_an.peek().uci()}] "
+
+            if my_turn and bm:
+                self.move_review_history[len(b_an.move_stack) + 1] = {"sym": m_sym, "tag": m_tag}
+
+            last_s = f"{pref + ' ' if pref else ''}{opp_tag}"
+            if b_an.is_game_over() or not bm:
+                if b_an.is_game_over():
+                    res_reason = f"Chiếu hết ({b_an.result()})" if b_an.is_checkmate() else f"Hòa cờ ({b_an.result()})"
+                    self._report_game_over_history(b_an, res_reason)
+                else:
+                    self.signals.update_ui.emit({
+                        "is_my_turn": my_turn, "best_move": None, "alt_move": None, "ponder_move": None,
+                        "opp_last_move": opp_mv_obj, "opp_sym": opp_sym, "opp_color": opp_col,
+                        "eval_score": bar_ev, "status_text": f"{last_s}Không có nước đi."
+                    })
+                continue
+
+            bsan, bdesc = b_an.san(bm), format_move_vi(b_an, bm)
+            asan = b_an.san(am) if (am and am in b_an.legal_moves) else ""
+            ttag = f" {'M' if mate_in * (1 if my_c == chess.WHITE else -1) > 0 else '-M'}{abs(mate_in)}" if mate_in is not None else ""
+            th_s = ""
+            if my_turn and (not b_an.is_check()) and getattr(self, "virtual_secs_left", 180.0) >= 25.0 and self.analysis_version == ver:
+                th_s = self.analyzer.sf_core.quick_threat_san(b_an, should_abort=lambda: self.analysis_version != ver or not self.running)
+            pv_hint = ""
+            if res.pv_moves:
+                tmp_pv = b_an.copy(stack=False)
+                san_pv = []
+                for pmv in res.pv_moves[:4]:
+                    if pmv in tmp_pv.legal_moves:
+                        san_pv.append(tmp_pv.san(pmv))
+                        tmp_pv.push(pmv)
+                    else:
+                        break
+                if len(san_pv) >= 2:
+                    pv_hint = f"  |  PV: {' → '.join(san_pv)}"
+            fact_vi = ChessUtils.extract_tactical_fact(b_an, bm, mate_in) if my_turn else ""
+            fact_s = f" • {fact_vi}" if fact_vi else ""
+            if my_turn and bm and b_an.fullmove_number <= 12:
+                op_k = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
+                my_ev_s = ev1 * (1.0 if my_c == chess.WHITE else -1.0)
+                self.game_opening_log[op_k] = (op_k, bm.uci(), my_ev_s)
+            bbadge = f"{m_sym} {bsan} ({ev1:+.1f}){ttag}{f' • {stime}' if (my_turn and stime) else ''}"
+            if my_turn:
+                short_txt = f"{m_sym} {bsan}{ttag} ({m_tag}{fact_s}) • {pacing}{pv_hint}"
+            else:
+                short_txt = f"⏳ Đợi địch • Dự đoán: {bsan} ({ev1:+.1f}){pv_hint}"
+            s_left_now = getattr(self, "virtual_secs_left", 180.0)
+            clk_str = f"{int(s_left_now // 60):02d}:{int(s_left_now % 60):02d}"
+            self.signals.update_ui.emit({
+                "is_my_turn": my_turn, "best_move": bm, "best_label": bbadge,
+                "best_sym": m_sym, "best_color": m_col,
+                "opp_last_move": opp_mv_obj, "opp_sym": opp_sym, "opp_color": opp_col,
+                "alt_move": am, "alt_label": f"{asan} ({ev2:+.1f})" if asan else "", "ponder_move": pm,
+                "eval_score": bar_ev,
+                "clock_text": clk_str,
+                "threat_text": (f"⚠️ Dọa: {th_s}" if th_s else ""),
+                "status_text": short_txt
+            })
+            if (not my_turn) and (not b_an.is_game_over()) and res.candidates:
+                self.analyzer.prefetch_responses(
+                    b_an, res.candidates[:2],
+                    should_abort=lambda: self.analysis_version != ver or not self.running
+                )
+
+            if my_turn and self.auto_play and not b_an.is_game_over() and not self.game_finished_reported:
+                fkey = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
+                if fkey != self.last_auto_fen:
+                    self.last_auto_fen = fkey
+                    try:
+                        w_s = float(stime.replace("s", "").strip())
+                    except Exception:
+                        w_s = 1.2
+                    s_left = getattr(self, "virtual_secs_left", 180.0)
+                    urgency = 1.38 if (w_s <= 0.60 or s_left < 20.0) else (1.15 if (w_s <= 1.25 or s_left < 50.0) else 0.96)
+                    rem = max(0.16 if s_left < 18.0 else 0.32, w_s - el_s * 0.85)
+                    self.auto_deadline = time.perf_counter() + rem + 3.0
+
+                    def _auto(fk=fkey, m=bm, v=ver, rw=rem, urg=urgency):
+                        t_start = time.perf_counter()
+                        te = t_start + rw
+                        did_hover = False
+                        hover_at = t_start + rw * random.uniform(0.38, 0.68)
+                        while time.perf_counter() < te:
+                            if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
+                                return
+                            now_t = time.perf_counter()
+                            if (not did_hover) and rw >= 0.85 and now_t >= hover_at and (not is_left_mouse_down()):
+                                did_hover = True
+                                if random.random() < 0.72:
+                                    HumanAutoPlayer.pre_hover_near_move(
+                                        m, self.frame.get_board_screen_roi(), self.flipped,
+                                        lambda: not self.running or not self.auto_play or self.analysis_version != v
+                                    )
+                            time.sleep(0.025)
+
+                        w_mouse = time.perf_counter() + 2.5
+                        while is_left_mouse_down() and time.perf_counter() < w_mouse:
+                            if not self.running or not self.auto_play or self.analysis_version != v:
+                                return
+                            time.sleep(0.04)
+
+                        my_c_now = chess.BLACK if self.flipped else chess.WHITE
+                        with self.board_lock:
+                            if self.board.turn != my_c_now or self.analysis_version != v or self.game_finished_reported:
+                                return
+
+                        for attempt in range(2):
+                            if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
+                                return
+                            roi_now = self.frame.get_board_screen_roi()
+                            self.auto_moving = True
+                            try:
+                                ok_mv = HumanAutoPlayer.execute_human_move(
+                                    m, roi_now, self.flipped,
+                                    lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                    urgency=urg
+                                )
+                                if not ok_mv:
+                                    self.last_auto_fen = ""
+                                    time.sleep(0.10)
+                                    continue
+
+                                moved_ok = False
+                                settled_obs = None
+                                try:
+                                    with mss.mss() as sct_chk:
+                                        for _ in range(5):
+                                            time.sleep(0.055)
+                                            img_chk = cv2.cvtColor(np.array(sct_chk.grab(roi_now)), cv2.COLOR_BGRA2BGR)
+                                            obs_chk = self.vision.observe(img_chk, self.flipped)
+                                            if obs_chk and float(obs_chk.occ_prob[m.from_square]) <= 0.48:
+                                                moved_ok = True
+                                                if float(obs_chk.occ_prob[m.to_square]) >= 0.48:
+                                                    settled_obs = obs_chk
+                                                    break
+                                except Exception:
+                                    pass
+
+                                if moved_ok:
+                                    self.last_auto_fen = fk
+                                    with self.board_lock:
+                                        if self.board.turn == my_c_now and m in self.board.legal_moves:
+                                            self.board.push(m)
+                                            valid_obs = settled_obs if (settled_obs and _mismatch(_board_state(self.board), settled_obs.state) == 0) else None
+                                            self._commit_board(self.board, valid_obs)
+                                    self.request_analysis(self.board_snapshot.copy(), prefix=f"[Auto đã đi {m.uci()}]")
+                                    break
+                                else:
+                                    self.last_auto_fen = ""
+                                    self.log("AUTO-RETRY", f"Click lần {attempt+1} chưa ăn vào web -> Thử click lại {m.uci()}...")
+                                    time.sleep(0.12)
+                            finally:
+                                self.auto_moving = False
+                    threading.Thread(target=_auto, daemon=True).start()
+
+    def scan_loop(self):
+        sct = prev_gray = cand_state = None
+        stable = mis = streak = fps_c = 0
+        cand_since = 0.0
+        fps_t0 = last_obs_t = last_resign_chk_t = time.perf_counter()
+        board_aligned_cache = True
+
+        while self.running:
+            try:
+                if not getattr(self, "is_on_chess_site", False) or getattr(self, "is_auto_hidden", False):
+                    prev_gray = None
+                    stable = streak = mis = 0
+                    time.sleep(0.12)
+                    continue
+
+                if sct is None:
+                    sct = mss.mss()
+
+                if self.need_autosnap:
+                    self.need_autosnap = False
+                    r = BoardVision.auto_find_chessboard_on_screen()
+                    self.signals.update_ui.emit({
+                        "snap_rect": r,
+                        "status_text": "Đã tự bắt khung 8x8! Bấm [⚡ Đồng bộ]." if r else "Không tìm thấy bàn cờ, hãy kéo khung bằng tay."
+                    })
+                    time.sleep(0.1)
+                    continue
+
+                roi = self.frame.get_board_screen_roi()
+                if roi["width"] < 120 or roi["height"] < 120:
+                    time.sleep(0.08)
+                    continue
+                try:
+                    frame_bgr = cv2.cvtColor(np.array(sct.grab(roi)), cv2.COLOR_BGRA2BGR)
+                except Exception:
+                    try:
+                        if sct is not None:
+                            sct.close()
+                    except Exception:
+                        pass
+                    sct = mss.mss()
+                    time.sleep(0.1)
+                    continue
+
+                gray = cv2.cvtColor(cv2.resize(frame_bgr, (256, 256), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+                fps_c += 1
+                now = time.perf_counter()
+                if now - fps_t0 >= 0.8:
+                    self.current_fps, fps_c, fps_t0 = fps_c / (now - fps_t0), 0, now
+
+                # 1. Xử lý khi người dùng bấm [⚡ Đồng bộ]
+                if self.need_calibrate:
+                    self.need_calibrate = self.need_resync = self.need_force_my_turn = False
+                    self.is_auto_hidden = False
+                    t0 = time.perf_counter()
+                    ok, flip, mb, msg = self.vision.calibrate_from_board(frame_bgr)
+                    self.last_vision_ms = (time.perf_counter() - t0) * 1000.0
+                    if ok:
+                        self.flipped = flip
+                        obs = self.vision.observe(frame_bgr, self.flipped)
+                        if not self._adopt_clip_fen(obs):
+                            self._commit_board(mb, obs, clear_hist=True)
+                        self.last_auto_fen = ""
+                        self._last_req_key = None
+                        self.analyzer.clear_hash_on_new_game()
+                        self._eval_cache.clear()
+                        self.move_review_history.clear()
+                        self.game_finished_reported = False
+                        self.resign_streak = 0
+                        self._sync_clock_immediate(sct, roi, is_new_game=True)
+                        self.signals.update_ui.emit({
+                            "stealth_hidden": False,
+                            "flipped": self.flipped, "vision_state": self.last_obs_state,
+                            "opp_last_move": None, "opp_sym": "",
+                            "show_grid": False, "status_text": msg
+                        })
+                        self.request_analysis(self.board_snapshot.copy(), prefix="[Đã bắt đầu]")
+                    else:
+                        self.signals.update_ui.emit({"stealth_hidden": False, "status_text": msg})
+                    prev_gray, stable, streak, mis = gray, 0, 0, 0
+                    board_aligned_cache = True
+                    continue
+
+                if not self.vision.is_calibrated:
+                    time.sleep(0.08)
+                    continue
+
+                # 2. Tính độ biến thiên khung hình trước để tránh chạy Vision nặng khi màn hình đứng yên
+                frame_diff = float(np.mean(cv2.absdiff(gray, prev_gray))) if prev_gray is not None else 99.0
+                prev_gray = gray
+
+                if frame_diff > 0.75 or (now - last_obs_t) >= 0.8:
+                    board_aligned_cache = self.vision.check_board_alignment(frame_bgr)
+                if not board_aligned_cache:
+                    self.my_turn_stuck_t0 = None
+                    time.sleep(0.07)
+                    continue
+
+                snap_now = self.board_snapshot
+                my_c = chess.BLACK if self.flipped else chess.WHITE
+                is_my_turn_now = (snap_now.turn == my_c)
+                is_game_over_now = snap_now.is_game_over() or self.game_finished_reported
+
+                if not is_game_over_now and not self.auto_moving and not is_left_mouse_down():
+                    if is_my_turn_now and self.auto_play:
+                        if self.my_turn_stuck_t0 is None:
+                            self.my_turn_stuck_t0 = now
+                        elif now > max(self.my_turn_stuck_t0 + 5.5, getattr(self, "auto_deadline", 0.0) + 2.5):
+                            self.my_turn_stuck_t0 = now
+                            self.last_auto_fen = ""
+                            self.log("AUTO-RECOVERY", "Quá hạn ở lượt mình chưa đi quân -> Tự động kích hoạt đánh lại!")
+                            self.request_analysis(snap_now.copy(), prefix="[Tự đánh lại]")
+                    else:
+                        self.my_turn_stuck_t0 = None
+                        if self.auto_play and not is_my_turn_now and not getattr(self, "_drift_busy", False) and now >= getattr(self, "next_idle_drift_t", 0.0):
+                            self.next_idle_drift_t = now + random.uniform(5.2, 10.0)
+                            if random.random() < 0.60:
+                                self._drift_busy = True
+                                def _run_drift(r_box=roi):
+                                    try:
+                                        HumanAutoPlayer.ambient_idle_drift(
+                                            r_box,
+                                            lambda: not self.running or not self.auto_play or self.auto_moving or is_left_mouse_down() or (self.board_snapshot.turn == (chess.BLACK if self.flipped else chess.WHITE))
+                                        )
+                                    finally:
+                                        self._drift_busy = False
+                                threading.Thread(target=_run_drift, daemon=True).start()
+
+                # 3. Xử lý khi đồng bộ lại giữa ván
+                if self.need_resync or self.need_force_my_turn:
+                    self.need_resync = self.need_force_my_turn = False
+                    obs = self.vision.observe(frame_bgr, self.flipped)
+                    if obs and self.vision.is_orientation_inverted(obs):
+                        self.flipped = not self.flipped
+                        my_c = chess.BLACK if self.flipped else chess.WHITE
+                        obs = self.vision.observe(frame_bgr, self.flipped)
+                        self.signals.update_ui.emit({"flipped": self.flipped})
+                    if obs:
+                        if not self._adopt_clip_fen(obs):
+                            with self.board_lock:
+                                b_try = self.board.copy()
+                                b_try.turn = not my_c
+                                b_try.ep_square = None
+                                seq = self._find_best_transition_from_board(b_try, obs)
+                                if seq and all(m in b_try.legal_moves and (b_try.push(m) or True) for m in seq) and _mismatch(_board_state(b_try), obs.state) == 0:
+                                    self.board = b_try
+                                else:
+                                    self._manual_resync(obs, allow_hint=True)
+                                if _mismatch(START_STATE, obs.state) > 0:
+                                    hw_hl = _popcount(obs.highlight_bb & obs.white_bb) if obs.highlight_bb else 0
+                                    hb_hl = _popcount(obs.highlight_bb & obs.black_bb) if obs.highlight_bb else 0
+                                    empty_hl = _popcount(obs.highlight_bb & ~(obs.white_bb | obs.black_bb)) if obs.highlight_bb else 0
+                                    if empty_hl >= 1 and (hw_hl + hb_hl) == 1:
+                                        self.board.turn = chess.BLACK if hw_hl == 1 else chess.WHITE
+                                    else:
+                                        self.board.turn = my_c
+                                    if self.board.status() & chess.STATUS_OPPOSITE_CHECK:
+                                        self.board.turn = not self.board.turn
+                                    self.board.ep_square = None
+                                self._commit_board(self.board, obs)
+                        self._sync_clock_immediate(sct, roi, is_new_game=False)
+                        self.signals.update_ui.emit({"vision_state": obs.state, "show_grid": False})
+                        self.last_auto_fen = ""
+                        self._last_req_key = None
+                        self.request_analysis(self.board_snapshot.copy(), prefix="[⚡ Đã đồng bộ]")
+                    streak = 0
+                    continue
+
+                if is_left_mouse_down() or self.auto_moving:
+                    stable = streak = 0
+                    time.sleep(0.04)
+                    continue
+
+                if frame_diff > 1.2:
+                    stable = streak = 0
+                    time.sleep(0.03)
+                    continue
+                stable += 1
+                if stable < 2:
+                    time.sleep(0.03)
+                    continue
+
+                # 4. Cập nhật đồng hồ (Lọc trung vị OCR + Hiển thị chế độ Auto phát hiện được)
+                now_clk = time.perf_counter()
+                dt_clk = max(0.0, now_clk - getattr(self, "last_clock_tick", now_clk))
+                self.last_clock_tick = now_clk
+                if is_my_turn_now and not is_game_over_now and len(snap_now.move_stack) >= 2:
+                    self.virtual_secs_left = max(1.0, getattr(self, "virtual_secs_left", 180.0) - dt_clk)
+                self._clock_roi_shared = roi
+
+                # NGẮT MẠCH KHUNG HÌNH TĨNH: Tiết kiệm 75% CPU khi bàn cờ đang đứng yên
+                if stable >= 4 and streak == 0 and frame_diff <= 0.65 and (now - last_obs_t) < 0.45:
+                    time.sleep(0.045)
+                    continue
+                last_obs_t = now
+
+                if not self.game_finished_reported and len(snap_now.move_stack) >= 2 and (now - last_resign_chk_t) >= 0.45:
+                    last_resign_chk_t = now
+                    resign_info = self.vision.detect_king_resign_or_flag(frame_bgr, snap_now, self.flipped)
+                    if resign_info is not None:
+                        self.resign_streak += 1
+                        if self.resign_streak >= 2:
+                            self.analysis_version += 1
+                            self._report_game_over_history(snap_now.copy(), resign_info[2])
+                    else:
+                        self.resign_streak = 0
+
+                # 5. Quan sát bàn cờ (Chỉ gọi 1 lần mỗi lượt nhờ cache _grid_features)
+                t_v = time.perf_counter()
+                obs = self.vision.observe(frame_bgr, self.flipped)
+                self.last_vision_ms = (time.perf_counter() - t_v) * 1000.0
+                if not obs:
+                    time.sleep(0.03)
+                    continue
+
+                if self.vision.is_orientation_inverted(obs):
+                    self.flipped = not self.flipped
+                    obs = self.vision.observe(frame_bgr, self.flipped)
+                    self.log("ORIENT", f"Phát hiện ngược chiều bàn cờ -> Tự động lật sang cầm {'ĐEN' if self.flipped else 'TRẮNG'}!")
+                    self._manual_resync(obs, allow_hint=False)
+                    self.signals.update_ui.emit({"flipped": self.flipped, "vision_state": obs.state, "opp_last_move": None, "opp_sym": ""})
+                    self.request_analysis(self.board_snapshot.copy(), prefix=f"[Tự lật chiều - Cầm {'ĐEN' if self.flipped else 'TRẮNG'}]")
+                    streak = 0
+                    continue
+
+                if obs.state != self.last_obs_state:
+                    self.last_obs_state = obs.state
+                    self.signals.update_ui.emit({"vision_state": obs.state})
+
+                cur_board_state = _board_state(snap_now)
+                if _mismatch(cur_board_state, obs.state) == 0:
+                    if self.confirmed_obs is None or self.confirmed_obs.state != obs.state:
+                        self._commit_board(self.board, obs)
+                    streak = 0
+                    cand_state = obs.state
+                    time.sleep(0.035)
+                    continue
+
+                if obs.state == cand_state:
+                    streak += 1
+                else:
+                    streak = 1
+                    cand_state = obs.state
+                    cand_since = now
+                if streak < 2 or (now - cand_since) < 0.13:
+                    time.sleep(0.025)
+                    continue
+
+                if self._check_undo_or_new_game(obs, frame_bgr):
+                    streak = 0
+                    cand_since = now
+                    time.sleep(0.03)
+                    continue
+
+                # Piece-Count Invariant Guard: Chan popup/chuot che/animation lam hong ban co noi bo
+                delta_pieces = _popcount(obs.white_bb | obs.black_bb) - _popcount(snap_now.occupied)
+                if delta_pieces > 0 or delta_pieces <= -3:
+                    streak = 0
+                    cand_since = now
+                    time.sleep(0.04)
+                    continue
+
+                if _mismatch(START_STATE, obs.state) > 0 and (seq := self._find_best_transition(obs)):
+                    with self.board_lock:
+                        for m in seq:
+                            if m in self.board.legal_moves:
+                                self.board.push(m)
+                        self._commit_board(self.board, obs)
+                    self.my_turn_stuck_t0 = now
+                    streak = 0
+                    cand_since = now
+                    self.log("MOVE", f"Bắt nước đi chuẩn: {' -> '.join(m.uci() for m in seq)}")
+                    self.request_analysis(self.board_snapshot.copy())
+                    time.sleep(0.03)
+                    continue
+
+                if streak >= 14:
+                    self._manual_resync(obs, allow_hint=True)
+                    if _mismatch(_board_state(self.board), obs.state) == 0:
+                        streak = 0
+                        self.log("AUTO-SYNC", "Tự động đồng bộ lại Bàn cờ nội bộ theo Camera!")
+                        self.request_analysis(self.board_snapshot.copy())
+
+                time.sleep(0.03)
+            except Exception as e:
+                self.log("ERROR", f"Lỗi quét: {e!r}")
+                time.sleep(0.15)
+
+
+if __name__ == "__main__":
+    cleanup_orphaned_mei_temp()
+    app = QApplication(sys.argv)
+    canvas = BoardCanvasOverlay()
+    log_drawer = LogDrawerWindow()
+    frame = GlassFrameWindow(canvas, log_drawer)
+    frame.show()
+    controller = AssistantController(frame, log_drawer)
+    app.aboutToQuit.connect(controller.shutdown)
+    sys.exit(app.exec())

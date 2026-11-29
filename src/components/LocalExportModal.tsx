@@ -1,0 +1,162 @@
+import React, { useMemo, useState } from 'react';
+import { generateUpgradedPythonSuite } from '../engine/pythonSuiteGenerator';
+import { HumiliationLevel } from '../engine/humiliationEngine';
+import { Check, Copy, Download, X, Terminal } from 'lucide-react';
+
+interface LocalExportModalProps {
+  open: boolean;
+  onClose: () => void;
+  humiliationLevel: HumiliationLevel;
+  defaultElo: number;
+}
+
+export const LocalExportModal: React.FC<LocalExportModalProps> = ({
+  open,
+  onClose,
+  humiliationLevel,
+  defaultElo,
+}) => {
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [copiedFile, setCopiedFile] = useState<string | null>(null);
+  const [downloadedFile, setDownloadedFile] = useState<string | null>(null);
+
+  const files = useMemo(
+    () =>
+      generateUpgradedPythonSuite({
+        stockfishName: 'stockfish-windows-x86-64-universal.exe',
+        maiaModelDir: 'UofTCSSLab__Maia3-23M',
+        defaultHumiliation: humiliationLevel,
+        defaultElo,
+      }),
+    [humiliationLevel, defaultElo]
+  );
+
+  if (!open) return null;
+
+  const current = files[selectedIdx] || files[0];
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(current.code);
+      setCopiedFile(current.filename);
+      setTimeout(() => setCopiedFile(null), 2200);
+    } catch {
+      // Fallback copy
+      const ta = document.createElement('textarea');
+      ta.value = current.code;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedFile(current.filename);
+      setTimeout(() => setCopiedFile(null), 2200);
+    }
+  };
+
+  const handleDownload = (filename: string, code: string) => {
+    const blob = new Blob([code], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setDownloadedFile(filename);
+    setTimeout(() => setDownloadedFile(null), 2200);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#07090D]/85 flex items-center justify-center p-4 sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Xuất mã Python Local cho Stockfish Universal và Maia3-23M"
+    >
+      <div className="w-full max-w-5xl max-h-[88vh] rounded-2xl bg-[#131720] border border-[#EDEAE4]/14 shadow-2xl flex flex-col overflow-hidden">
+        {/* Modal Header */}
+        <div className="px-6 py-4 border-b border-[#EDEAE4]/10 flex items-center justify-between gap-4 bg-[#0F1219]">
+          <div className="flex items-center gap-3 min-w-0">
+            <Terminal className="w-5 h-5 text-[#C89B54] shrink-0" />
+            <div className="min-w-0">
+              <h2 className="font-display text-xl font-bold text-[#F6F2EA] truncate">
+                Bộ Mã Nâng Cấp Local (Stockfish Universal + Maia3-23M)
+              </h2>
+              <p className="text-xs text-[#A39E93] mt-0.5 truncate">
+                Cấu hình sẵn cho stockfish-windows-x86-64-universal.exe · UofTCSSLab__Maia3-23M · Chế độ {humiliationLevel.toUpperCase()}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Đóng cửa sổ xuất mã Python"
+            className="w-9 h-9 rounded-lg bg-[#1A202D] hover:bg-[#252D3F] text-[#D6D0C4] flex items-center justify-center cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* File Tabs */}
+        <div className="px-6 pt-3 pb-2 border-b border-[#EDEAE4]/8 flex flex-wrap items-center justify-between gap-3 bg-[#11151E]">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {files.map((f, idx) => (
+              <button
+                key={f.filename}
+                type="button"
+                onClick={() => setSelectedIdx(idx)}
+                className={`px-3.5 py-2 rounded-lg text-xs font-mono-num font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  selectedIdx === idx
+                    ? 'bg-[#C89B54] text-[#0B0D11]'
+                    : 'bg-[#191E2A] text-[#A39E93] hover:text-[#EDEAE4]'
+                }`}
+              >
+                {f.filename}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1C2332] hover:bg-[#262F42] border border-[#EDEAE4]/12 text-xs font-semibold text-[#EDEAE4] cursor-pointer whitespace-nowrap"
+            >
+              {copiedFile === current.filename ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5 text-[#C89B54]" />}
+              <span>{copiedFile === current.filename ? 'Đã sao chép' : 'Sao chép mã'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDownload(current.filename, current.code)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#C89B54] hover:bg-[#D5AA66] text-xs font-bold text-[#0B0D11] cursor-pointer whitespace-nowrap"
+            >
+              {downloadedFile === current.filename ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+              <span>{downloadedFile === current.filename ? 'Đã tải xuống' : `Tải ${current.filename}`}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* File Summary & Code */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="px-6 py-3 border-b border-[#EDEAE4]/8 bg-[#131720] space-y-1.5">
+            <div className="text-sm font-semibold text-[#F6F2EA]">{current.titleVi}</div>
+            <p className="text-xs text-[#A39E93] leading-relaxed">{current.descriptionVi}</p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#C89B54] pt-0.5">
+              {current.highlightsVi.map((h, i) => (
+                <span key={i}>• {h}</span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-auto bg-[#0A0C10] p-5">
+            <pre className="text-xs font-mono-num text-[#D6D0C4] leading-relaxed whitespace-pre">
+              <code>{current.code}</code>
+            </pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
