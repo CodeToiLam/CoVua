@@ -4,6 +4,10 @@ import {
   MoveClassification,
   PositionAnalysis,
   clamp,
+  computeSEE,
+  extractTacticalMotifs,
+  leavesPieceHanging,
+  moveToUci,
   scorePositionalPrior,
 } from './chessCore';
 import {
@@ -15,6 +19,7 @@ import {
   generateHumiliationTaunt,
   scoreHumiliationMove,
 } from './humiliationEngine';
+import { RepertoireCategory, lookupRepertoire } from './openingRepertoire';
 
 export interface HumanPersona {
   id: string;
@@ -43,6 +48,8 @@ export interface EmotionState {
   moodLabelVi: string;
 }
 
+export const EARLY_PRECISION_SHIELD_MAX_MOVE = 15;
+
 export interface CognitiveDecision {
   candidate: EngineCandidate;
   thinkMs: number;
@@ -53,7 +60,11 @@ export interface CognitiveDecision {
   isFastReflex: boolean;
   mouseUrgency: number;
   isBookMove: boolean;
+  openingLineVi: string | null;
+  openingCategory: RepertoireCategory | null;
   isPredatorMode: boolean;
+  isManicMode: boolean;
+  isEarlyShieldActive: boolean;
   disrespectLabel: string | null;
   altHoverUci: string | null;
   entropy: number;
@@ -70,65 +81,50 @@ export interface HumanLikenessAudit {
   summaryVi: string;
 }
 
-// Curated Human Opening Book (FEN board + side -> weighted UCI choices)
-const HUMAN_OPENING_BOOK: Record<string, [string, number][]> = {
-  'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w': [['e2e4', 0.52], ['d2d4', 0.34], ['c2c4', 0.14]],
-  'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b': [['c7c5', 0.42], ['e7e5', 0.34], ['d7d5', 0.24]],
-  'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w': [['b1c3', 0.48], ['g1f3', 0.36], ['f1c4', 0.16]],
-  'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b': [['b8c6', 0.58], ['g8f6', 0.30], ['d7d6', 0.12]],
-  'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w': [['g1f3', 0.46], ['b1c3', 0.38], ['c2c3', 0.16]],
-  'rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b': [['d7d6', 0.42], ['b8c6', 0.36], ['g7g6', 0.22]],
-  'rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b': [['g8f6', 0.56], ['d7d5', 0.32], ['f7f5', 0.12]],
-  'rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b': [['e7e5', 0.38], ['g7g6', 0.36], ['e7e6', 0.26]],
-  'rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w': [['c2c4', 0.48], ['b1c3', 0.34], ['c1f4', 0.18]],
-  'rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w': [['e4d5', 0.88], ['b1c3', 0.12]],
-  'rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR b': [['g8f6', 0.72], ['d8d5', 0.28]],
-};
-
 export const PERSONA_ARCHETYPES = [
+  {
+    id: 'berserker',
+    name: 'Đức Minh',
+    handle: 'minh_gambit666',
+    archetypeVi: 'Cuồng sát điên cuồng',
+    baseSpeed: 0.78,
+    baseTemp: 0.08,
+    attackBias: 0.48,
+    solidBias: -0.14,
+    crueltyBias: 1.65,
+  },
   {
     id: 'shark',
     name: 'Hải Đăng',
-    handle: 'hdang_blitz99',
-    archetypeVi: 'Sát thủ đánh chớp',
-    baseSpeed: 0.84,
-    baseTemp: 0.04,
-    attackBias: 0.18,
-    solidBias: -0.04,
-    crueltyBias: 1.25,
+    handle: 'hdang_vienna',
+    archetypeVi: 'Sát thủ Vienna & Evans',
+    baseSpeed: 0.82,
+    baseTemp: 0.06,
+    attackBias: 0.40,
+    solidBias: -0.10,
+    crueltyBias: 1.50,
   },
   {
     id: 'fox',
     name: 'Minh Triết',
-    handle: 'triet_trap',
-    archetypeVi: 'Cáo già bẫy rập',
-    baseSpeed: 1.02,
-    baseTemp: -0.02,
-    attackBias: 0.14,
-    solidBias: 0.06,
-    crueltyBias: 1.15,
-  },
-  {
-    id: 'iron',
-    name: 'Quốc Khánh',
-    handle: 'khanh_endgame',
-    archetypeVi: 'Cao thủ siết cổ',
-    baseSpeed: 1.12,
-    baseTemp: -0.06,
-    attackBias: 0.02,
-    solidBias: 0.16,
-    crueltyBias: 0.95,
+    handle: 'triet_marshall',
+    archetypeVi: 'Cáo điên thí quân',
+    baseSpeed: 0.94,
+    baseTemp: 0.02,
+    attackBias: 0.34,
+    solidBias: -0.02,
+    crueltyBias: 1.40,
   },
   {
     id: 'street',
     name: 'Tuấn Kiệt',
-    handle: 'kiet_vienna',
-    archetypeVi: 'Tay cờ đường phố',
-    baseSpeed: 0.9,
-    baseTemp: 0.06,
-    attackBias: 0.2,
-    solidBias: -0.08,
-    crueltyBias: 1.35,
+    handle: 'kiet_dragon',
+    archetypeVi: 'Kỳ thủ bão táp',
+    baseSpeed: 0.84,
+    baseTemp: 0.09,
+    attackBias: 0.44,
+    solidBias: -0.12,
+    crueltyBias: 1.58,
   },
 ] as const;
 
@@ -170,9 +166,9 @@ export function createContinuousPersona(archetypeId: string, elo: number, rng: (
     archetypeVi: arch.archetypeVi,
     elo: clamp(elo, 1100, 2500),
     speedFactor: spd,
-    tempOffset: clamp(arch.baseTemp + gaussRand(rng) * 0.03, -0.1, 0.12),
-    attackBias: clamp(arch.attackBias + gaussRand(rng) * 0.03, -0.1, 0.25),
-    solidBias: clamp(arch.solidBias + gaussRand(rng) * 0.03, -0.1, 0.22),
+    tempOffset: clamp(arch.baseTemp + gaussRand(rng) * 0.03, -0.08, 0.16),
+    attackBias: clamp(arch.attackBias + gaussRand(rng) * 0.04, 0.16, 0.62),
+    solidBias: clamp(arch.solidBias + gaussRand(rng) * 0.03, -0.22, 0.15),
     crueltyBias: arch.crueltyBias,
     peakMove: 11.0 + rng() * 8.5,
     peakWidth: 10.5 + rng() * 7.5,
@@ -278,15 +274,15 @@ export class HumanMimicrySession {
     this.emotion.fatigue = clamp(Math.round(Math.max(0, moveNumber - 18) * this.persona.fatigueRate * 320), 0, 100);
 
     if (oppBlundered) {
-      this.emotion.moodLabelVi = 'Phát hiện con mồi (Săn sai lầm)';
-    } else if (this.emotion.smugness >= 70) {
-      this.emotion.moodLabelVi = 'Hưng phấn áp đảo';
-    } else if (this.emotion.tilt >= 45) {
-      this.emotion.moodLabelVi = 'Cay cú tìm đòn phản công';
+      this.emotion.moodLabelVi = 'Cuồng sát săn sai lầm';
+    } else if (this.emotion.smugness >= 62) {
+      this.emotion.moodLabelVi = 'Điên cuồng dồn ép';
+    } else if (this.emotion.tilt >= 40) {
+      this.emotion.moodLabelVi = 'Khát máu tìm đòn thí quân';
     } else if (this.emotion.fatigue >= 55) {
-      this.emotion.moodLabelVi = 'Bắt đầu thấm mệt';
+      this.emotion.moodLabelVi = 'Vẫn giữ áp lực bão táp';
     } else {
-      this.emotion.moodLabelVi = 'Tính toán điềm tĩnh';
+      this.emotion.moodLabelVi = 'Sẵn sàng bùng nổ thế trận';
     }
   }
 
@@ -401,12 +397,12 @@ export class HumanMimicrySession {
       isFastReflex = true;
       mouseUrgency = 1.68;
       factors.push('Mate1Snap');
-    } else if (isEarlyOpening || (isBook && mvNum <= 6)) {
-      const opMean = (mvNum <= 2 ? 0.36 : 0.46) * p.speedFactor;
+    } else if (isEarlyOpening || (isBook && mvNum <= 12)) {
+      const opMean = (mvNum <= 2 ? 0.34 : 0.44) * p.speedFactor;
       rawSec = this.sampleExGauss(opMean);
-      pacingTagVi = mvNum <= 2 ? 'Mở đầu quen tay' : 'Khai cuộc mượt';
+      pacingTagVi = mvNum <= 2 ? 'Mở đầu quen tay' : 'Tủ khai cuộc điên cuồng';
       isFastReflex = true;
-      mouseUrgency = mvNum <= 2 ? 1.56 : 1.44;
+      mouseUrgency = mvNum <= 2 ? 1.58 : 1.46;
       factors.push('FastOpening');
     } else if ((isRecapture && top1Prob >= 0.62) || isEarlyCastle || isClearObvious) {
       const obMean = (isRecapture ? 0.4 : 0.46) * p.speedFactor * clamp(tcScale ** 0.45, 0.55, 1.05);
@@ -562,44 +558,90 @@ export class HumanMimicrySession {
 
     this.updateEmotion(best.myEval, mvNum, oppBlundered);
 
-    // 1. Opening Book Check (natural repertoire)
-    const fenParts = chess.fen().split(' ');
-    const bookKey = `${fenParts[0]} ${fenParts[1]}`;
-    const bookOpts = HUMAN_OPENING_BOOK[bookKey];
+    // 1. Deterministic Repertoire Book Check
+    // White: Vienna Gambit (primary ~82%) + Evans Gambit (secondary ~18%) + Fixed Non-Random Counters
+    // Black: Sicilian Dragon + Benko Gambit + Marshall Attack + Fixed Non-Random Counters
+    const repEntry = lookupRepertoire(chess.fen());
     let chosen: EngineCandidate | null = null;
     let isBookMove = false;
+    let openingLineVi: string | null = null;
+    let openingCategory: RepertoireCategory | null = null;
     let isPredatorMode = false;
+    let isManicMode = false;
     let disrespectLabel: string | null = null;
 
-    if (bookOpts && mvNum <= 6 && !chess.inCheck() && !oppBlundered) {
-      const validBook = bookOpts
-        .map(([uci, w]) => ({ cand: cands.find((c) => c.uci === uci), w }))
-        .filter((x): x is { cand: EngineCandidate; w: number } => Boolean(x.cand) && best.myEval - x.cand!.myEval <= 0.35);
+    if (repEntry && mvNum <= 12 && !chess.inCheck() && !oppBlundered) {
+      const legalVerbose = chess.moves({ verbose: true });
+      const turnSign = chess.turn() === 'w' ? 1 : -1;
+      const validBook: { cand: EngineCandidate; w: number; lineNameVi: string; category: RepertoireCategory }[] = [];
+
+      for (const ch of repEntry.choices) {
+        let cand = cands.find((c) => c.uci === ch.uci) || null;
+        if (cand) {
+          // Generous gambit tolerance (up to 1.05 pawns) so Vienna f4, Evans b4, Benko b5, Marshall d5, Muzio O-O, Fried Liver Nxf7 always fire!
+          if (best.myEval - cand.myEval <= 1.05) {
+            validBook.push({ cand, w: ch.weight, lineNameVi: ch.lineNameVi, category: ch.category });
+          }
+        } else {
+          // Even if shallow MultiPV(5) didn't rank a gambit sacrifice in top-5, construct it directly from legal moves!
+          const legalMatch = legalVerbose.find((m) => moveToUci(m) === ch.uci);
+          if (legalMatch) {
+            const synthEval = Math.max(-0.55, best.myEval - 0.35);
+            const synthCand: EngineCandidate = {
+              move: legalMatch,
+              uci: ch.uci,
+              san: legalMatch.san,
+              evalWhite: synthEval * turnSign,
+              myEval: synthEval,
+              mate: null,
+              myMate: null,
+              pv: [ch.uci],
+              motifs: extractTacticalMotifs(chess, legalMatch, synthEval, null),
+              seeGain: legalMatch.captured ? computeSEE(chess, legalMatch) : 0,
+              leavesHanging: leavesPieceHanging(chess, legalMatch),
+            };
+            validBook.push({ cand: synthCand, w: ch.weight, lineNameVi: ch.lineNameVi, category: ch.category });
+          }
+        }
+      }
 
       if (validBook.length > 0) {
         const totalW = validBook.reduce((s, x) => s + x.w, 0);
         let r = this.rng() * totalW;
+        let pickedItem = validBook[0];
         for (const item of validBook) {
           r -= item.w;
           if (r <= 0) {
-            chosen = item.cand;
-            isBookMove = true;
+            pickedItem = item;
             break;
           }
         }
-        if (!chosen) {
-          chosen = validBook[0].cand;
-          isBookMove = true;
-        }
+        chosen = pickedItem.cand;
+        isBookMove = true;
+        openingLineVi = pickedItem.lineNameVi;
+        openingCategory = pickedItem.category;
+        isManicMode =
+          openingCategory === 'VIENNA_GAMBIT' ||
+          openingCategory === 'EVANS_GAMBIT' ||
+          openingCategory === 'BENKO_GAMBIT' ||
+          openingCategory === 'MARSHALL_ATTACK' ||
+          openingCategory === 'SICILIAN_DRAGON';
       }
     }
 
-    // 2. Hybrid Human Policy + Humiliate Predator Scoring + Anti-Engine Signature Protection
+    // 2. Hybrid Human Policy + Manic Berserker & Humiliate Scoring + Early-Game 15-Move Precision Shield
+    const isEarlyShieldActive = mvNum <= EARLY_PRECISION_SHIELD_MAX_MOVE;
     const eloNorm = clamp((this.persona.elo - 1100) / 1400, 0.05, 1.0);
-    const calmInaccuracyBudget = oppBlundered
-      ? 0.22
-      : clamp(0.65 - eloNorm * 0.42 + (this.emotion.fatigue / 100) * 0.14, 0.14, 0.65);
+    const naturalInaccuracyBudget = oppBlundered
+      ? 0.24
+      : clamp(0.72 - eloNorm * 0.38 + (this.emotion.fatigue / 100) * 0.14, 0.20, 0.72);
+    const calmInaccuracyBudget = isEarlyShieldActive
+      ? oppBlundered
+        ? 0.16
+        : 0.24
+      : naturalInaccuracyBudget;
 
+    const rawLogits: number[] = [];
     const logits: number[] = [];
     const predEvals = cands.map((c) =>
       scoreHumiliationMove({
@@ -612,61 +654,101 @@ export class HumanMimicrySession {
       })
     );
 
-    const temp = clamp(
-      (oppBlundered ? 0.36 : 0.72 - eloNorm * 0.22) + this.persona.tempOffset,
-      0.26,
-      1.15
+    const baseTemp = clamp(
+      (oppBlundered ? 0.36 : 0.76 - eloNorm * 0.20) + this.persona.tempOffset,
+      0.28,
+      1.20
     );
+    const temp = isEarlyShieldActive ? clamp(baseTemp * 0.68, 0.24, 0.64) : baseTemp;
 
     for (let i = 0; i < cands.length; i++) {
       const c = cands[i];
       const pred = predEvals[i];
       const cpLoss = Math.max(0, best.myEval - c.myEval);
       const posPrior = scorePositionalPrior(chess, c.move, analysis.phase);
+      const isSac = c.motifs.some((m) => m.type === 'SACRIFICE');
 
-      let logit = posPrior * 1.15 - cpLoss * (oppBlundered ? 5.2 : 2.1 + eloNorm * 2.4);
+      // Keep rawLogits unshielded so Shannon entropy & OutOfBookCliff timing reflect true human complexity
+      let baseLogit = posPrior * 1.1 - cpLoss * (oppBlundered ? 5.0 : isSac ? 1.55 : 2.0 + eloNorm * 2.1);
 
-      if (c.myMate !== null && c.myMate > 0) logit += 7.0 / Math.max(1, c.myMate);
-      if (c.myMate !== null && c.myMate < 0) logit -= 8.0;
-      if (c.leavesHanging && cpLoss > 0.25) logit -= 2.8;
-      if (cpLoss > calmInaccuracyBudget && i > 0) logit -= 3.5;
+      if (c.myMate !== null && c.myMate > 0) baseLogit += 7.5 / Math.max(1, c.myMate);
+      if (c.myMate !== null && c.myMate < 0) baseLogit -= 8.5;
+      if (c.leavesHanging && !isSac && cpLoss > 0.28) baseLogit -= 2.9;
+      if (cpLoss > naturalInaccuracyBudget && !isSac && i > 0) baseLogit -= 3.2;
 
-      logit += pred.crueltyScore * this.persona.crueltyBias;
+      rawLogits.push(baseLogit);
 
-      if (c.move.captured || c.san.includes('+')) logit += this.persona.attackBias;
+      // Manic Berserker + Cruelty Amplification!
+      let logit = baseLogit + pred.crueltyScore * this.persona.crueltyBias + pred.chaosScore * 0.55;
+
+      if (c.move.captured || c.san.includes('+') || isSac) logit += this.persona.attackBias * 1.35;
       if (c.move.flags.includes('k') || c.move.flags.includes('q')) logit += this.persona.solidBias;
+
+      // Early-Game 15-Move Precision Shield: punish sloppy moves & hanging pieces sharply while allowing sound attacks
+      if (isEarlyShieldActive) {
+        const earlyMaxLoss = best.myEval >= 3.2 ? 0.38 : isSac ? 0.34 : oppBlundered ? 0.18 : 0.24;
+        logit -= cpLoss * 2.4;
+        if (cpLoss > earlyMaxLoss && i > 0) logit -= 6.0;
+        if (c.leavesHanging && !isSac && cpLoss > 0.12 && i > 0) logit -= 6.5;
+        if (c.myMate !== null && c.myMate < 0 && i > 0) logit -= 10.0;
+      }
 
       logits.push(logit);
     }
 
-    // Softmax distribution & Shannon entropy
+    // Position complexity (Shannon entropy & top1Prob) from raw natural policy, matching human_logic.py
+    const maxRaw = Math.max(...rawLogits);
+    const rawExps = rawLogits.map((l) => Math.exp(clamp((l - maxRaw) / 0.85, -25, 0)));
+    const sumRawExp = rawExps.reduce((a, b) => a + b, 0) || 1;
+    const rawProbs = rawExps.map((e) => e / sumRawExp);
+    const entropy = -rawProbs.reduce((acc, pr) => acc + pr * Math.log(Math.max(1e-7, pr)), 0);
+    const top1Prob = Math.max(...rawProbs);
+
+    // Style-adjusted softmax distribution for manic move selection
     const maxLogit = Math.max(...logits);
     const exps = logits.map((l) => Math.exp(clamp((l - maxLogit) / temp, -25, 0)));
     const sumExp = exps.reduce((a, b) => a + b, 0) || 1;
     const probs = exps.map((e) => e / sumExp);
-    const entropy = -probs.reduce((acc, pr) => acc + pr * Math.log(Math.max(1e-7, pr)), 0);
-    const top1Prob = Math.max(...probs);
 
     if (!chosen) {
+      const streakMaxLoss = isEarlyShieldActive ? 0.14 : calmInaccuracyBudget;
       const tooRoboticStreak =
         !oppBlundered &&
         this.totalBotMoves >= 5 &&
         this.top1Matches / this.totalBotMoves > 0.82 &&
         cands.length >= 2 &&
-        best.myEval - cands[1].myEval <= calmInaccuracyBudget &&
+        best.myEval - cands[1].myEval <= streakMaxLoss &&
         !cands[1].leavesHanging &&
+        (cands[1].myMate === null || cands[1].myMate > 0) &&
         best.myMate === null;
 
       if (tooRoboticStreak && this.rng() < 0.55) {
         chosen = cands[1];
       } else {
-        const order = probs.map((pr, idx) => ({ pr, idx })).sort((a, b) => b.pr - a.pr);
+        let candidatePool = probs.map((pr, idx) => ({ pr, idx }));
+        if (isEarlyShieldActive) {
+          const shielded = candidatePool.filter(({ idx }) => {
+            if (idx === 0) return true;
+            const c = cands[idx];
+            const cpLoss = Math.max(0, best.myEval - c.myEval);
+            const isSac = c.motifs.some((m) => m.type === 'SACRIFICE');
+            const maxAllowed = best.myEval >= 3.2 ? 0.38 : isSac ? 0.34 : oppBlundered ? 0.18 : 0.24;
+            if (c.myMate !== null && c.myMate < 0) return false;
+            if (c.leavesHanging && !isSac && cpLoss > 0.12) return false;
+            return cpLoss <= maxAllowed;
+          });
+          if (shielded.length > 0) candidatePool = shielded;
+        }
+
+        const order = candidatePool.sort((a, b) => b.pr - a.pr);
         const nuc: { pr: number; idx: number }[] = [];
         let cum = 0;
+        const poolSum = order.reduce((s, x) => s + x.pr, 0) || 1;
         for (const item of order) {
-          if (nuc.length > 0 && item.pr < 0.03) break;
-          nuc.push(item);
-          cum += item.pr;
+          const normPr = item.pr / poolSum;
+          if (nuc.length > 0 && normPr < 0.03) break;
+          nuc.push({ pr: normPr, idx: item.idx });
+          cum += normPr;
           if (cum >= 0.88) break;
         }
         const nucSum = nuc.reduce((s, x) => s + x.pr, 0) || 1;
@@ -686,7 +768,8 @@ export class HumanMimicrySession {
     const chosenIdx = cands.indexOf(chosen);
     const chosenPred = chosenIdx >= 0 ? predEvals[chosenIdx] : predEvals[0];
     isPredatorMode = chosenPred.predatorActive;
-    disrespectLabel = chosenPred.disrespectLabel;
+    isManicMode = isManicMode || chosenPred.manicActive;
+    disrespectLabel = openingLineVi || chosenPred.disrespectLabel;
 
     // Candidate #2 hover target for realistic hesitation micro-behavior during longer thinks
     const altCand = cands.find((c) => c.uci !== chosen!.uci && best.myEval - c.myEval <= 0.8) || null;
@@ -730,17 +813,26 @@ export class HumanMimicrySession {
       this.lastTauntMove = mvNum;
     }
 
+    const finalDelayFactors =
+      isEarlyShieldActive && !isBookMove
+        ? [...timing.delayFactors, 'Shield15']
+        : timing.delayFactors;
+
     return {
       candidate: chosen,
       thinkMs: timing.thinkMs,
       rawHumanSec: timing.rawHumanSec,
       pacingTagVi: timing.pacingTagVi,
-      delayFactors: timing.delayFactors,
+      delayFactors: finalDelayFactors,
       isBlunderDoubleTake: timing.isBlunderDoubleTake,
       isFastReflex: timing.isFastReflex,
       mouseUrgency: timing.mouseUrgency,
       isBookMove,
+      openingLineVi,
+      openingCategory,
       isPredatorMode,
+      isManicMode,
+      isEarlyShieldActive,
       disrespectLabel,
       altHoverUci,
       entropy,

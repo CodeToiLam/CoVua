@@ -82,7 +82,7 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
             <Terminal className="w-5 h-5 text-[#C89B54] shrink-0" />
             <div className="min-w-0">
               <h2 className="font-display text-xl font-bold text-[#F6F2EA] truncate">
-                Bộ Mã Nâng Cấp Local v3.4 (Chuột Quán Tính + Retry/Premove + Chat Người Thật + Icon)
+                Bộ Mã Nâng Cấp Local v3.8 (Bullet 1p 1 Nước · Chống Đọc Nhầm Quân · Khiên ≤15)
               </h2>
               <p className="text-xs text-[#A39E93] mt-0.5 truncate">
                 Cấu hình sẵn cho stockfish-windows-x86-64-universal.exe · UofTCSSLab__Maia3-23M · Chế độ {humiliationLevel.toUpperCase()}

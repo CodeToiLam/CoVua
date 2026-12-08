@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { MoveClassification, PositionAnalysis } from '../engine/chessCore';
 import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
-import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock } from 'lucide-react';
+import { BulletTelemetrySnapshot } from '../engine/bulletPredictor';
+import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap } from 'lucide-react';
 
 export interface ChatEntry {
   id: string;
@@ -36,12 +37,16 @@ interface HumiliationPanelProps {
   isBotTypingChat: boolean;
   isBotThinking: boolean;
   thinkingLabel: string;
+  activeOpeningLine?: string | null;
   lastDecisionMeta: {
     pacingTagVi: string;
     delayFactors: string[];
     isBlunderDoubleTake: boolean;
     isPredatorMode: boolean;
+    isManicMode?: boolean;
+    isEarlyShieldActive?: boolean;
     disrespectLabel: string | null;
+    openingLineVi?: string | null;
   } | null;
   analysis: PositionAnalysis | null;
   moveHistory: MoveRecord[];
@@ -49,6 +54,8 @@ interface HumiliationPanelProps {
   audit: HumanLikenessAudit;
   showHints: boolean;
   onToggleHints: () => void;
+  timeControlMins?: number;
+  bulletTelemetry?: BulletTelemetrySnapshot | null;
 }
 
 export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
@@ -63,6 +70,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
   isBotTypingChat,
   isBotThinking,
   thinkingLabel,
+  activeOpeningLine,
   lastDecisionMeta,
   analysis,
   moveHistory,
@@ -70,6 +78,8 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
   audit,
   showHints,
   onToggleHints,
+  timeControlMins = 5,
+  bulletTelemetry,
 }) => {
   const [activeTab, setActiveTab] = useState<'humiliate' | 'analysis' | 'mimicry'>('humiliate');
 
@@ -199,24 +209,88 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
               ))}
             </div>
 
-            {/* Live Predator / Emotion readout */}
+            {/* Live Predator / Emotion / Opening readout */}
             <div className="text-xs text-[#A39E93] flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="text-[#EDEAE4] font-medium">{emotion.moodLabelVi}</span>
               <span aria-hidden="true">·</span>
               <span>Hưng phấn {Math.round(emotion.smugness)}%</span>
+              {activeOpeningLine && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#E6C384] font-medium" data-testid="arena-opening-indicator">
+                    📖 {activeOpeningLine}
+                  </span>
+                </>
+              )}
+              {lastDecisionMeta?.isManicMode &&
+                (!lastDecisionMeta?.disrespectLabel || lastDecisionMeta.disrespectLabel === activeOpeningLine) && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#FCA5A5] font-medium">Cuồng sát</span>
+                  </>
+                )}
+              {lastDecisionMeta?.isEarlyShieldActive && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#6EE7B7] font-medium" data-testid="arena-shield-indicator">
+                    Khiên ≤15 nước
+                  </span>
+                </>
+              )}
               {lastDecisionMeta?.isBlunderDoubleTake && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#F59E0B] font-medium">Blunder Double-Take</span>
                 </>
               )}
-              {lastDecisionMeta?.disrespectLabel && (
+              {lastDecisionMeta?.disrespectLabel && lastDecisionMeta.disrespectLabel !== activeOpeningLine && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#FCA5A5] font-medium">{lastDecisionMeta.disrespectLabel}</span>
                 </>
               )}
             </div>
+
+            {timeControlMins <= 1 && bulletTelemetry && (
+              <div
+                data-testid="arena-bullet-chain"
+                className="rounded-lg bg-[#161026] border border-[#A855F7]/35 px-2.5 py-2 flex flex-col gap-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-[#E9D5FF] inline-flex items-center gap-1">
+                    <Zap className="w-3 h-3 text-[#C084FC] shrink-0" />
+                    <span>Bullet 1p · Dự đoán {bulletTelemetry.steps.length || 1} nước</span>
+                  </span>
+                  <span className="font-mono-num text-[10px] text-[#C4B5FD]">
+                    Khớp {bulletTelemetry.hits} · Đổi {bulletTelemetry.replans} · Ẩn bot {bulletTelemetry.stealthScore}%
+                  </span>
+                </div>
+                {bulletTelemetry.steps.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono-num">
+                    {bulletTelemetry.steps.map((st, idx) => {
+                      const isDone = idx < bulletTelemetry.cursor;
+                      const isNext = idx === bulletTelemetry.cursor;
+                      return (
+                        <span
+                          key={`${bulletTelemetry.batchId}-${st.stepIndex}`}
+                          className={`px-1.5 py-0.5 rounded border ${
+                            isNext
+                              ? 'bg-[#3B1764] border-[#C084FC]/70 text-[#FAF5FF] font-bold'
+                              : isDone
+                                ? 'bg-[#0F1B1A] border-[#10B981]/35 text-[#6EE7B7] line-through opacity-75'
+                                : 'bg-[#0E111B] border-[#EDEAE4]/10 text-[#A39E93]'
+                          }`}
+                        >
+                          {st.stepIndex}.{st.expectedOppSan}→{st.myPremoveSan}
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-[#C4B5FD]/80 truncate">{bulletTelemetry.lastEventVi}</div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Chat Feed */}

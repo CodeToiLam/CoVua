@@ -1,24 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-human_logic.py (v3.1 — Next-Gen Cognitive Human Delay + Ruthless Humiliate Chat)
+human_logic.py (v3.8 — Bullet 1p Single-Move Safe Predictor + Zero-Desync Board Conservation + Shield15)
 Tuong thich 100% voi chess_assistant.py + stockfish-windows-x86-64-universal + UofTCSSLab__Maia3-23M.
 
-Cac nang cap cot loi (v3.1):
-  1. Cognitive Delay v3.1 (Giong nguoi that hon gap nhieu lan):
-     - Out-of-Book Cognitive Cliff: Nuoc dau tien khi doi thu tach khoi sach khai cuoc (nuoc 4..10)
-       tu dong khang lai 1.45s - 3.4s doc lai ban co thay vi di nhanh deu.
-     - Attention Drift / Wake-Up Latency: Khi doi thu ngam lau (>= 11s) moi di, nguoi that hay
-       mat tap trung tam thoi -> cong them do tre tinh tao 0.38s - 1.15s.
-     - Opponent Tempo Entrainment (Hieu ung tac ke hoa): Doi thu blitz nhanh (< 1.3s) -> nhip nhanh hon ~12%;
-       doi thu danh cham (> 6s) -> nhip tram tinh hon ~10%.
-     - Move-Geometry & Safety Cost: Nuoc truot xa (>= 5 o), di lui, chong chieu nhieu nhanh,
-       hoac kiem tra tranh hoa Pat (Stalemate check) khi thang dam.
-     - Emotion-Coupled Timing (Tilt blitz / Smug swagger) + Candidate Comparison Hover (#2 alt move).
-  2. HumiliationStyleEngine: Chuyen sang Predator Mode khi doi thu sai (?, ??, bo lo Mate, treo quan).
-  3. TauntGenerator v3.1: Ho tro 2 ngon ngu (Gen-Z EN / Ca khia VN / Mix), them ngu canh
-     OPP_SLOW_BLUNDER (ngam lau van blunder), MISSED_MATE, KING_HUNT, OPENING_SUS, va
-     tin nhan 2 nhip tu nhien (VD: "wait..." -> "nah bro aint no way you hung the queen").
-  4. AntiDetectionGuard: Chong chuoi Top-1 ACPL = 0.00 bat thuong + xoa sach cot gai histogram.
+Cac nang cap cot loi (v3.8):
+  1. Bullet 1p Single-Move Safe Predictor (Du doan chuan 1 nuoc trong RAM + Tu can bang chong lo bot):
+     - Giam do sau du doan xuong dung 1 cap nuoc (2 ply) trong RAM, KHONG dat premove do ao len web
+       khi doi thu chua di de tranh nhieu Camera/Vision va tranh sai ban co noi bo khi dich di lech.
+     - Khop du doan (HIT): phan xa tuc thi theo nhip Bullet tu can bang (gioi han 2-3 nuoc sieu nhanh
+       lien tiep roi chen nhip kiem tra mat 0.35-0.75s, giu ti le instant <= 58%).
+     - Sai du doan (MISS): huy sach du doan cu, danh nuoc toi uu theo the co thuc, khong lech ban co.
+  2. Khien Chuan Xac 15 Nuoc Dau (Early-Game 15-Move Precision Shield):
+     - Trong 15 nuoc dau (fullmove <= 15), siet chat tran cp_loss <= 0.24 pawn (0.18 khi trung phat blunder),
+       loc bo nuoc treo quan/mat the, tat random inaccuracy va giam nhiet do softmax, giu nguyen
+       phong cach dien cuong + cac nuoc thi quan dung chuan.
+  3. Bo Khai Cuoc Co Dinh (Deterministic Repertoire toi nuoc 12):
+     - Cam Trang: Vienna Gambit (Chu dao ~82%) + Evans Gambit (Loi phu ~18%) + Ung bien co dinh.
+     - Cam Den: 3 tru cot Sicilian Dragon + Benko Gambit + Marshall Attack + Ung bien co dinh.
+  4. Manic Berserker Engine + Cognitive Delay v3.4 + TauntGenerator v3.4 (song ngu EN/VI).
 """
 
 import math
@@ -74,11 +73,199 @@ class BotPersona:
 
 
 _ARCHETYPES = (
-    ("Predator",   "Sát thủ tàn nhẫn",  0.88, +0.04, +0.18, -0.05, 1.35, 0.030, 86.0),
-    ("Tactical",   "Cáo già bẫy rập",   0.98,  0.00, +0.15, +0.05, 1.20, 0.038, 74.0),
-    ("Strangler",  "Siết cổ lạnh lùng", 1.08, -0.04, +0.04, +0.15, 1.05, 0.048, 66.0),
-    ("Street",     "Tay cờ ngổ ngáo",   0.84, +0.06, +0.20, -0.08, 1.45, 0.035, 92.0),
+    ("Berserker", "Cuồng sát điên cuồng",    0.79, +0.07, +0.48, -0.18, 1.65, 0.022, 96.0),
+    ("Predator",  "Sát thủ Vienna & Evans",  0.84, +0.05, +0.36, -0.12, 1.50, 0.026, 90.0),
+    ("Tactical",  "Cáo điên thí quân",       0.92, +0.03, +0.34, -0.06, 1.38, 0.032, 82.0),
+    ("Street",    "Kỳ thủ bão táp",          0.81, +0.08, +0.42, -0.15, 1.58, 0.028, 94.0),
 )
+
+# AUTO-GENERATED DETERMINISTIC OPENING REPERTOIRE (synced from src/engine/openingRepertoire.ts)
+# BEGIN_OPENING_REPERTOIRE_BOOK
+OPENING_REPERTOIRE_BOOK: dict[str, list[tuple[str, float]]] = {
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w": [("e2e4", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.82), ("g1f3", 0.18)],
+    "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkb1r/pppp1ppp/5n2/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("e4e5", 1)],
+    "rnb1kb1r/ppppqppp/5n2/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("d1e2", 1)],
+    "rnbqkbnr/pppp1ppp/8/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 0.78), ("d2d4", 0.22)],
+    "rnbqkb1r/ppp2ppp/5n2/3pp3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+    "rnbqkb1r/ppp2ppp/8/3pP3/4n3/2N5/PPPP2PP/R1BQKBNR w": [("d1f3", 0.72), ("g1f3", 0.28)],
+    "r1bqkb1r/ppp2ppp/2n5/3pP3/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("f1b5", 1)],
+    "rnbqkb1r/ppp3pp/8/3pPp2/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("d2d3", 1)],
+    "rnbqk2r/ppp1bppp/8/3pP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+    "rnbqk2r/ppp2ppp/8/2bpP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+    "rn1qkb1r/ppp2ppp/8/3pP3/4n1b1/2N2N2/PPPP2PP/R1BQKB1R w": [("d1e2", 1)],
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+    "r1bqkb1r/pppp1ppp/5n2/4n3/4P3/2N5/PPPP2PP/R1BQKBNR w": [("d2d4", 1)],
+    "rnbqk2r/pppp1ppp/5n2/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+    "rnbqkb1r/ppp2ppp/3p1n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.86), ("f1c4", 0.14)],
+    "r1bqkbnr/pppp1ppp/2n5/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "r1bqkbnr/pppp1p1p/2n5/6p1/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 0.68), ("h2h4", 0.32)],
+    "r1bqkbnr/pppp1p1p/2n5/8/2B1Ppp1/2N2N2/PPPP2PP/R1BQK2R w": [("e1g1", 1)],
+    "r1bqk1nr/pppp1pbp/2n5/6p1/2B1Pp2/2N2N2/PPPP2PP/R1BQK2R w": [("d2d4", 1)],
+    "r1bqkbnr/ppp2ppp/2np4/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+    "r1bqk1nr/ppppbppp/2n5/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "r1bqkbnr/ppp2ppp/2np4/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("d1g4", 1)],
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("f2f4", 0.78), ("d2d3", 0.22)],
+    "rnbqk1nr/pppp1ppp/8/2b1p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqk1nr/ppp2ppp/3p4/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "rnbqk1nr/pppp1ppp/8/2b5/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqk1nr/pppp1ppp/8/4p3/1b2P3/2N5/PPPP1PPP/R1BQKBNR w": [("d1g4", 0.85), ("f2f4", 0.15)],
+    "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("f1c4", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("b2b4", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/4p3/1bB1P3/5N2/P1PP1PPP/RNBQK2R w": [("c2c3", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/b3p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/b7/2BpP3/2P2N2/P4PPP/RNBQK2R w": [("e1g1", 1)],
+    "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+    "r1bqk1nr/ppppbppp/2n5/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+    "r1bqk1nr/pppp1ppp/2nb4/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+    "r1bqk1nr/pppp1ppp/1bn5/4p3/1PB1P3/5N2/P1PP1PPP/RNBQK2R w": [("a2a4", 0.8), ("b4b5", 0.2)],
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("f3g5", 1)],
+    "r1bqkb1r/ppp2ppp/2n2n2/3pp1N1/2B1P3/8/PPPP1PPP/RNBQK2R w": [("e4d5", 1)],
+    "r1bqkb1r/ppp2ppp/2n5/3np1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("g5f7", 1)],
+    "r1bqkb1r/ppp2ppp/5n2/n2Pp1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("c4b5", 1)],
+    "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("b1c3", 0.85), ("f3e5", 0.15)],
+    "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("d2d4", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkbnr/pp2pppp/3p4/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkbnr/pp1ppp1p/6p1/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+    "r1bqkbnr/pp1ppp1p/2n3p1/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+    "r1bqk1nr/pp1pppbp/2n3p1/2p5/4PP2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1b5", 0.72), ("f1c4", 0.28)],
+    "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("f2f3", 1)],
+    "rnbqkbnr/pp2pppp/2p5/8/3Pp3/5P2/PPP3PP/RNBQKBNR w": [("f3e4", 1)],
+    "rnbqkbnr/pp3ppp/2p1p3/3p4/3PP3/5P2/PPP3PP/RNBQKBNR w": [("b1c3", 1)],
+    "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+    "rnbqkb1r/ppp2ppp/4pn2/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 0.78), ("c1g5", 0.22)],
+    "rnbqkb1r/pppn1ppp/4p3/3pP3/3P4/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqk1nr/ppp2ppp/4p3/3p4/1b1PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 1)],
+    "rnbqkbnr/ppp2ppp/4p3/8/3Pp3/2N5/PPP2PPP/R1BQKBNR w": [("c3e4", 1)],
+    "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4d5", 1)],
+    "rnb1kbnr/ppp1pppp/8/3q4/8/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
+    "rnbqkb1r/ppp1pppp/5n2/3P4/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.85), ("c2c4", 0.15)],
+    "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqkb1r/ppp1pppp/3p1n2/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+    "rnbqkb1r/ppp1pp1p/3p1np1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkbnr/pppppp1p/6p1/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqk1nr/ppppppbp/6p1/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+    "rnbqk1nr/ppp1ppbp/3p2p1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4e5", 1)],
+    "rnbqkb1r/pppppppp/8/3nP3/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqkb1r/ppp1pppp/3p4/3nP3/3P4/8/PPP2PPP/RNBQKBNR w": [("c2c4", 1)],
+    "rnbqkb1r/ppp1pppp/1n1p4/4P3/2PP4/8/PP3PPP/RNBQKBNR w": [("f2f4", 1)],
+    "rnbqkbnr/p1pppppp/1p6/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+    "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b": [("c7c5", 0.62), ("e7e5", 0.38)],
+    "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("d7d6", 1)],
+    "rnbqkbnr/pp2pppp/3p4/2p5/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("c5d4", 1)],
+    "rnbqkbnr/pp2pppp/3p4/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
+    "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b": [("g7g6", 1)],
+    "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N1B3/PPP2PPP/R2QKB1R b": [("f8g7", 1)],
+    "rnbqk2r/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b": [("e8g8", 1)],
+    "rnbq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R b": [("b8c6", 1)],
+    "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/2KR1B1R b": [("d6d5", 0.9), ("c6d4", 0.1)],
+    "r1bq1rk1/pp2ppbp/2np1np1/8/2BNP3/2N1BP2/PPPQ2PP/R3K2R b": [("c8d7", 0.78), ("c6d4", 0.22)],
+    "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N5/PPP1BPPP/R1BQK2R b": [("f8g7", 1)],
+    "rnbqkb1r/pp2pp1p/3p1np1/8/2BNP3/2N5/PPP2PPP/R1BQK2R b": [("f8g7", 1)],
+    "rnbqkb1r/pp2pp1p/3p1np1/8/3NPP2/2N5/PPP3PP/R1BQKB1R b": [("f8g7", 0.85), ("b8c6", 0.15)],
+    "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N3P1/PPP2P1P/R1BQKB1R b": [("f8g7", 1)],
+    "rnbqkbnr/pp2pppp/3p4/1Bp5/4P3/5N2/PPPP1PPP/RNBQK2R b": [("c8d7", 1)],
+    "rnbqkbnr/pp2pppp/3p4/2p5/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("b8c6", 1)],
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("g7g6", 1)],
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N3P1/PPPP1P1P/R1BQKBNR b": [("g7g6", 1)],
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g7g6", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/4P3/2P5/PP1P1PPP/RNBQKBNR b": [("g8f6", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2p1P3/8/2P5/PP1P1PPP/RNBQKBNR b": [("f6d5", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/4PP2/8/PPPP2PP/RNBQKBNR b": [("d7d5", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("e7e6", 1)],
+    "rnbqkbnr/pp1ppppp/8/2p5/3PP3/8/PPP2PPP/RNBQKBNR b": [("c5d4", 1)],
+    "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b": [("d4c3", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("b8c6", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("a7a6", 1)],
+    "r1bqkbnr/1ppp1ppp/p1n5/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+    "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1 b": [("f8e7", 1)],
+    "r1bqk2r/1pppbppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQR1K1 b": [("b7b5", 1)],
+    "r1bqk2r/2ppbppp/p1n2n2/1p2p3/4P3/1B3N2/PPPP1PPP/RNBQR1K1 b": [("e8g8", 1)],
+    "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("d7d5", 1)],
+    "r1bq1rk1/2p1bppp/p1n2n2/1p1Pp3/8/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("f6d5", 1)],
+    "r1bq1rk1/2p1bppp/p1n5/1p1nN3/8/1BP5/PP1P1PPP/RNBQR1K1 b": [("c6e5", 1)],
+    "r1bq1rk1/2p1bppp/p7/1p1nR3/8/1BP5/PP1P1PPP/RNBQ2K1 b": [("c7c6", 1)],
+    "r1bq1rk1/4bppp/p1p5/1p1nR3/3P4/1BP5/PP3PPP/RNBQ2K1 b": [("e7d6", 1)],
+    "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/P3P3/1B3N2/1PPP1PPP/RNBQR1K1 b": [("c8b7", 1)],
+    "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1B3N1P/PPPP1PP1/RNBQR1K1 b": [("c8b7", 1)],
+    "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/3PP3/1B3N2/PPP2PPP/RNBQR1K1 b": [("d7d6", 1)],
+    "r1bqkbnr/1ppp1ppp/p1B5/4p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("d7c6", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+    "r1bqkb1r/pppp1ppp/2n2n2/4p1N1/2B1P3/8/PPPP1PPP/RNBQK2R b": [("d7d5", 1)],
+    "r1bqkb1r/ppp2ppp/2n2n2/3Pp1N1/2B5/8/PPPP1PPP/RNBQK2R b": [("c6a5", 0.78), ("b7b5", 0.22)],
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R b": [("f6e4", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("e5d4", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
+    "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g8f6", 1)],
+    "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/2N2N2/PPPP1PPP/R1BQK2R b": [("c6d4", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("g8f6", 1)],
+    "rnbqkb1r/pppp1ppp/5n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("d7d5", 1)],
+    "rnbqkb1r/ppp2ppp/5n2/3pP3/4P3/2N5/PPPP2PP/R1BQKBNR b": [("f6e4", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("g8f6", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/4PP2/8/PPPP2PP/RNBQKBNR b": [("e5f4", 1)],
+    "rnbqkbnr/pppp1ppp/8/8/4Pp2/5N2/PPPP2PP/RNBQKB1R b": [("g7g5", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b": [("e5d4", 1)],
+    "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b": [("g8f6", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b": [("c7c5", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2pP4/2P5/8/PP2PPPP/RNBQKBNR b": [("b7b5", 1)],
+    "rnbqkb1r/p2ppppp/5n2/1PpP4/8/8/PP2PPPP/RNBQKBNR b": [("a7a6", 1)],
+    "rnbqkb1r/3ppppp/P4n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("g7g6", 0.65), ("c8a6", 0.35)],
+    "rnbqkb1r/3ppp1p/P4np1/2pP4/8/2N5/PP2PPPP/R1BQKBNR b": [("c8a6", 1)],
+    "rnbqkb1r/3ppppp/pP3n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("d7d6", 0.65), ("d8b6", 0.35)],
+    "rnbqkb1r/3ppppp/p4n2/1PpP4/8/4P3/PP3PPP/RNBQKBNR b": [("g7g6", 1)],
+    "rnbqkb1r/3ppppp/p4n2/1PpP4/8/5P2/PP2P1PP/RNBQKBNR b": [("e7e6", 1)],
+    "rnbqkb1r/3ppppp/p4n2/1PpP4/8/2N5/PP2PPPP/R1BQKBNR b": [("a6b5", 1)],
+    "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/5N2/PP2PPPP/RNBQKB1R b": [("g7g6", 0.78), ("b5c4", 0.22)],
+    "rnbqkb1r/p2ppppp/5n2/1ppP4/P1P5/8/1P2PPPP/RNBQKBNR b": [("b5b4", 1)],
+    "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/8/PPQ1PPPP/RNB1KBNR b": [("b5c4", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/5N2/PP2PPPP/RNBQKB1R b": [("c5d4", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/8/2PN4/8/PP2PPPP/RNBQKB1R b": [("e7e5", 0.8), ("g7g6", 0.2)],
+    "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/4P3/PP3PPP/RNBQKBNR b": [("c5d4", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2P5/2P5/8/PP2PPPP/RNBQKBNR b": [("e7e6", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/3P1B2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/4P3/PPP2PPP/RN1QKBNR b": [("d8b6", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/2P5/PP2PPPP/RN1QKBNR b": [("d8b6", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2pP4/5B2/8/PPP1PPPP/RN1QKBNR b": [("d8b6", 1)],
+    "rnbqkb1r/pppppppp/5n2/6B1/3P4/8/PPP1PPPP/RN1QKBNR b": [("f6e4", 1)],
+    "rnbqkb1r/pppppppp/8/8/3PnB2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/3P4/2N5/PPP1PPPP/R1BQKBNR b": [("d7d5", 1)],
+    "rnbqkb1r/ppp1pppp/5n2/3p4/3P1B2/2N5/PPP1PPPP/R2QKBNR b": [("c7c5", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/3P4/5N2/PPP1PPPP/RNBQKB1R b": [("c7c5", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2pP4/8/5N2/PPP1PPPP/RNBQKB1R b": [("b7b5", 1)],
+    "rnbqkb1r/pp1ppppp/5n2/2p5/3P4/4PN2/PPP2PPP/RNBQKB1R b": [("g7g6", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/3P4/4P3/PPP2PPP/RNBQKBNR b": [("c7c5", 1)],
+    "rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b": [("e7e5", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/2P5/2N5/PP1PPPPP/R1BQKBNR b": [("g8f6", 1)],
+    "rnbqkb1r/pppp1ppp/5n2/4p3/2P5/2N3P1/PP1PPP1P/R1BQKBNR b": [("d7d5", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/2P5/6P1/PP1PPP1P/RNBQKBNR b": [("g8f6", 1)],
+    "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b": [("g8f6", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/2P5/5N2/PP1PPPPP/RNBQKB1R b": [("c7c5", 1)],
+    "rnbqkb1r/pppppppp/5n2/8/8/5NP1/PPPPPP1P/RNBQKB1R b": [("d7d5", 1)],
+    "rnbqkbnr/pppppppp/8/8/5P2/8/PPPPP1PP/RNBQKBNR b": [("e7e5", 1)],
+    "rnbqkbnr/pppp1ppp/8/4P3/8/8/PPPPP1PP/RNBQKBNR b": [("d7d6", 1)],
+    "rnbqkbnr/ppp2ppp/3P4/8/8/8/PPPPP1PP/RNBQKBNR b": [("f8d6", 1)],
+    "rnbqkbnr/pppppppp/8/8/8/1P6/P1PPPPPP/RNBQKBNR b": [("e7e5", 1)],
+    "rnbqkbnr/pppp1ppp/8/4p3/8/1P6/PBPPPPPP/RN1QKBNR b": [("b8c6", 1)],
+    "rnbqkbnr/pppppppp/8/8/8/6P1/PPPPPP1P/RNBQKBNR b": [("d7d5", 1)],
+    "rnbqkbnr/ppp1pppp/8/3p4/8/6P1/PPPPPPBP/RNBQK1NR b": [("e7e5", 1)],
+    "rnbqkbnr/pppppppp/8/8/8/2N5/PPPPPPPP/R1BQKBNR b": [("d7d5", 1)],
+}
+# END_OPENING_REPERTOIRE_BOOK
+
+
+EARLY_SHIELD_MAX_MOVE = 15
 
 
 @dataclass
@@ -104,6 +291,8 @@ class HumanDecision:
     delay_breakdown: str = ""
     is_fast_reflex: bool = False
     mouse_urgency: float = 1.15
+    is_manic_mode: bool = False
+    early_shield_active: bool = False
 
 
 class TauntGenerator:
@@ -498,7 +687,13 @@ class TauntGenerator:
 
 
 class HumiliationStyleEngine:
-    """Cham diem do tan nhan (Cruelty Score) cua nuoc di khi doi thu mac sai lam."""
+    """
+    Cham diem phong cach dien cuong (Manic Berserker) + do tan nhan (Predator Cruelty).
+      - Part A (Manic Chaos): Luon bat o moi the co khong thua sau (>= -2.5), uu tien thi quan,
+        lao quan ap sat o Vua dich, bao tot canh (f/g/h hoac a/b), tu choi doi Hau nham chan,
+        va trừng phạt nuoc lui thu dong — nhung luon giu van khoa chong blunder.
+      - Part B (Predator Punishment): Kich hoat cuc manh khi doi thu blunder hoac ta dang ap dao.
+    """
 
     @staticmethod
     def score_cruelty(
@@ -512,17 +707,20 @@ class HumiliationStyleEngine:
         opp_think_s: float | None = None,
         opp_move_sym: str = "",
     ) -> tuple[float, str, str | None]:
+        early_shield = board.fullmove_number <= EARLY_SHIELD_MAX_MOVE
         crushing = (my_eval >= 3.2) or (my_mate is not None and my_mate > 0)
-        if not (opp_blundered or crushing):
-            if board.fullmove_number <= 6 and opp_move_sym in ("?!", "?"):
-                return 0.0, "", "OPENING_SUS"
-            return 0.0, "", None
-
+        predator_active = opp_blundered or crushing
         cp_loss = max(0.0, best_eval - my_eval)
-        if cp_loss > (0.55 if crushing else 0.25) and (my_mate is None or my_mate <= 0):
-            return -1.8, "", None
+        scale = 1.55 if intensity == "humiliate" else (1.15 if intensity == "ruthless" else 0.72)
 
-        scale = 1.45 if intensity == "humiliate" else (1.05 if intensity == "ruthless" else 0.65)
+        # Van khoa chong blunder + Khien chuan xac <= 15 nuoc dau (han che sai lam trong 15 nuoc dau)
+        if early_shield:
+            max_loss = 0.36 if crushing else (0.18 if opp_blundered else 0.24)
+        else:
+            max_loss = 0.65 if crushing else (0.30 if opp_blundered else (0.72 if intensity == "humiliate" else 0.45))
+        if cp_loss > max_loss and (my_mate is None or my_mate <= 0):
+            return (-3.2 if early_shield else -2.1), "", None
+
         us, them = board.turn, not board.turn
         mover = board.piece_at(move.from_square)
         victim = board.piece_at(move.to_square)
@@ -534,12 +732,84 @@ class HumiliationStyleEngine:
         b2.push(move)
 
         if b2.is_checkmate():
-            return 4.5 * scale, "Chiếu hết tàn nhẫn!", "CHECKMATE"
+            return 5.0 * scale, "Chiếu hết cuồng sát!", "CHECKMATE"
+
+        # ------------------------------------------------------------------
+        # PART A: MANIC BERSERKER CHAOS ENGINE (Hoat dong xuyen suot van dau)
+        # ------------------------------------------------------------------
+        if my_eval > -2.5 or (my_mate is not None and my_mate > 0):
+            f1, r1 = chess.square_file(move.from_square), chess.square_rank(move.from_square)
+            f2, r2 = chess.square_file(move.to_square), chess.square_rank(move.to_square)
+            adv = (r2 - r1) if us == chess.WHITE else (r1 - r2)
+            deep_enemy = (r2 >= 4) if us == chess.WHITE else (r2 <= 3)
+
+            # A1. Thi quan kieu Mikhail Tal (speculative / tactical sacrifice van giu eval tot)
+            if mover and mover.piece_type != chess.KING and b2.is_attacked_by(them, move.to_square):
+                m_val = PIECE_VALUES.get(mover.piece_type, 100)
+                v_val = PIECE_VALUES.get(victim.piece_type, 100) if victim else 0
+                sac_cap = 0.34 if early_shield else 0.65
+                if m_val >= 300 and (m_val - v_val) >= 180 and cp_loss <= sac_cap:
+                    bonus += 1.65 * scale
+                    tag = tag or "Thí quân điên cuồng!"
+
+            # A2. Lao quan / tan cong vong Vua doi phuong
+            ek_sq = b2.king(them)
+            if ek_sq is not None and mover:
+                ek_f, ek_r = chess.square_file(ek_sq), chess.square_rank(ek_sq)
+                k_dist_before = max(abs(f1 - ek_f), abs(r1 - ek_r))
+                k_dist_after = max(abs(f2 - ek_f), abs(r2 - ek_r))
+                if mover.piece_type != chess.KING and k_dist_after <= 2 and k_dist_after < k_dist_before:
+                    bonus += 0.78 * scale
+                    tag = tag or "Đổ quân vây Vua"
+                elif mover.piece_type in (chess.QUEEN, chess.ROOK, chess.KNIGHT, chess.BISHOP):
+                    # Dem so o trong vong Vua dich bi quan nay khong che
+                    ring_hits = 0
+                    for sq_a in b2.attacks(move.to_square):
+                        if max(abs(chess.square_file(sq_a) - ek_f), abs(chess.square_rank(sq_a) - ek_r)) <= 1:
+                            ring_hits += 1
+                    if ring_hits >= 2:
+                        bonus += 0.58 * scale
+                        tag = tag or "Khóa họng Vua địch"
+
+            # A3. Bao tot canh (f/g/h hoac a/b pawn storm kieu Vienna/Dragon/Benko)
+            if mover and mover.piece_type == chess.PAWN and adv > 0:
+                if f2 in (0, 1, 5, 6, 7) and board.fullmove_number >= 3:
+                    bonus += (0.58 if deep_enemy else 0.36) * scale
+                    if deep_enemy and not tag:
+                        tag = "Bão tốt xé cánh!"
+
+            # A4. Nuoc chieu / an quan ep buoc & tien cong sau sang san dich
+            if b2.is_check():
+                bonus += 0.72 * scale
+                tag = tag or "Chiếu ép nghẹt thở"
+            elif victim and mover:
+                v_val = PIECE_VALUES.get(victim.piece_type, 100)
+                if not (mover.piece_type == chess.QUEEN and victim.piece_type == chess.QUEEN):
+                    bonus += (0.48 if v_val >= 300 else 0.24) * scale
+            elif mover and mover.piece_type != chess.KING and adv >= 2 and deep_enemy:
+                bonus += 0.34 * scale
+
+            # A5. Phạt nuoc lui thu dong o trung cuoc
+            if mover and mover.piece_type != chess.KING and adv < 0 and (not victim) and (not b2.is_check()) and (not board.is_check()):
+                bonus -= 0.38 * scale
+
+            # A6. Tu choi doi Hau nham chan o trung cuoc can bang/sac net (tru khi dang an Hau free)
+            if intensity != "subtle" and mover and victim and mover.piece_type == chess.QUEEN and victim.piece_type == chess.QUEEN:
+                if -1.2 <= best_eval <= 7.5 and b2.is_attacked_by(them, move.to_square):
+                    bonus -= 0.85 * scale
+
+        # ------------------------------------------------------------------
+        # PART B: PREDATOR PUNISHMENT (Khi doi thu blunder hoac dang ap dao)
+        # ------------------------------------------------------------------
+        if not predator_active:
+            if board.fullmove_number <= 6 and opp_move_sym in ("?!", "?"):
+                return _clamp(bonus, -2.5, 5.5), tag, "OPENING_SUS"
+            return _clamp(bonus, -2.5, 5.5), tag, None
 
         # 1. Calculated Disrespect Underpromotion (Chi dung khi thang tuyet doi >= +6.5 hoac ep Mate)
         if intensity == "humiliate" and move.promotion and move.promotion != chess.QUEEN:
             if my_eval >= 6.5 or (my_mate is not None and my_mate > 0):
-                return 2.6, "Phong cấp thiếu sỉ nhục!", "UNDERPROMOTE"
+                return 2.9, "Phong cấp thiếu sỉ nhục!", "UNDERPROMOTE"
 
         # 2. Fork detection (Bat doi)
         if mover:
@@ -552,7 +822,7 @@ class HumiliationStyleEngine:
                     if tp.piece_type == chess.KING or t_val > m_val or (t_val >= 320 and not b2.is_attacked_by(them, sq_t)):
                         fork_hits += 1
             if fork_hits >= 2:
-                bonus += 1.50 * scale
+                bonus += 1.65 * scale
                 tag = "Trừng phạt bắt đôi"
                 taunt_trigger = "FORK_OR_PIN"
 
@@ -560,36 +830,31 @@ class HumiliationStyleEngine:
         if victim:
             v_val = PIECE_VALUES.get(victim.piece_type, 100)
             if victim.piece_type == chess.QUEEN and cp_loss <= 0.15:
-                bonus += 1.65 * scale
+                bonus += 1.80 * scale
                 tag = "Hốt trọn Hậu miễn phí"
                 taunt_trigger = "HANG_QUEEN"
             elif v_val >= 320 and not b2.is_attacked_by(them, move.to_square):
-                bonus += 1.15 * scale
+                bonus += 1.25 * scale
                 if not tag:
                     tag = "Bắt gọn quân treo"
                     taunt_trigger = "HANG_PIECE"
 
-        # 4. Discovered check / King Hunt / Suffocation (Zugzwang)
+        # 4. Discovered check / King Hunt
         if b2.is_check():
             if move.to_square not in b2.checkers():
-                bonus += 1.55 * scale
-                tag = tag or "Chiếu mở chí mạng"
+                bonus += 1.65 * scale
+                tag = "Chiếu mở chí mạng"
             elif my_eval >= 2.2:
-                bonus += 0.95 * scale
+                bonus += 1.05 * scale
                 tag = tag or "Săn Vua không khoan nhượng"
                 if not taunt_trigger and my_eval >= 3.0:
                     taunt_trigger = "KING_HUNT"
 
-        # 5. Giu Hau de siet co thay vi doi Hau som khi dang ap dao (+3.2 .. +7.5)
-        if intensity != "subtle" and 3.2 <= best_eval <= 7.5 and mover and victim:
-            if mover.piece_type == chess.QUEEN and victim.piece_type == chess.QUEEN:
-                bonus -= 0.50 * scale
-
-        # 6. Siet co (Zugzwang) khi doi thu con <= 5 nuoc hop le
-        if crushing and cp_loss <= 0.22:
+        # 5. Siet co (Zugzwang) khi doi thu con <= 5 nuoc hop le
+        if crushing and cp_loss <= 0.25:
             opp_mob = b2.legal_moves.count()
             if 0 < opp_mob <= 5:
-                bonus += 0.70 * scale
+                bonus += 0.80 * scale
                 tag = tag or "Siết cổ (Zugzwang)"
 
         if opp_move_sym == "✖" and not taunt_trigger:
@@ -601,7 +866,7 @@ class HumiliationStyleEngine:
         elif my_eval >= 5.8 and not taunt_trigger:
             taunt_trigger = "CRUSHING"
 
-        return _clamp(bonus, -2.0, 5.0), tag, taunt_trigger
+        return _clamp(bonus, -2.5, 5.8), tag, taunt_trigger
 
 
 class HumanLogicEngine:
@@ -632,27 +897,27 @@ class HumanLogicEngine:
     def _sample_continuous_persona(self, persona_name: str = None) -> BotPersona:
         if persona_name:
             found = [a for a in _ARCHETYPES if a[0].lower() == persona_name.lower()]
-            arch = found[0] if found else self._rng.choice(_ARCHETYPES)
+            arch = found[0] if found else _ARCHETYPES[0]
         else:
-            arch = self._rng.choice(_ARCHETYPES)
+            arch = self._rng.choices(_ARCHETYPES, weights=[0.42, 0.24, 0.16, 0.18], k=1)[0]
         name, lbl, b_spd, b_tmp, b_atk, b_sol, b_cruel, b_res, b_wpm = arch
-        spd = _soft_bound(b_spd * self._rng.lognormvariate(0.0, 0.16), 0.68, 1.48)
+        spd = _soft_bound(b_spd * self._rng.lognormvariate(0.0, 0.15), 0.64, 1.42)
         return BotPersona(
             name=name,
             label_vi=lbl,
             speed_factor=spd,
-            temp_offset=_clamp(b_tmp + self._rng.gauss(0.0, 0.035), -0.10, 0.12),
-            attack_bias=_clamp(b_atk + self._rng.gauss(0.0, 0.03), -0.12, 0.24),
-            solid_bias=_clamp(b_sol + self._rng.gauss(0.0, 0.03), -0.12, 0.22),
-            cruelty_bias=_clamp(b_cruel + self._rng.gauss(0.0, 0.12), 0.75, 1.65),
-            resign_threshold=_clamp(b_res + self._rng.gauss(0.0, 0.008), 0.020, 0.065),
+            temp_offset=_clamp(b_tmp + self._rng.gauss(0.0, 0.035), -0.08, 0.15),
+            attack_bias=_clamp(b_atk + self._rng.gauss(0.0, 0.04), 0.12, 0.56),
+            solid_bias=_clamp(b_sol + self._rng.gauss(0.0, 0.03), -0.24, 0.14),
+            cruelty_bias=_clamp(b_cruel + self._rng.gauss(0.0, 0.12), 0.95, 1.85),
+            resign_threshold=_clamp(b_res + self._rng.gauss(0.0, 0.006), 0.015, 0.055),
             peak_move=self._rng.uniform(10.5, 19.5),
             peak_width=self._rng.uniform(11.0, 18.0),
             sigma_s2=self._rng.uniform(0.40, 0.62),
             tank_prob=self._rng.uniform(0.16, 0.38),
             ar_momentum=self._rng.uniform(0.06, 0.16),
             fatigue_rate=self._rng.uniform(0.0005, 0.0040),
-            typing_wpm=_clamp(b_wpm + self._rng.gauss(0.0, 9.0), 48.0, 112.0),
+            typing_wpm=_clamp(b_wpm + self._rng.gauss(0.0, 9.0), 54.0, 118.0),
         )
 
     def reset_for_new_game(self, persona_name: str = None):
@@ -758,11 +1023,11 @@ class HumanLogicEngine:
         mouse_urgency = 1.15
         factors = []
 
-        # Out-of-Book Cognitive Cliff (Lan dau tien roi khoi ly thuyet khai cuoc)
+        # Out-of-Book Cognitive Cliff (Lan dau tien roi khoi ly thuyet khai cuoc, toi nuoc 12)
         is_out_of_book_cliff = False
-        if mv_num <= 6 and (is_book_bias or mv_num <= 2):
+        if mv_num <= 12 and (is_book_bias or mv_num <= 2):
             self._was_in_opening_flow = True
-        elif self._was_in_opening_flow and (not self._did_out_of_book_pause) and (4 <= mv_num <= 11) and (not is_book_bias) and (not is_recap) and (not is_castle):
+        elif self._was_in_opening_flow and (not self._did_out_of_book_pause) and (4 <= mv_num <= 14) and (not is_book_bias) and (not is_recap) and (not is_castle):
             self._was_in_opening_flow = False
             self._did_out_of_book_pause = True
             if eff_secs >= 25.0 and n_legal >= 6:
@@ -770,7 +1035,7 @@ class HumanLogicEngine:
 
         # Fast-Path classifiers cho cac nuoc mo dau va nuoc hien nhien!
         is_opening_instant = (mv_num <= 2 and not board.is_check())
-        is_opening_book_fast = (mv_num <= 6 and is_book_bias and not is_surprise and not opp_blundered)
+        is_opening_book_fast = (mv_num <= 12 and is_book_bias and not is_surprise and not opp_blundered)
         is_mate_in_1 = (my_mate is not None and my_mate == 1)
         is_obvious_recap = (is_recap and top1_prob >= 0.58 and not is_surprise and not opp_blundered)
         is_obvious_castle = (is_castle and mv_num <= 10 and not is_surprise and not opp_blundered and not board.is_check())
@@ -977,7 +1242,60 @@ class HumanLogicEngine:
             return None
 
         best_sf_ev = max((v[0] for v in sf_eval_map.values()), default=0.0)
-        book_set = set(book_ucis or [])
+        b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
+        rep_entries = OPENING_REPERTOIRE_BOOK.get(b_key, []) if board.fullmove_number <= 12 else []
+        rep_weight_map = {u: float(w) for u, w in rep_entries}
+        book_set = set(book_ucis or []) | set(rep_weight_map.keys())
+
+        # Deterministic Repertoire Fast-Select (Vienna/Evans cho Trang, Dragon/Benko/Marshall + Fixed Counters cho Den)
+        if rep_entries and board.fullmove_number <= 12 and not opp_blundered:
+            legal_map = {m.uci(): m for m in legal}
+            valid_rep = []
+            for u_rep, w_rep in rep_entries:
+                mv_rep = legal_map.get(u_rep)
+                if mv_rep is None:
+                    continue
+                if u_rep in sf_eval_map:
+                    ev_r, mate_r = sf_eval_map[u_rep]
+                    if (mate_r is not None and mate_r < 0) or (best_sf_ev - ev_r > 1.05):
+                        continue
+                valid_rep.append((mv_rep, float(w_rep)))
+            if valid_rep:
+                w_tot = sum(w for _, w in valid_rep) or 1.0
+                chosen_move = self._rng.choices([m for m, _ in valid_rep], weights=[w / w_tot for _, w in valid_rep], k=1)[0]
+                ch_my_ev, ch_my_mate = sf_eval_map.get(chosen_move.uci(), (best_sf_ev, None))
+                self._total_moves += 1
+                self._top1_streak = 0
+                think_s, pacing_lbl, stime_lbl, is_dbl, brk, fast_ref, m_urg = self._estimate_cognitive_pacing(
+                    board, chosen_move, 0.35, 0.85, secs_left, match_total_secs,
+                    inc_secs=inc_secs, is_book_bias=True, opp_move_prob=opp_move_prob,
+                    opp_think_s=opp_think_s, score_swing=score_swing, opp_blundered=False,
+                    my_eval=ch_my_ev, my_mate=ch_my_mate
+                )
+                return HumanDecision(
+                    move=chosen_move,
+                    chosen_prob=0.85,
+                    entropy=0.35,
+                    think_secs=think_s,
+                    pacing_label=f"{self.persona.label_vi} • {pacing_lbl}",
+                    stime_label=stime_lbl,
+                    persona_name=self.persona.label_vi,
+                    should_resign=False,
+                    can_accept_draw=False,
+                    is_book_bias=True,
+                    predator_active=False,
+                    is_blunder_double_take=is_dbl,
+                    cruelty_tag="Khai cuộc tủ",
+                    emotion_label=emo_lbl,
+                    delay_breakdown=brk,
+                    is_fast_reflex=fast_ref,
+                    mouse_urgency=m_urg,
+                    is_manic_mode=True,
+                    early_shield_active=(board.fullmove_number <= EARLY_SHIELD_MAX_MOVE),
+                )
+
+        early_shield = (board.fullmove_number <= EARLY_SHIELD_MAX_MOVE)
+        early_cap = 0.36 if best_sf_ev >= 3.2 else (0.18 if opp_blundered else 0.24)
         moves_list, raw_vec, adj_vec, meta_list = [], [], [], []
 
         for m in legal:
@@ -986,8 +1304,8 @@ class HumanLogicEngine:
                 continue
             rl = float(maia_logits[u])
             al = rl
-            if u in book_set and board.fullmove_number <= 6 and not opp_blundered:
-                al += 0.45
+            if u in book_set and board.fullmove_number <= 12 and not opp_blundered:
+                al += 0.65 + 0.65 * rep_weight_map.get(u, 0.4)
 
             my_ev, my_mate = sf_eval_map.get(u, (best_sf_ev - 0.40, None))
             cp_loss = max(0.0, best_sf_ev - my_ev)
@@ -999,20 +1317,24 @@ class HumanLogicEngine:
             )
             al += cruel_sc * self.persona.cruelty_bias
 
-            if opp_blundered and u in sf_eval_map:
-                al -= cp_loss * 4.2
+            if early_shield and u in sf_eval_map:
+                al -= cp_loss * 5.2
+                if cp_loss > early_cap and (my_mate is None or my_mate <= 0):
+                    al -= 6.5
+            elif opp_blundered and u in sf_eval_map:
+                al -= cp_loss * 4.4
             elif u in sf_eval_map and cp_loss >= 1.15:
-                al -= (cp_loss - 0.85) * 2.2
+                al -= (cp_loss - 0.85) * 2.4
 
             if my_mate is not None and my_mate > 0:
                 al += 6.5 / max(1, my_mate)
             elif my_mate is not None and my_mate < 0:
-                al -= 7.0
+                al -= (10.5 if early_shield else 7.0)
 
             moves_list.append(m)
             raw_vec.append(rl)
             adj_vec.append(al)
-            meta_list.append((cruel_sc > 0.4, cruel_tag, taunt_trig, cp_loss, my_ev, my_mate))
+            meta_list.append((cruel_sc > 0.45, cruel_tag, taunt_trig, cp_loss, my_ev, my_mate))
 
         if not moves_list:
             return None
@@ -1021,13 +1343,27 @@ class HumanLogicEngine:
         entropy = float(-np.sum(p_raw * np.log(np.clip(p_raw, 1e-9, 1.0))))
         top1_prob = float(np.max(p_raw))
 
-        eff_temp = 0.34 if opp_blundered else _clamp((0.88 if board.fullmove_number <= 8 else 0.72) + self.persona.temp_offset, 0.32, 1.25)
+        base_temp = 0.34 if opp_blundered else _clamp((0.88 if board.fullmove_number <= 8 else 0.74) + self.persona.temp_offset, 0.32, 1.28)
+        eff_temp = _clamp(base_temp * 0.68, 0.24, 0.58) if early_shield else base_temp
         p_adj = self._softmax_np(np.asarray(adj_vec, dtype=np.float64) / eff_temp)
 
-        order = np.argsort(p_adj)[::-1]
+        order = [int(i) for i in np.argsort(p_adj)[::-1]]
+        if early_shield and sf_eval_map:
+            best_idx = min(range(len(moves_list)), key=lambda idx: meta_list[idx][3])
+            shielded_order = [
+                idx for idx in order
+                if idx == best_idx or (
+                    meta_list[idx][3] <= early_cap
+                    and (meta_list[idx][5] is None or meta_list[idx][5] > 0)
+                )
+            ]
+            if shielded_order:
+                order = shielded_order
+
+        pool_sum = sum(float(p_adj[idx]) for idx in order) or 1.0
         nuc_indices, nuc_weights, cum = [], [], 0.0
         for idx in order:
-            pr = float(p_adj[idx])
+            pr = float(p_adj[idx]) / pool_sum
             if nuc_indices and pr < 0.018:
                 break
             nuc_indices.append(int(idx))
@@ -1036,8 +1372,9 @@ class HumanLogicEngine:
             if cum >= top_p:
                 break
 
-        # Anti-Detection Streak Breaker
-        if (not opp_blundered) and self._top1_streak >= 5 and len(nuc_indices) >= 2 and meta_list[nuc_indices[1]][3] <= 0.35 and self._rng.random() < 0.55:
+        # Anti-Detection Streak Breaker (siet chat <= 0.14 pawn trong 15 nuoc dau)
+        streak_cap = 0.14 if early_shield else 0.35
+        if (not opp_blundered) and self._top1_streak >= 5 and len(nuc_indices) >= 2 and meta_list[nuc_indices[1]][3] <= streak_cap and self._rng.random() < 0.55:
             picked_idx = nuc_indices[1]
         else:
             w_sum = sum(nuc_weights) or 1.0
@@ -1057,13 +1394,14 @@ class HumanLogicEngine:
         self._total_moves += 1
         self._top1_streak = (self._top1_streak + 1) if (ch_cp_loss <= 0.05) else 0
 
-        is_bk = (chosen_move.uci() in book_set and board.fullmove_number <= 6)
+        is_bk = (chosen_move.uci() in book_set and board.fullmove_number <= 12)
         think_s, pacing_lbl, stime_lbl, is_dbl, brk, fast_ref, m_urg = self._estimate_cognitive_pacing(
             board, chosen_move, entropy, top1_prob, secs_left, match_total_secs,
             inc_secs=inc_secs, is_book_bias=is_bk, opp_move_prob=opp_move_prob,
             opp_think_s=opp_think_s, score_swing=score_swing, opp_blundered=opp_blundered,
             my_eval=ch_my_ev, my_mate=ch_my_mate
         )
+        final_brk = (f"{brk} + Shield15" if brk else "Shield15") if (early_shield and not is_bk) else brk
 
         taunt_txt, taunt_follow, taunt_typ = self.taunt_gen.maybe_taunt(
             taunt_trig, level, board.fullmove_number,
@@ -1088,9 +1426,11 @@ class HumanLogicEngine:
             taunt_typing_s=taunt_typ,
             emotion_label=emo_lbl,
             alt_hover_move=alt_hover_move if (think_s >= 2.3 and not fast_ref) else None,
-            delay_breakdown=brk,
+            delay_breakdown=final_brk,
             is_fast_reflex=fast_ref,
             mouse_urgency=m_urg,
+            is_manic_mode=(ch_my_ev > -2.5),
+            early_shield_active=early_shield,
         )
 
     @staticmethod
@@ -1147,4 +1487,331 @@ class HumanLogicEngine:
                 return my_reply_move, "UltraLowClockDefended"
 
         return None, ""
+
+
+@dataclass
+class BulletPremoveStep:
+    step_index: int
+    expected_opp_uci: str
+    my_premove_uci: str
+    safety_tag: str
+    is_book_step: bool = False
+
+
+class BulletPredictionPlanner:
+    """
+    He thong Bullet 1 phut (v3.7) — Du doan truoc 4-5 cap nuoc + Huy/du doan lai khi sai
+    + Tu can bang nhip de KHONG lo ro la bot tren Chess.com / Lichess:
+      - Lap 1 loat 4-5 cap nuoc (expected_opp -> my_premove) tu Book + PV Stockfish + loc treo quan.
+      - Khi doi thu di khop (HIT): di truoc nhanh voi bien thien log-normal, gioi han chuoi sieu nhanh
+        toi da 2-3 nuoc lien tiep roi tu chen nhip kiem tra mat (0.36..0.78s), giu ti le instant <= 58%.
+      - Khi doi thu di khac (MISS): huy sach chuoi cu, chen tre giat minh nguoi that (0.40..1.05s)
+        va tinh lai 1 loat 4-5 nuoc moi ngay lap tuc.
+    """
+
+    def __init__(self, seed: int | None = None):
+        self._rng = random.Random(seed)
+        self.batch_id = 0
+        self.my_color: bool | None = None
+        self.steps: list[BulletPremoveStep] = []
+        self.cursor = 0
+        self.hits = 0
+        self.misses = 0
+        self.replans = 0
+        self._fast_streak = 0
+        self._max_fast_streak = 2 if self._rng.random() < 0.62 else 3
+        self._recent_flags: list[str] = []
+
+    def reset(self):
+        self.batch_id = 0
+        self.my_color = None
+        self.steps = []
+        self.cursor = 0
+        self.hits = 0
+        self.misses = 0
+        self.replans = 0
+        self._fast_streak = 0
+        self._max_fast_streak = 2 if self._rng.random() < 0.62 else 3
+        self._recent_flags = []
+
+    def _roll_streak_budget(self):
+        self._max_fast_streak = 2 if self._rng.random() < 0.62 else 3
+
+    def _record_flag(self, flag: str):
+        self._recent_flags.append(flag)
+        if len(self._recent_flags) > 14:
+            self._recent_flags.pop(0)
+
+    @staticmethod
+    def _is_risky_hanging(board_before: chess.Board, move: chess.Move, is_book: bool) -> bool:
+        if is_book:
+            return False
+        if move.promotion:
+            return True
+        mover = board_before.piece_at(move.from_square)
+        victim = board_before.piece_at(move.to_square)
+        m_val = PIECE_VALUES.get(mover.piece_type, 100) if mover else 100
+        v_val = PIECE_VALUES.get(victim.piece_type, 100) if victim else 0
+        if victim and v_val >= m_val - 30:
+            return False
+        b2 = board_before.copy(stack=False)
+        b2.push(move)
+        them = b2.turn
+        us = not them
+        if b2.is_attacked_by(them, move.to_square) and not b2.is_attacked_by(us, move.to_square):
+            return True
+        return False
+
+    def peek_next_step(self) -> BulletPremoveStep | None:
+        if self.cursor >= len(self.steps):
+            return None
+        return self.steps[self.cursor]
+
+    def should_allow_instant_prequeue(self, secs_left: float) -> bool:
+        """Tu can bang: chi dat premove san tren ban co khi chua cham tran chuoi nhanh lien tiep."""
+        if secs_left <= 9.0:
+            return True
+        if self._fast_streak >= self._max_fast_streak:
+            return False
+        if len(self._recent_flags) >= 4:
+            ratio = sum(1 for f in self._recent_flags if f == "fast_pm") / len(self._recent_flags)
+            if ratio > 0.58:
+                return False
+        return True
+
+    def plan_batch(
+        self,
+        board: chess.Board,
+        my_color: bool,
+        pv_moves: list[chess.Move] | None = None,
+        desired_depth: int | None = None,
+        is_replan: bool = False,
+    ) -> list[BulletPremoveStep]:
+        """Du doan chuan dung 1 cap nuoc (2 ply) trong RAM khi dang la luot doi thu."""
+        if board.is_game_over() or board.turn == my_color:
+            return []
+
+        # Giam cung do sau xuong dung 1 nuoc de loai bo hoan toan lech ban co noi bo & nhieu premove
+        depth = 1
+        sim = board.copy(stack=False)
+        pv_list = list(pv_moves or [])
+        pv_idx = 0
+        out_steps: list[BulletPremoveStep] = []
+
+        for s_idx in range(depth):
+            if sim.is_game_over():
+                break
+
+            # 1. Du doan nuoc doi thu (PV -> Opening Book -> Capture/Center)
+            opp_mv = None
+            if pv_idx < len(pv_list) and pv_list[pv_idx] in sim.legal_moves:
+                opp_mv = pv_list[pv_idx]
+                pv_idx += 1
+            else:
+                bkey = sim.board_fen() + (" w" if sim.turn == chess.WHITE else " b")
+                rep_opp = OPENING_REPERTOIRE_BOOK.get(bkey)
+                if rep_opp and sim.fullmove_number <= 10:
+                    try:
+                        cand_o = chess.Move.from_uci(rep_opp[0][0])
+                        if cand_o in sim.legal_moves:
+                            opp_mv = cand_o
+                    except Exception:
+                        pass
+                if opp_mv is None:
+                    opp_mv = self._pick_fast_tactical_move(sim)
+            if opp_mv is None:
+                break
+
+            opp_captured = sim.is_capture(opp_mv)
+            sim.push(opp_mv)
+            if sim.is_game_over():
+                break
+
+            # 2. Chon nuoc dap tra (Opening Book -> PV -> Fast Safe Tactical)
+            my_mv = None
+            is_book = False
+            bkey_my = sim.board_fen() + (" w" if sim.turn == chess.WHITE else " b")
+            rep_my = OPENING_REPERTOIRE_BOOK.get(bkey_my)
+            if rep_my and sim.fullmove_number <= 12:
+                valid_r = []
+                for u_r, w_r in rep_my:
+                    try:
+                        m_r = chess.Move.from_uci(u_r)
+                        if m_r in sim.legal_moves:
+                            valid_r.append((m_r, float(w_r)))
+                    except Exception:
+                        pass
+                if valid_r:
+                    w_tot = sum(w for _, w in valid_r) or 1.0
+                    my_mv = self._rng.choices([m for m, _ in valid_r], weights=[w / w_tot for _, w in valid_r], k=1)[0]
+                    is_book = True
+
+            if my_mv is None and pv_idx < len(pv_list) and pv_list[pv_idx] in sim.legal_moves:
+                my_mv = pv_list[pv_idx]
+                pv_idx += 1
+            elif is_book and pv_idx < len(pv_list) and pv_list[pv_idx] == my_mv:
+                pv_idx += 1
+
+            if my_mv is None:
+                my_mv = self._pick_fast_tactical_move(sim, avoid_hanging=True)
+            if my_mv is None:
+                break
+
+            if self._is_risky_hanging(sim, my_mv, is_book):
+                alt_safe = self._pick_fast_tactical_move(sim, avoid_hanging=True)
+                if alt_safe is not None and not self._is_risky_hanging(sim, alt_safe, False):
+                    my_mv = alt_safe
+                    is_book = False
+                elif out_steps:
+                    break
+
+            tag = (
+                "BOOK_THEORY"
+                if is_book
+                else ("RECAPTURE_ZERO_RISK" if (opp_captured and my_mv.to_square == opp_mv.to_square) else "SAFE_BULLET")
+            )
+            sim.push(my_mv)
+            out_steps.append(
+                BulletPremoveStep(
+                    step_index=s_idx + 1,
+                    expected_opp_uci=opp_mv.uci(),
+                    my_premove_uci=my_mv.uci(),
+                    safety_tag=tag,
+                    is_book_step=is_book,
+                )
+            )
+
+        self.steps = out_steps
+        self.cursor = 0
+        self.my_color = my_color
+        if out_steps:
+            self.batch_id += 1
+            if is_replan:
+                self.replans += 1
+        return out_steps
+
+    def resolve_opponent_move(
+        self,
+        board_after_opp: chess.Board,
+        opp_move: chess.Move | None,
+        secs_left: float,
+    ) -> dict:
+        """Kiem tra nuoc doi thu vua di: HIT (di truoc can bang) hay MISS (huy chuoi + tinh lai)."""
+        if not self.steps or self.cursor >= len(self.steps) or opp_move is None:
+            return {"status": "EMPTY", "move": None, "delay_s": self._rng.uniform(0.28, 0.55), "balance_adjusted": False, "remaining": 0}
+
+        step = self.steps[self.cursor]
+        if opp_move.uci()[:4] != step.expected_opp_uci[:4]:
+            # Sai du doan -> Huy sach chuoi cu + nhip giat minh tu nhien
+            self.misses += 1
+            self._fast_streak = 0
+            self._roll_streak_budget()
+            self.steps = []
+            self.cursor = 0
+            self._record_flag("normal")
+            surprise_s = (
+                self._rng.uniform(0.26, 0.48)
+                if secs_left <= 10.0
+                else self._rng.uniform(0.42, 0.98)
+            )
+            return {
+                "status": "MISS",
+                "move": None,
+                "delay_s": surprise_s,
+                "urgency": 1.60 if secs_left <= 12.0 else 1.32,
+                "balance_adjusted": True,
+                "log_tag": f"Lệch dự đoán ({step.expected_opp_uci} ≠ {opp_move.uci()})",
+                "remaining": 0,
+            }
+
+        try:
+            my_mv = chess.Move.from_uci(step.my_premove_uci)
+        except Exception:
+            my_mv = None
+
+        if my_mv is None or my_mv not in board_after_opp.legal_moves or self._is_risky_hanging(board_after_opp, my_mv, step.is_book_step):
+            self.misses += 1
+            self._fast_streak = 0
+            self.steps = []
+            self.cursor = 0
+            self._record_flag("normal")
+            return {
+                "status": "UNSAFE_CANCEL",
+                "move": None,
+                "delay_s": self._rng.uniform(0.38, 0.78),
+                "urgency": 1.36,
+                "balance_adjusted": True,
+                "log_tag": "Hủy premove không an toàn",
+                "remaining": 0,
+            }
+
+        # HIT! Ap dung Tu Can Bang chong lo bot (Anti-Detection Self-Balancing)
+        self.hits += 1
+        self.cursor += 1
+        remaining = max(0, len(self.steps) - self.cursor)
+        ratio = (sum(1 for f in self._recent_flags if f == "fast_pm") / len(self._recent_flags)) if len(self._recent_flags) >= 4 else 0.0
+        needs_balance_beat = secs_left > 9.0 and (self._fast_streak >= self._max_fast_streak or (ratio > 0.58 and self._rng.random() < 0.72))
+
+        if needs_balance_beat:
+            self._fast_streak = 0
+            self._roll_streak_budget()
+            self._record_flag("balanced_pm")
+            delay_s = self._rng.uniform(0.32, 0.58) if secs_left <= 20.0 else self._rng.uniform(0.38, 0.78)
+            return {
+                "status": "HIT",
+                "move": my_mv,
+                "delay_s": delay_s,
+                "urgency": self._rng.uniform(1.30, 1.54),
+                "balance_adjusted": True,
+                "log_tag": f"Khớp #{step.step_index} + Cân bằng chống lộ bot",
+                "remaining": remaining,
+            }
+
+        self._fast_streak += 1
+        self._record_flag("fast_pm")
+        if secs_left <= 10.0:
+            delay_s = _clamp(0.11 * math.exp(self._rng.gauss(0.0, 0.25)), 0.08, 0.24)
+            urg = self._rng.uniform(1.72, 1.86)
+        else:
+            delay_s = _clamp(0.17 * math.exp(self._rng.gauss(0.0, 0.28)), 0.11, 0.34)
+            urg = self._rng.uniform(1.52, 1.76)
+
+        return {
+            "status": "HIT",
+            "move": my_mv,
+            "delay_s": delay_s,
+            "urgency": urg,
+            "balance_adjusted": False,
+            "log_tag": f"Khớp dự đoán #{step.step_index}/{len(self.steps)}",
+            "remaining": remaining,
+        }
+
+    def _pick_fast_tactical_move(self, board: chess.Board, avoid_hanging: bool = False) -> chess.Move | None:
+        legal = list(board.legal_moves)
+        if not legal:
+            return None
+        best_mv = legal[0]
+        best_sc = -1e9
+        for m in legal:
+            sc = 0.0
+            if avoid_hanging and self._is_risky_hanging(board, m, False):
+                sc -= 6.0
+            if board.is_capture(m):
+                vic = board.piece_at(m.to_square)
+                mov = board.piece_at(m.from_square)
+                v_v = PIECE_VALUES.get(vic.piece_type, 100) if vic else 100
+                m_v = PIECE_VALUES.get(mov.piece_type, 100) if mov else 100
+                sc += 1.2 + (v_v - m_v * 0.4) / 300.0
+            if board.gives_check(m):
+                sc += 0.85
+            if board.is_castling(m):
+                sc += 0.95
+            f2, r2 = chess.square_file(m.to_square), chess.square_rank(m.to_square)
+            if f2 in (2, 3, 4, 5) and r2 in (2, 3, 4, 5):
+                sc += 0.35
+            if sc > best_sc:
+                best_sc = sc
+                best_mv = m
+        return best_mv
+
 

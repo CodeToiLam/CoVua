@@ -14,7 +14,8 @@ import {
   HumiliationLevel,
   HumiliationTaunt,
 } from './engine/humiliationEngine';
-import { HumanMimicrySession, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
+import { EARLY_PRECISION_SHIELD_MAX_MOVE, HumanMimicrySession, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
+import { BulletPredictionEngine, BulletTelemetrySnapshot } from './engine/bulletPredictor';
 import { TitleScreen, WorkspaceMode } from './components/TitleScreen';
 import { BoardArrow, ChessBoardView } from './components/ChessBoardView';
 import { ChatEntry, HumiliationPanel, MoveRecord } from './components/HumiliationPanel';
@@ -104,24 +105,28 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess v3.4 sẵn sàng (Chuột Quán Tính + Retry Click-Click + Premove ≤10s + Chat Nhịp Người Thật).',
+    '[SYSTEM] Phantom Chess v3.8 sẵn sàng (Bullet 1p Dự đoán chuẩn 1 nước · Chống đọc nhầm quân · Khiên ≤15 nước).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
 
-  const [selectedArchetype, setSelectedArchetype] = useState<string>('shark');
+  const [selectedArchetype, setSelectedArchetype] = useState<string>('berserker');
   const [humiliationLevel, setHumiliationLevel] = useState<HumiliationLevel>('humiliate');
   const [botElo, setBotElo] = useState<number>(2150);
   const [playerColor, setPlayerColor] = useState<Color>('w');
   const [orientation, setOrientation] = useState<Color>('w');
 
   const chessRef = useRef<Chess>(new Chess());
-  const mimicryRef = useRef<HumanMimicrySession>(new HumanMimicrySession('shark', 2150));
-  const assistantMimicryRef = useRef<HumanMimicrySession>(new HumanMimicrySession('fox', 2300));
+  const mimicryRef = useRef<HumanMimicrySession>(new HumanMimicrySession('berserker', 2150));
+  const assistantMimicryRef = useRef<HumanMimicrySession>(new HumanMimicrySession('berserker', 2300));
+  const botBulletRef = useRef<BulletPredictionEngine>(new BulletPredictionEngine());
+  const assistantBulletRef = useRef<BulletPredictionEngine>(new BulletPredictionEngine());
+  const lastOppMoveUciRef = useRef<string | null>(null);
   const timersRef = useRef<number[]>([]);
   const rafRef = useRef<number | null>(null);
   const lastCursorPosRef = useRef<{ x: number; y: number }>({ x: 400, y: 400 });
   const lastCursorVelRef = useRef<{ vx: number; vy: number; ts: number }>({ vx: 0, vy: 0, ts: 0 });
   const autoClickBusyRef = useRef<boolean>(false);
+  const autoClickEnabledRef = useRef<boolean>(autoClickEnabled);
   const turnTokenRef = useRef<number>(0);
   const playerTurnStartRef = useRef<number>(Date.now());
 
@@ -151,13 +156,18 @@ export default function App() {
   const [isBotTypingChat, setIsBotTypingChat] = useState<boolean>(false);
   const [queuedPremove, setQueuedPremove] = useState<SafePremoveResult | null>(null);
   const queuedPremoveRef = useRef<SafePremoveResult | null>(null);
+  const [bulletTelemetry, setBulletTelemetry] = useState<BulletTelemetrySnapshot | null>(null);
   const [thinkingLabel, setThinkingLabel] = useState<string>('Sẵn sàng đối đầu');
+  const [activeOpeningLine, setActiveOpeningLine] = useState<string | null>(null);
   const [lastDecisionMeta, setLastDecisionMeta] = useState<{
     pacingTagVi: string;
     delayFactors: string[];
     isBlunderDoubleTake: boolean;
     isPredatorMode: boolean;
+    isManicMode?: boolean;
+    isEarlyShieldActive?: boolean;
     disrespectLabel: string | null;
+    openingLineVi?: string | null;
   } | null>(null);
 
   const [playerSecs, setPlayerSecs] = useState<number>(INITIAL_CLOCK_SECS);
@@ -230,6 +240,20 @@ export default function App() {
   useEffect(() => {
     queuedPremoveRef.current = queuedPremove;
   }, [queuedPremove]);
+
+  useEffect(() => {
+    autoClickEnabledRef.current = autoClickEnabled;
+  }, [autoClickEnabled]);
+
+  const refreshBulletTelemetry = useCallback(() => {
+    if (timeControlMinsRef.current > 1) {
+      setBulletTelemetry(null);
+      return;
+    }
+    const useAssistant = autoClickEnabledRef.current && assistantBulletRef.current.getBatch() !== null;
+    const engine = useAssistant ? assistantBulletRef.current : botBulletRef.current;
+    setBulletTelemetry(engine.getTelemetry(true));
+  }, []);
 
   const cancelAutoClickAnim = useCallback(() => {
     if (rafRef.current !== null) {
@@ -431,14 +455,20 @@ export default function App() {
   );
 
   const triggerBotTurn = useCallback(
-    (oppLastClassification: MoveClassification | null, token: number, oppThinkSec?: number) => {
+    (
+      oppLastClassification: MoveClassification | null,
+      token: number,
+      oppThinkSec?: number,
+      oppPlayedUci?: string
+    ) => {
       const chess = chessRef.current;
       const pColor = playerColorRef.current;
       if (chess.isGameOver() || chess.turn() === pColor) return;
 
       pendingBotClassificationRef.current = oppLastClassification;
       setIsBotThinking(true);
-      setThinkingLabel('Đang đọc thế cờ...');
+      const isBullet1m = timeControlMinsRef.current <= 1;
+      setThinkingLabel(isBullet1m ? 'Bullet 1p · Kiểm tra chuỗi dự đoán...' : 'Đang đọc thế cờ...');
 
       scheduleTimer(() => {
         if (turnTokenRef.current !== token) return;
@@ -448,11 +478,129 @@ export default function App() {
         }
 
         const currentFen = chessRef.current.fen();
+        const simChess = new Chess(currentFen);
+        const botColorNow = simChess.turn();
+
+        // Bullet 1p Predictive Multi-Premove (4-5 move chain with miss-replanning & anti-bot self-balancing)
+        let bulletMissDelayMs: number | null = null;
+        let bulletNeedsReplanReason: 'INITIAL_BATCH' | 'REPLAN_ON_MISS' = 'INITIAL_BATCH';
+
+        if (isBullet1m && oppPlayedUci) {
+          const bRes = botBulletRef.current.resolveOpponentMove({
+            fenAfterOppMove: currentFen,
+            oppPlayedUci,
+            mySide: botColorNow,
+            secsLeft: botSecsRef.current,
+            fastDemoScale: 0.65,
+          });
+          refreshBulletTelemetry();
+
+          if (bRes.status === 'HIT' && bRes.from && bRes.to) {
+            setThinkingLabel(
+              bRes.balanceAdjusted ? 'Bullet 1p · Tự cân bằng nhịp mắt' : 'Bullet 1p · Đi trước khớp dự đoán'
+            );
+            scheduleTimer(() => {
+              if (turnTokenRef.current !== token || gameStateRef.current !== 'playing') {
+                setIsBotThinking(false);
+                return;
+              }
+              const liveChess = chessRef.current;
+              const mvNumBefore = liveChess.moveNumber();
+              const applied = liveChess.move({
+                from: bRes.from as Square,
+                to: bRes.to as Square,
+                promotion: bRes.promotion || 'q',
+              });
+              if (!applied) {
+                setIsBotThinking(false);
+                return;
+              }
+              lastOppMoveUciRef.current = `${applied.from}${applied.to}${applied.promotion || ''}`;
+
+              if (liveChess.inCheck()) soundFx.playCheck();
+              else if (applied.captured) soundFx.playCapture();
+              else soundFx.playMove();
+
+              const hitClass: MoveClassification = {
+                sym: bRes.safetyTag === 'BOOK_THEORY' ? '📖' : '★',
+                labelVi: bRes.balanceAdjusted ? 'Đi trước (Cân bằng)' : 'Đi trước Bullet 1p',
+                color: '#A855F7',
+                accuracy: 96,
+                epLoss: 0.01,
+                cpLoss: 0.05,
+              };
+
+              const newFen = liveChess.fen();
+              setFen(newFen);
+              setLastMove({ from: applied.from, to: applied.to });
+              setLastMoveBadge({ square: applied.to, classification: hitClass });
+              setIsBotThinking(false);
+              setLastDecisionMeta({
+                pacingTagVi: bRes.balanceAdjusted ? 'Bullet 1p · Cân bằng chống lộ bot' : 'Bullet 1p · Khớp dự đoán',
+                delayFactors: bRes.balanceAdjusted
+                  ? ['Bullet1p', 'AntiBotBalance']
+                  : ['Bullet1p', 'PremoveHit'],
+                isBlunderDoubleTake: false,
+                isPredatorMode: false,
+                isManicMode: true,
+                isEarlyShieldActive: mvNumBefore <= EARLY_PRECISION_SHIELD_MAX_MOVE,
+                disrespectLabel: null,
+                openingLineVi: null,
+              });
+              playerTurnStartRef.current = Date.now();
+              setMoveHistory((prev) => [
+                ...prev,
+                {
+                  ply: prev.length + 1,
+                  moveNumber: mvNumBefore,
+                  color: botColorNow,
+                  san: applied.san,
+                  uci: `${applied.from}${applied.to}${applied.promotion || ''}`,
+                  classification: hitClass,
+                  thinkSec: Number((bRes.execDelayMs / 1000).toFixed(2)),
+                },
+              ]);
+
+              appendOverlayLog(
+                `[BULLET-1P] ${bRes.logTagVi} → Đối thủ đi ${applied.san} (${bRes.execDelayMs}ms${bRes.balanceAdjusted ? ' · Nhịp kiểm tra mắt' : ''}).`
+              );
+
+              if (!liveChess.isGameOver() && bRes.remainingInBatch === 0) {
+                const nextBatch = botBulletRef.current.planBatch({
+                  fen: newFen,
+                  mySide: botColorNow,
+                  reason: 'BATCH_COMPLETED',
+                });
+                if (nextBatch) {
+                  appendOverlayLog(
+                    `[BULLET-1P] Hết chuỗi cũ → Lập loạt dự đoán mới ${nextBatch.steps.length} nước (#${nextBatch.batchId}).`
+                  );
+                }
+              }
+              refreshBulletTelemetry();
+              setSessionTick((t) => t + 1);
+              pendingBotClassificationRef.current = null;
+
+              if (!checkTerminalState(liveChess, pColor)) {
+                runAsyncAnalysis(newFen, token);
+              }
+            }, bRes.execDelayMs);
+            return;
+          }
+
+          if (bRes.status === 'MISS' || bRes.status === 'UNSAFE_CANCEL') {
+            bulletMissDelayMs = bRes.execDelayMs;
+            bulletNeedsReplanReason = 'REPLAN_ON_MISS';
+            appendOverlayLog(
+              `[BULLET-1P] ${bRes.logTagVi} → Hủy dự đoán cũ & đánh chuẩn theo thế cờ thực (${bRes.execDelayMs}ms).`
+            );
+          }
+        }
+
         const posAnalysis = analyzePosition(currentFen, 2, 5);
         if (turnTokenRef.current !== token) return;
         setAnalysis(posAnalysis);
 
-        const simChess = new Chess(currentFen);
         const decision = mimicryRef.current.chooseMove({
           chess: simChess,
           analysis: posAnalysis,
@@ -462,7 +610,7 @@ export default function App() {
           totalSecs: timeControlMinsRef.current * 60,
           oppThinkSec,
           chatLang: chatLangRef.current,
-          fastDemoScale: 0.45,
+          fastDemoScale: isBullet1m ? 0.30 : 0.45,
         });
 
         if (!decision) {
@@ -471,7 +619,15 @@ export default function App() {
           return;
         }
 
-        setThinkingLabel(decision.pacingTagVi);
+        const waitMs = isBullet1m
+          ? bulletMissDelayMs !== null
+            ? Math.max(bulletMissDelayMs, Math.min(decision.thinkMs, 980))
+            : Math.min(decision.thinkMs, 820)
+          : decision.thinkMs;
+
+        setThinkingLabel(
+          isBullet1m && bulletMissDelayMs !== null ? 'Bullet 1p · Lệch dự đoán, tính lại' : decision.pacingTagVi
+        );
         setSessionTick((t) => t + 1);
 
         // Wait human-like cognitive duration (including Blunder Double-Take disbelief pause)
@@ -497,6 +653,7 @@ export default function App() {
             setIsBotThinking(false);
             return;
           }
+          lastOppMoveUciRef.current = `${applied.from}${applied.to}${applied.promotion || ''}`;
 
           // Sound feedback
           if (liveChess.inCheck()) {
@@ -530,11 +687,19 @@ export default function App() {
           setIsBotThinking(false);
           setLastDecisionMeta({
             pacingTagVi: decision.pacingTagVi,
-            delayFactors: decision.delayFactors,
+            delayFactors: isBullet1m
+              ? [...decision.delayFactors, bulletMissDelayMs !== null ? 'BulletReplan' : 'Bullet1p']
+              : decision.delayFactors,
             isBlunderDoubleTake: decision.isBlunderDoubleTake,
             isPredatorMode: decision.isPredatorMode,
+            isManicMode: decision.isManicMode,
+            isEarlyShieldActive: decision.isEarlyShieldActive,
             disrespectLabel: decision.disrespectLabel,
+            openingLineVi: decision.openingLineVi,
           });
+          if (decision.openingLineVi) {
+            setActiveOpeningLine(decision.openingLineVi);
+          }
           playerTurnStartRef.current = Date.now();
 
           const recordedSec = mimicryRef.current.thinkHistorySec[mimicryRef.current.thinkHistorySec.length - 1];
@@ -591,9 +756,28 @@ export default function App() {
           }
 
           const factorTxt = decision.delayFactors.length > 0 ? ` [${decision.delayFactors.join('+')}]` : '';
+          const bookTxt = decision.openingLineVi ? ` [BOOK: ${decision.openingLineVi}]` : '';
+          const shieldTxt = decision.isEarlyShieldActive && !decision.isBookMove ? ' [SHIELD ≤15]' : '';
+          const modeTxt = decision.isPredatorMode ? ' [SĂN MỒI]' : decision.isManicMode ? ' [ĐIÊN CUỒNG]' : '';
           appendOverlayLog(
-            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${factorTxt}${decision.isPredatorMode ? ' [SĂN MỒI]' : ''}`
+            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${factorTxt}${bookTxt}${shieldTxt}${modeTxt}`
           );
+
+          // In Bullet 1p, immediately pre-plan a fresh 4-5 move prediction batch after bot's move!
+          if (isBullet1m && !liveChess.isGameOver()) {
+            const newBatch = botBulletRef.current.planBatch({
+              fen: newFen,
+              mySide: botColor,
+              reason: bulletNeedsReplanReason,
+            });
+            if (newBatch) {
+              const preview = newBatch.steps.map((s) => `${s.expectedOppSan}→${s.myPremoveSan}`).join(' · ');
+              appendOverlayLog(
+                `[BULLET-1P] Đã dự đoán trước ${newBatch.steps.length} nước (#${newBatch.batchId}): ${preview}`
+              );
+            }
+            refreshBulletTelemetry();
+          }
 
           setSessionTick((t) => t + 1);
           pendingBotClassificationRef.current = null;
@@ -601,10 +785,10 @@ export default function App() {
           if (!checkTerminalState(liveChess, pColor)) {
             runAsyncAnalysis(newFen, token);
           }
-        }, decision.thinkMs);
-      }, 45);
+        }, waitMs);
+      }, 40);
     },
-    [animateAndSendTaunt, appendOverlayLog, checkTerminalState, runAsyncAnalysis, scheduleTimer]
+    [animateAndSendTaunt, appendOverlayLog, checkTerminalState, refreshBulletTelemetry, runAsyncAnalysis, scheduleTimer]
   );
 
   const startNewGame = useCallback(
@@ -618,6 +802,9 @@ export default function App() {
       const pColor = overrides?.color ?? playerColor;
 
       mimicryRef.current.reset(arch, elo, humiliationLevelRef.current);
+      botBulletRef.current.reset();
+      assistantBulletRef.current.reset();
+      lastOppMoveUciRef.current = null;
       const fresh = new Chess();
       chessRef.current = fresh;
       const startFen = fresh.fen();
@@ -636,6 +823,7 @@ export default function App() {
       queuedPremoveRef.current = null;
       setLiveTypingState(null);
       setThinkingLabel('Sẵn sàng đối đầu');
+      setActiveOpeningLine(null);
       setLastDecisionMeta(null);
       playerTurnStartRef.current = Date.now();
       const startClockSecs = timeControlMinsRef.current * 60;
@@ -645,8 +833,18 @@ export default function App() {
       setSessionTick((t) => t + 1);
       setGameState('playing');
       appendOverlayLog(
-        `[SYSTEM] Đồng bộ bàn cờ mới · Bạn cầm ${pColor === 'w' ? 'Trắng' : 'Đen'} · Preset ${overlayPresetRef.current} · ${timeControlMinsRef.current}p.`
+        `[SYSTEM] Đồng bộ bàn cờ mới · Bạn cầm ${pColor === 'w' ? 'Trắng' : 'Đen'} · Preset ${overlayPresetRef.current} · ${timeControlMinsRef.current}p${timeControlMinsRef.current <= 1 ? ' (Bullet Dự đoán chuẩn 1 nước + Cân bằng chống lộ bot)' : ''}.`
       );
+
+      if (timeControlMinsRef.current <= 1) {
+        if (pColor === 'w') {
+          // Bot is Black: pre-plan 4-5 moves from starting position so move 1 can already respond!
+          botBulletRef.current.planBatch({ fen: startFen, mySide: 'b', reason: 'INITIAL_BATCH' });
+        }
+        refreshBulletTelemetry();
+      } else {
+        setBulletTelemetry(null);
+      }
 
       if (pColor === 'b') {
         // Bot plays White immediately
@@ -657,7 +855,7 @@ export default function App() {
         runAsyncAnalysis(startFen, token);
       }
     },
-    [appendOverlayLog, botElo, clearPendingTimers, playerColor, runAsyncAnalysis, scheduleTimer, selectedArchetype, triggerBotTurn]
+    [appendOverlayLog, botElo, clearPendingTimers, playerColor, refreshBulletTelemetry, runAsyncAnalysis, scheduleTimer, selectedArchetype, triggerBotTurn]
   );
 
   // Instant Blunder Punishment Showcase Scenario
@@ -807,11 +1005,45 @@ export default function App() {
 
       if (checkTerminalState(chess, pColor)) return;
 
+      // In Bullet 1p with Auto-Click ON, pre-plan a 4-5 move batch for player side immediately!
+      if (timeControlMinsRef.current <= 1 && autoClickEnabledRef.current) {
+        if (!assistantBulletRef.current.getNextQueuedStep()) {
+          const aBatch = assistantBulletRef.current.planBatch({
+            fen: newFen,
+            mySide: pColor,
+            reason: assistantBulletRef.current.getBatch() ? 'BATCH_COMPLETED' : 'INITIAL_BATCH',
+          });
+          if (aBatch) {
+            const firstStep = aBatch.steps[0];
+            setQueuedPremove({
+              from: firstStep.myFrom,
+              to: firstStep.myTo,
+              uci: firstStep.myPremoveUci,
+              reason: firstStep.safetyTag === 'RECAPTURE_ZERO_RISK' ? 'RecaptureAutoCancel' : 'UltraLowClockSafe',
+            });
+            appendOverlayLog(
+              `[BULLET-1P AUTO] Lập chuỗi đi trước ${aBatch.steps.length} nước (#${aBatch.batchId}): ${aBatch.steps.map((s) => `${s.expectedOppSan}→${s.myPremoveSan}`).join(' · ')}`
+            );
+          }
+        } else {
+          const nextSt = assistantBulletRef.current.getNextQueuedStep();
+          if (nextSt) {
+            setQueuedPremove({
+              from: nextSt.myFrom,
+              to: nextSt.myTo,
+              uci: nextSt.myPremoveUci,
+              reason: nextSt.safetyTag === 'RECAPTURE_ZERO_RISK' ? 'RecaptureAutoCancel' : 'UltraLowClockSafe',
+            });
+          }
+        }
+        refreshBulletTelemetry();
+      }
+
       const oppThinkSec = Math.max(0.25, (Date.now() - playerTurnStartRef.current) / 1000);
       const token = turnTokenRef.current;
-      triggerBotTurn(playerClass, token, oppThinkSec);
+      triggerBotTurn(playerClass, token, oppThinkSec, playedUci);
     },
-    [checkTerminalState, isBotThinking, triggerBotTurn]
+    [appendOverlayLog, checkTerminalState, isBotThinking, refreshBulletTelemetry, triggerBotTurn]
   );
 
   const handleUndo = useCallback(() => {
@@ -837,6 +1069,15 @@ export default function App() {
     if (undone === 0) return;
 
     const newFen = chess.fen();
+    botBulletRef.current.reset();
+    assistantBulletRef.current.reset();
+    lastOppMoveUciRef.current = null;
+    if (timeControlMinsRef.current <= 1) {
+      if (chess.turn() === pColor) {
+        botBulletRef.current.planBatch({ fen: newFen, mySide: pColor === 'w' ? 'b' : 'w', reason: 'SAFETY_REFRESH' });
+      }
+      refreshBulletTelemetry();
+    }
     setFen(newFen);
     setIsBotThinking(false);
     setIsBotTypingChat(false);
@@ -850,7 +1091,7 @@ export default function App() {
     } else {
       runAsyncAnalysis(newFen, token);
     }
-  }, [clearPendingTimers, gameState, runAsyncAnalysis, triggerBotTurn]);
+  }, [clearPendingTimers, gameState, refreshBulletTelemetry, runAsyncAnalysis, triggerBotTurn]);
 
   const handleResign = useCallback(() => {
     if (gameState !== 'playing') return;
@@ -933,7 +1174,45 @@ export default function App() {
     if (chess.isGameOver() || chess.turn() !== playerColor) return;
     if (autoClickBusyRef.current) return;
 
-    // Instant Premove Snap: if a safe premove was queued and is legal now, fire immediately (~45ms)!
+    // Bullet 1p Predictive Multi-Premove Executor (Auto ON + 1p mode)
+    let bulletMissSurpriseMs: number | null = null;
+    if (timeControlMinsRef.current <= 1 && lastOppMoveUciRef.current) {
+      const aRes = assistantBulletRef.current.resolveOpponentMove({
+        fenAfterOppMove: chess.fen(),
+        oppPlayedUci: lastOppMoveUciRef.current,
+        mySide: playerColor,
+        secsLeft: playerSecsRef.current,
+        fastDemoScale: 0.45,
+      });
+      refreshBulletTelemetry();
+
+      if (aRes.status === 'HIT' && aRes.from && aRes.to) {
+        setQueuedPremove(null);
+        queuedPremoveRef.current = null;
+        autoClickBusyRef.current = true;
+        const tokenPm = turnTokenRef.current;
+        appendOverlayLog(
+          `[BULLET-1P AUTO] ${aRes.logTagVi} → Kích hoạt đi trước ${aRes.premoveSan} (${aRes.execDelayMs}ms${aRes.balanceAdjusted ? ' · Cân bằng chống lộ bot' : ''}).`
+        );
+        scheduleTimer(() => {
+          autoClickBusyRef.current = false;
+          if (turnTokenRef.current !== tokenPm || gameStateRef.current !== 'playing') return;
+          handlePlayerMove(aRes.from as Square, aRes.to as Square, aRes.promotion);
+        }, aRes.execDelayMs);
+        return;
+      }
+
+      if (aRes.status === 'MISS' || aRes.status === 'UNSAFE_CANCEL') {
+        setQueuedPremove(null);
+        queuedPremoveRef.current = null;
+        bulletMissSurpriseMs = aRes.execDelayMs;
+        appendOverlayLog(
+          `[BULLET-1P AUTO] ${aRes.logTagVi} → Hủy dự đoán cũ & tính chuẩn 1 nước mới!`
+        );
+      }
+    }
+
+    // Instant Premove Snap: if a safe low-clock premove was queued and is legal now, fire immediately (~45ms)!
     const pm = queuedPremoveRef.current;
     if (pm) {
       setQueuedPremove(null);
@@ -976,10 +1255,10 @@ export default function App() {
 
       const preset = overlayPresetRef.current;
       let pickedMove = posAnalysis.candidates[0];
-      let thinkDelayMs = 340;
-      let mouseUrgency = 1.48;
+      let thinkDelayMs = bulletMissSurpriseMs !== null ? bulletMissSurpriseMs : timeControlMinsRef.current <= 1 ? 260 : 340;
+      let mouseUrgency = timeControlMinsRef.current <= 1 ? 1.62 : 1.48;
       let isFastReflex = true;
-      let pacingTag = 'Phản xạ nhanh';
+      let pacingTag = bulletMissSurpriseMs !== null ? 'Bullet 1p · Tính lại chuỗi' : 'Phản xạ nhanh';
 
       if (preset !== 'BOT') {
         const dec = assistantMimicryRef.current.chooseMove({
@@ -989,14 +1268,20 @@ export default function App() {
           oppLastClassification: null,
           secsLeft: playerSecsRef.current,
           totalSecs: timeControlMinsRef.current * 60,
-          fastDemoScale: 0.36,
+          fastDemoScale: timeControlMinsRef.current <= 1 ? 0.28 : 0.36,
         });
         if (dec) {
           pickedMove = dec.candidate;
-          thinkDelayMs = Math.max(210, Math.min(1250, dec.thinkMs));
-          mouseUrgency = dec.mouseUrgency;
+          thinkDelayMs =
+            bulletMissSurpriseMs !== null
+              ? Math.max(bulletMissSurpriseMs, Math.min(dec.thinkMs, 860))
+              : Math.max(180, Math.min(timeControlMinsRef.current <= 1 ? 720 : 1250, dec.thinkMs));
+          mouseUrgency = timeControlMinsRef.current <= 1 ? Math.max(1.52, dec.mouseUrgency) : dec.mouseUrgency;
           isFastReflex = dec.isFastReflex;
-          pacingTag = dec.pacingTagVi;
+          pacingTag = bulletMissSurpriseMs !== null ? 'Bullet 1p · Lệch chuỗi, tính lại' : dec.pacingTagVi;
+          if (dec.openingLineVi) {
+            setActiveOpeningLine(dec.openingLineVi);
+          }
         }
       }
 
@@ -1356,6 +1641,11 @@ export default function App() {
         <TitleScreen
           appMode={appMode}
           onSelectAppMode={setAppMode}
+          timeControlMins={timeControlMins}
+          onSelectTimeControl={(mins) => {
+            setTimeControlMins(mins);
+            timeControlMinsRef.current = mins;
+          }}
           selectedArchetype={selectedArchetype}
           onSelectArchetype={setSelectedArchetype}
           humiliationLevel={humiliationLevel}
@@ -1524,6 +1814,7 @@ export default function App() {
               isBotThinking={isBotThinking}
               thinkingLabel={thinkingLabel}
               delayFactors={lastDecisionMeta?.delayFactors || []}
+              activeOpeningLine={activeOpeningLine}
               lastMove={lastMove}
               lastMoveBadge={lastMoveBadge}
               evalWhite={evalWhite}
@@ -1543,9 +1834,25 @@ export default function App() {
               timeControlMins={timeControlMins}
               onChangeTimeControlMins={(mins) => {
                 setTimeControlMins(mins);
+                timeControlMinsRef.current = mins;
                 setPlayerSecs(mins * 60);
                 setBotSecs(mins * 60);
-                appendOverlayLog(`[CLOCK] Đặt thời gian ván đấu thành ${mins} phút.`);
+                botBulletRef.current.reset();
+                assistantBulletRef.current.reset();
+                if (mins <= 1) {
+                  const curChess = chessRef.current;
+                  const botCol: Color = playerColorRef.current === 'w' ? 'b' : 'w';
+                  if (!curChess.isGameOver() && curChess.turn() === playerColorRef.current) {
+                    botBulletRef.current.planBatch({ fen: curChess.fen(), mySide: botCol, reason: 'INITIAL_BATCH' });
+                  }
+                  refreshBulletTelemetry();
+                  appendOverlayLog(
+                    '[BULLET-1P] Đã bật Bullet 1 phút: Dự đoán chuẩn 1 nước + Hủy/tính lại khi sai + Tự cân bằng chống lộ bot.'
+                  );
+                } else {
+                  setBulletTelemetry(null);
+                  appendOverlayLog(`[CLOCK] Đặt thời gian ván đấu thành ${mins} phút.`);
+                }
               }}
               clockText={formatClock(isPlayerTurn ? playerSecs : botSecs)}
               autoClickEnabled={autoClickEnabled}
@@ -1591,6 +1898,7 @@ export default function App() {
                 setAdaptiveMemory(clearAdaptiveMemory());
                 appendOverlayLog('[MEMORY] Đã dọn sạch dữ liệu Bộ nhớ tự học!');
               }}
+              bulletTelemetry={bulletTelemetry}
             />
           ) : (
             /* Main Tournament Arena (Mode 2) */
@@ -1688,6 +1996,7 @@ export default function App() {
                 isBotTypingChat={isBotTypingChat}
                 isBotThinking={isBotThinking}
                 thinkingLabel={thinkingLabel}
+                activeOpeningLine={activeOpeningLine}
                 lastDecisionMeta={lastDecisionMeta}
                 analysis={analysis}
                 moveHistory={moveHistory}
@@ -1695,6 +2004,8 @@ export default function App() {
                 audit={audit}
                 showHints={showHints}
                 onToggleHints={() => setShowHints((s) => !s)}
+                timeControlMins={timeControlMins}
+                bulletTelemetry={bulletTelemetry}
               />
             </main>
           )}

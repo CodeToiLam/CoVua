@@ -3,13 +3,16 @@ import { Chess, Color, PieceSymbol, Square } from 'chess.js';
 import { ChessPieceSvg, PhantomCrestSvg } from './ChessPieces';
 import { HumiliationLevel } from '../engine/humiliationEngine';
 import { PERSONA_ARCHETYPES } from '../engine/humanMimicry';
-import { Code2, Layers, Play, Swords } from 'lucide-react';
+import { REPERTOIRE_SUMMARY } from '../engine/openingRepertoire';
+import { BookOpen, Code2, Flame, Layers, Play, ShieldCheck, Swords, Zap } from 'lucide-react';
 
 export type WorkspaceMode = 'overlay' | 'arena';
 
 interface TitleScreenProps {
   appMode: WorkspaceMode;
   onSelectAppMode: (mode: WorkspaceMode) => void;
+  timeControlMins: number;
+  onSelectTimeControl: (mins: number) => void;
   selectedArchetype: string;
   onSelectArchetype: (id: string) => void;
   humiliationLevel: HumiliationLevel;
@@ -27,6 +30,8 @@ const SHOWCASE_FEN = 'r1bq1rk1/ppp2ppp/2n2n2/2b1p1N1/2B1P3/2NP4/PPP2PPP/R1BQK2R 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
   appMode,
   onSelectAppMode,
+  timeControlMins,
+  onSelectTimeControl,
   selectedArchetype,
   onSelectArchetype,
   humiliationLevel,
@@ -131,8 +136,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
             {/* Clean unboxed board caption */}
             <div className="mt-3 px-1 flex items-center justify-between text-xs text-[#A39E93]">
-              <span>Đòn trừng phạt Fried Liver · Trắng +4.6</span>
-              <span className="font-mono-num text-[#C89B54]">Blunder Double-Take 1.8s</span>
+              <span>Phong cách Cuồng sát · Vienna / Evans Gambit</span>
+              <span className="font-mono-num text-[#C89B54]">Thí quân · Săn Vua</span>
             </div>
           </div>
         </section>
@@ -146,7 +151,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 Phantom Chess
               </h1>
               <p className="mt-1.5 text-sm text-[#A39E93]">
-                Bot giả lập kỳ thủ thật · Phong cách Humiliate tàn nhẫn · Tương thích Stockfish Universal &amp; Maia3-23M
+                Bot giả lập kỳ thủ thật · Lối đánh Điên cuồng · Vienna / Evans &amp; Dragon / Benko / Marshall
               </p>
             </div>
           </div>
@@ -191,6 +196,44 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   </div>
                   <div className="text-[11px] opacity-75 mt-0.5 truncate">Chat cà khịa + MultiPV + Turing Audit</div>
                 </button>
+              </div>
+            </div>
+
+            {/* Opening Repertoire & Manic Style Summary Strip */}
+            <div
+              data-testid="repertoire-summary-card"
+              className="rounded-xl bg-[#0F1219] border border-[#C89B54]/25 px-3.5 py-2.5 flex flex-col gap-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
+                <span className="font-bold text-[#E6C384] inline-flex items-center gap-1.5">
+                  <BookOpen className="w-3.5 h-3.5 text-[#C89B54] shrink-0" />
+                  <span>Tủ khai cuộc cố định</span>
+                </span>
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className="font-semibold text-[#6EE7B7] inline-flex items-center gap-1"
+                    data-testid="title-shield-badge"
+                  >
+                    <ShieldCheck className="w-3 h-3 text-[#10B981] shrink-0" />
+                    <span>Khiên ≤15 nước</span>
+                  </span>
+                  <span className="font-semibold text-[#FCA5A5] inline-flex items-center gap-1">
+                    <Flame className="w-3 h-3 text-[#EF4444] shrink-0" />
+                    <span>Phong cách Điên cuồng</span>
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1 text-[11px] leading-snug">
+                <div className="text-[#D6D0C4]">
+                  <span className="text-[#F6F2EA] font-semibold">Trắng:</span>{' '}
+                  <span className="text-[#E6C384] font-semibold">{REPERTOIRE_SUMMARY.whitePrimary}</span> (chủ đạo) ·{' '}
+                  <span>{REPERTOIRE_SUMMARY.whiteSecondary}</span> (phụ)
+                </div>
+                <div className="text-[#D6D0C4]">
+                  <span className="text-[#F6F2EA] font-semibold">Đen:</span>{' '}
+                  <span className="text-[#FCA5A5] font-medium">{REPERTOIRE_SUMMARY.blackCore.join(' · ')}</span>{' '}
+                  <span className="text-[#8E99AD]">+ ứng biến cố định</span>
+                </div>
               </div>
             </div>
 
@@ -249,6 +292,46 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         <span className="font-mono-num text-[11px] text-[#C89B54]">@{arch.handle}</span>
                       </div>
                       <div className="text-[11px] opacity-75 mt-0.5">{arch.archetypeVi}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Time Control Selector (including Bullet 1p Predictive Multi-Premove) */}
+            <div>
+              <div className="flex items-baseline justify-between mb-1.5 gap-2">
+                <label className="text-xs font-semibold text-[#D6D0C4]">Nhịp thời gian</label>
+                <span className="text-[11px] text-[#A39E93] truncate">
+                  {timeControlMins <= 1
+                    ? 'Bullet 1p: Dự đoán chuẩn 1 nước · Cân bằng chống lộ bot'
+                    : 'Chọn Bullet 1p để bật dự đoán chuẩn 1 nước'}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  { mins: 1, label: '1p Bullet', bullet: true },
+                  { mins: 3, label: '3p Blitz', bullet: false },
+                  { mins: 5, label: '5p Blitz', bullet: false },
+                  { mins: 10, label: '10p Rapid', bullet: false },
+                ].map((tc) => {
+                  const active = timeControlMins === tc.mins;
+                  return (
+                    <button
+                      key={tc.mins}
+                      type="button"
+                      data-testid={tc.bullet ? 'tc-bullet-1m-btn' : `tc-${tc.mins}m-btn`}
+                      onClick={() => onSelectTimeControl(tc.mins)}
+                      className={`py-2 px-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer inline-flex items-center justify-center gap-1 whitespace-nowrap ${
+                        active
+                          ? tc.bullet
+                            ? 'bg-[#25153A] border-[#A855F7]/80 text-[#F3E8FF]'
+                            : 'bg-[#1D222E] border-[#C89B54]/75 text-[#F6F2EA]'
+                          : 'bg-[#0F1219] border-[#EDEAE4]/10 text-[#A39E93] hover:text-[#EDEAE4]'
+                      }`}
+                    >
+                      {tc.bullet && <Zap className="w-3 h-3 text-[#C084FC] shrink-0" />}
+                      <span>{tc.label}</span>
                     </button>
                   );
                 })}

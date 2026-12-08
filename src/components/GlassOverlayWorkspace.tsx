@@ -3,6 +3,7 @@ import { Color, PieceSymbol, Square } from 'chess.js';
 import { PositionAnalysis, MoveClassification } from '../engine/chessCore';
 import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
+import { BulletTelemetrySnapshot } from '../engine/bulletPredictor';
 import {
   AdaptiveMemoryData,
   buildSideBySideAscii,
@@ -58,6 +59,7 @@ interface GlassOverlayWorkspaceProps {
   isBotThinking: boolean;
   thinkingLabel: string;
   delayFactors: string[];
+  activeOpeningLine?: string | null;
   lastMove: { from: Square; to: Square } | null;
   lastMoveBadge: { square: Square; classification: MoveClassification } | null;
   evalWhite: number;
@@ -96,6 +98,7 @@ interface GlassOverlayWorkspaceProps {
   adaptiveMemory: AdaptiveMemoryData;
   onRefreshMemory: () => void;
   onClearMemory: () => void;
+  bulletTelemetry?: BulletTelemetrySnapshot | null;
 }
 
 export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
@@ -107,6 +110,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   isBotThinking,
   thinkingLabel,
   delayFactors,
+  activeOpeningLine,
   lastMove,
   lastMoveBadge,
   evalWhite,
@@ -145,6 +149,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   adaptiveMemory,
   onRefreshMemory,
   onClearMemory,
+  bulletTelemetry,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const [drawerTab, setDrawerTab] = useState<'live' | 'pgn' | 'memory'>('live');
@@ -341,10 +346,10 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               onChange={(e) => onChangeTimeControlMins(Number(e.target.value))}
               className="h-7 px-1.5 rounded-lg bg-[#112A2E] border border-[#2DD4BF]/45 text-[#99F6E4] text-[11px] font-mono-num font-semibold cursor-pointer focus-visible:outline-2 focus-visible:outline-[#C89B54]"
             >
+              <option value={1}>1p ⚡</option>
               <option value={3}>3p</option>
               <option value={5}>5p</option>
               <option value={10}>10p</option>
-              <option value={1}>1p</option>
             </select>
 
             <button
@@ -461,6 +466,49 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               {evalFormatted} | {clockText}
             </div>
           </div>
+          {/* Tầng 2.5: Live Bullet 1p Predictive Multi-Premove Strip (only when 1p Bullet active) */}
+          {timeControlMins <= 1 && bulletTelemetry && (
+            <div
+              data-testid="overlay-bullet-chain"
+              className="rounded-lg bg-[#161026] border border-[#A855F7]/35 px-2.5 py-1.5 flex flex-col gap-1"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-bold text-[#E9D5FF] inline-flex items-center gap-1 whitespace-nowrap">
+                  <Zap className="w-3 h-3 text-[#C084FC] shrink-0" />
+                  <span>
+                    Bullet 1p · Dự đoán {bulletTelemetry.steps.length > 0 ? `${bulletTelemetry.steps.length} nước` : '1 nước'}
+                  </span>
+                </span>
+                <span className="font-mono-num text-[10px] text-[#C4B5FD] whitespace-nowrap">
+                  Khớp {bulletTelemetry.hits} · Đổi {bulletTelemetry.replans} · Ẩn bot {bulletTelemetry.stealthScore}%
+                </span>
+              </div>
+              {bulletTelemetry.steps.length > 0 ? (
+                <div className="flex items-center gap-1 overflow-x-auto text-[10px] font-mono-num">
+                  {bulletTelemetry.steps.map((st, idx) => {
+                    const isDone = idx < bulletTelemetry.cursor;
+                    const isNext = idx === bulletTelemetry.cursor;
+                    return (
+                      <span
+                        key={`${bulletTelemetry.batchId}-${st.stepIndex}`}
+                        className={`px-1.5 py-0.5 rounded whitespace-nowrap border ${
+                          isNext
+                            ? 'bg-[#3B1764] border-[#C084FC]/70 text-[#FAF5FF] font-bold'
+                            : isDone
+                              ? 'bg-[#0F1B1A] border-[#10B981]/35 text-[#6EE7B7] line-through opacity-75'
+                              : 'bg-[#0E111B] border-[#EDEAE4]/10 text-[#A39E93]'
+                        }`}
+                      >
+                        {st.stepIndex}.{st.expectedOppSan}→{st.myPremoveSan}
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-[10px] text-[#C4B5FD]/80 truncate">{bulletTelemetry.lastEventVi}</div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Glass Frame Board Viewport */}
@@ -484,8 +532,16 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
 
         {/* Bottom Glass Frame Strip */}
         <div className="px-3 py-1.5 bg-[#0D121D] border-t border-[#EDEAE4]/8 flex items-center justify-between text-[11px] text-[#8E99AD] gap-2">
-          <span className="truncate">
-            Inertia v3.4 · {delayFactors.length > 0 ? delayFactors.join(' + ') : 'Retry + Premove ≤10s'}
+          <span className="truncate" data-testid="overlay-opening-indicator">
+            {activeOpeningLine ? (
+              <>
+                <span className="text-[#E6C384] font-semibold">📖 {activeOpeningLine}</span>
+                <span className="mx-1.5 opacity-50">·</span>
+                <span>{delayFactors.length > 0 ? delayFactors.join(' + ') : 'Bullet v3.8'}</span>
+              </>
+            ) : (
+              <>Phantom v3.8 · {delayFactors.length > 0 ? delayFactors.join(' + ') : 'Khiên ≤15 · Bullet 1p · Điên cuồng'}</>
+            )}
           </span>
           <span className="font-mono-num text-[#C89B54] shrink-0">
             Alt+1 Auto · Alt+6 Chat · Alt+7 Tìm ô · Alt+8 Trêu

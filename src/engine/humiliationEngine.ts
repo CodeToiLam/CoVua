@@ -60,7 +60,9 @@ export interface TypingStep {
 
 export interface PredatorEval {
   predatorActive: boolean;
+  manicActive: boolean;
   crueltyScore: number; // Bonus added to candidate move weight
+  chaosScore: number; // Manic berserker aggression bonus active even in equal/sharp positions
   disrespectLabel: string | null;
   isDisrespectUnderpromotion: boolean;
 }
@@ -652,9 +654,25 @@ export function generateQuickTaunt(
   };
 }
 
+function findEnemyKingCoords(chess: Chess, enemy: 'w' | 'b'): [number, number] | null {
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = board[r][c];
+      if (cell && cell.type === 'k' && cell.color === enemy) {
+        return [c, 7 - r]; // file 0..7, rank 0..7
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Evaluates how ruthlessly & cruelly a candidate move punishes an opponent's mistake
- * while NEVER throwing away a winning advantage (human-like calculated cruelty).
+ * Evaluates BOTH:
+ *  1. Manic Berserker Aggression (active throughout opening & middlegame — Tal-style sacrifices,
+ *     flank pawn storms, king-ring swarming, refusing boring queen trades, forcing checks/captures).
+ *  2. Ruthless Predator Punishment when opponent blunders or eval is crushing.
+ * Never rewards hanging a Queen or throwing away the game (calculated madness).
  */
 export function scoreHumiliationMove(params: {
   chess: Chess;
@@ -677,96 +695,187 @@ export function scoreHumiliationMove(params: {
   const crushing = bestCandidate.myEval >= 3.2 || (bestCandidate.myMate !== null && bestCandidate.myMate > 0);
   const predatorActive = Boolean(oppBlundered || crushing);
 
-  if (!predatorActive) {
-    return {
-      predatorActive: false,
-      crueltyScore: 0,
-      disrespectLabel: null,
-      isDisrespectUnderpromotion: false,
-    };
-  }
-
+  const mvNum = chess.moveNumber();
+  const earlyShieldActive = mvNum <= 15;
   const cpLoss = Math.max(0, bestCandidate.myEval - candidate.myEval);
-  const intensityScale = intensity === 'humiliate' ? 1.45 : intensity === 'ruthless' ? 1.05 : 0.65;
+  const intensityScale = intensity === 'humiliate' ? 1.55 : intensity === 'ruthless' ? 1.2 : 0.78;
 
-  // Never choose a move that throws away a clear advantage
-  const maxAllowedCpLoss = crushing ? 0.55 : 0.25;
-  if (cpLoss > maxAllowedCpLoss && candidate.myMate === null) {
+  // Hard anti-blunder guardrail + Early-Game 15-Move Precision Shield:
+  // In the first 15 moves, restrict mistakes strictly (<= 0.24 pawns, or <= 0.34 for sound sacrifices/crushing),
+  // so the bot stays manic and aggressive ONLY among sound, accurate moves.
+  const hasSacMotif = candidate.motifs.some((m) => m.type === 'SACRIFICE');
+  const maxAllowedCpLoss = earlyShieldActive
+    ? crushing
+      ? 0.38
+      : hasSacMotif
+        ? 0.34
+        : oppBlundered
+          ? 0.18
+          : 0.24
+    : crushing
+      ? 0.62
+      : hasSacMotif
+        ? 0.68
+        : oppBlundered
+          ? 0.28
+          : 0.46;
+
+  if (
+    (cpLoss > maxAllowedCpLoss && candidate.myMate === null) ||
+    (earlyShieldActive && candidate.leavesHanging && !hasSacMotif && cpLoss > 0.12)
+  ) {
     return {
       predatorActive,
-      crueltyScore: -2.0,
+      manicActive: false,
+      crueltyScore: earlyShieldActive ? -3.4 : -2.2,
+      chaosScore: earlyShieldActive ? -2.4 : -1.6,
       disrespectLabel: null,
       isDisrespectUnderpromotion: false,
     };
   }
 
   let cruelty = 0;
+  let chaos = 0;
   let disrespectLabel: string | null = null;
   let isDisrespectUnderpromotion = false;
 
-  // 1. Tactical Motif cruelty bonuses
+  const us = chess.turn();
+  const enemy = us === 'w' ? 'b' : 'w';
+  const fromFile = candidate.move.from.charCodeAt(0) - 97;
+  const fromRank = parseInt(candidate.move.from[1], 10) - 1;
+  const toFile = candidate.move.to.charCodeAt(0) - 97;
+  const toRank = parseInt(candidate.move.to[1], 10) - 1;
+  const advance = us === 'w' ? toRank - fromRank : fromRank - toRank;
+  const enemyTerritory = us === 'w' ? toRank >= 4 : toRank <= 3;
+  const deepEnemyTerritory = us === 'w' ? toRank >= 5 : toRank <= 2;
+  const enemyKing = findEnemyKingCoords(chess, enemy);
+
+  // =========================================================================
+  // PART A: MANIC BERSERKER CHAOS ENGINE (Always active in non-losing games!)
+  // =========================================================================
+  const manicAllowed = !candidate.leavesHanging || hasSacMotif || candidate.myEval >= -0.35;
+  if (manicAllowed && candidate.myEval >= -1.8) {
+    // 1. Speculative Tal-Style Sacrifice (sacrificing material for initiative/king attack)
+    if (hasSacMotif && candidate.myEval >= -0.75) {
+      chaos += 2.15 * intensityScale;
+      disrespectLabel = 'Thí quân điên cuồng (Tal Style)';
+    }
+
+    // 2. Enemy King-Zone Swarm (pieces leaping into the enemy King's 2-square ring)
+    if (enemyKing && candidate.move.piece !== 'k' && candidate.move.piece !== 'p') {
+      const distBefore = Math.max(Math.abs(fromFile - enemyKing[0]), Math.abs(fromRank - enemyKing[1]));
+      const distAfter = Math.max(Math.abs(toFile - enemyKing[0]), Math.abs(toRank - enemyKing[1]));
+      if (distAfter <= 2 && distAfter < distBefore) {
+        chaos += (candidate.move.piece === 'q' ? 0.92 : 0.78) * intensityScale;
+        if (!disrespectLabel && deepEnemyTerritory) {
+          disrespectLabel = 'Tập kích sát sườn Vua';
+        }
+      } else if (distAfter <= 3 && distAfter < distBefore && advance > 0) {
+        chaos += 0.36 * intensityScale;
+      }
+    }
+
+    // 3. Flank Pawn Storm / Gambit Thrust (f/g/h or a/b pawn avalanches tearing open enemy king shelter)
+    if (candidate.move.piece === 'p' && advance > 0) {
+      const isKingsideFlank = toFile >= 5; // f, g, h
+      const isQueensideFlank = toFile <= 2; // a, b, c
+      const kingOnKingside = enemyKing ? enemyKing[0] >= 4 : true;
+      const kingOnQueenside = enemyKing ? enemyKing[0] <= 3 : false;
+
+      if ((isKingsideFlank && kingOnKingside) || (isQueensideFlank && kingOnQueenside)) {
+        chaos += (advance === 2 ? 0.72 : 0.52) * intensityScale;
+        if (!disrespectLabel && chess.moveNumber() >= 5 && chess.moveNumber() <= 24 && (toFile === 5 || toFile === 6 || toFile === 7 || toFile === 1)) {
+          disrespectLabel = 'Bão Tốt xé cánh Vua';
+        }
+      } else if (toFile === 5 || toFile === 1) {
+        // Classic Vienna f4 / Evans b4 / Benko b5 gambit files
+        chaos += 0.34 * intensityScale;
+      }
+    }
+
+    // 4. Forcing Checks, Sharp Captures & Deep Forward Piece Jumps
+    if (candidate.san.includes('#')) {
+      chaos += 4.0 * intensityScale;
+    } else if (candidate.san.includes('+')) {
+      chaos += 0.85 * intensityScale;
+    }
+    if (candidate.move.captured && candidate.seeGain >= -80) {
+      chaos += 0.38 * intensityScale;
+    }
+    if (candidate.move.piece !== 'k' && advance > 0 && enemyTerritory) {
+      chaos += (deepEnemyTerritory ? 0.42 : 0.24) * intensityScale;
+    }
+    // Penalize timid backward piece retreats when not under attack
+    if (advance < 0 && (candidate.move.piece === 'n' || candidate.move.piece === 'b' || candidate.move.piece === 'q') && !candidate.move.captured && !candidate.san.includes('+')) {
+      chaos -= 0.36 * intensityScale;
+    }
+
+    // 5. Refuse Dull Queen Trades — keep Queens alive for maximum chaos & King hunts!
+    if (
+      bestCandidate.myEval >= -1.2 &&
+      bestCandidate.myEval < 7.8 &&
+      candidate.move.piece === 'q' &&
+      candidate.move.captured === 'q' &&
+      cpLoss <= 0.35
+    ) {
+      chaos -= 0.85 * intensityScale;
+    }
+  }
+
+  // =========================================================================
+  // PART B: TACTICAL MOTIF & PREDATOR PUNISHMENT (Amplified when opponent slips!)
+  // =========================================================================
   for (const motif of candidate.motifs) {
     if (motif.type === 'CHECKMATE') {
-      cruelty += 3.5 * intensityScale;
+      cruelty += 3.8 * intensityScale;
       disrespectLabel = motif.labelVi;
     } else if (motif.type === 'FORK') {
-      cruelty += 1.45 * intensityScale;
+      cruelty += (predatorActive ? 1.65 : 1.15) * intensityScale;
       disrespectLabel = 'Trừng phạt bắt đôi';
     } else if (motif.type === 'DISCOVERED_CHECK') {
-      cruelty += 1.55 * intensityScale;
+      cruelty += (predatorActive ? 1.85 : 1.35) * intensityScale;
       disrespectLabel = 'Chiếu mở chí mạng';
     } else if (motif.type === 'PIN' || motif.type === 'SKEWER') {
-      cruelty += 1.15 * intensityScale;
+      cruelty += (predatorActive ? 1.25 : 0.8) * intensityScale;
       disrespectLabel = motif.labelVi;
     } else if (motif.type === 'KING_HUNT') {
-      cruelty += 1.1 * intensityScale;
-      disrespectLabel = 'Săn Vua không khoan nhượng';
-    } else if (motif.type === 'HANGING_CAPTURE') {
-      cruelty += 1.2 * intensityScale;
+      cruelty += (predatorActive ? 1.35 : 0.95) * intensityScale;
+      disrespectLabel = 'Săn Vua điên cuồng';
+    } else if (motif.type === 'HANGING_CAPTURE' && predatorActive) {
+      cruelty += 1.3 * intensityScale;
       disrespectLabel = motif.labelVi;
-    } else if (motif.type === 'SACRIFICE' && cpLoss <= 0.15) {
-      cruelty += 1.6 * intensityScale;
+    } else if (motif.type === 'SACRIFICE' && cpLoss <= 0.28) {
+      cruelty += 1.95 * intensityScale;
       disrespectLabel = 'Thí quân hủy diệt';
     }
   }
 
-  // 2. When crushing (+3.5 to +6.5) with Queens still on board, ruthless/humiliate bots prefer keeping attack over boring queen trades unless forced
+  // Calculated Disrespect Underpromotion (ONLY in Humiliate mode when completely winning >= +6.0 or forced mate)
   if (
-    intensity !== 'subtle' &&
-    bestCandidate.myEval >= 3.2 &&
-    bestCandidate.myEval < 8.0 &&
-    candidate.move.piece === 'q' &&
-    candidate.move.captured === 'q' &&
-    cpLoss <= 0.2
-  ) {
-    cruelty -= 0.45 * intensityScale;
-  }
-
-  // 3. Calculated Disrespect Underpromotion (ONLY in Humiliate mode when completely winning >= +6.5 or forced mate, and promotion stays winning!)
-  if (
+    predatorActive &&
     intensity === 'humiliate' &&
     candidate.move.promotion &&
     candidate.move.promotion !== 'q' &&
     (candidate.myEval >= 6.0 || (candidate.myMate !== null && candidate.myMate > 0))
   ) {
-    cruelty += 2.1;
+    cruelty += 2.2;
     disrespectLabel = `Phong ${PIECE_NAMES_VI[candidate.move.promotion]} sỉ nhục`;
     isDisrespectUnderpromotion = true;
   }
 
-  // 4. Forcing check pressure when opponent just blundered
-  if (oppBlundered && candidate.san.includes('+') && cpLoss <= 0.18) {
-    cruelty += 0.55 * intensityScale;
+  // Forcing check pressure when opponent just blundered
+  if (oppBlundered && candidate.san.includes('+') && cpLoss <= 0.22) {
+    cruelty += 0.65 * intensityScale;
   }
 
-  // 5. Suffocation bonus: reducing opponent's legal moves sharply
-  if (crushing && cpLoss <= 0.22) {
+  // Suffocation bonus: reducing opponent's legal moves sharply
+  if ((crushing || chaos >= 0.8) && cpLoss <= 0.25) {
     const sim = new Chess(chess.fen());
     try {
       sim.move({ from: candidate.move.from, to: candidate.move.to, promotion: candidate.move.promotion });
       const oppMobility = sim.moves().length;
       if (oppMobility <= 5 && oppMobility > 0) {
-        cruelty += 0.65 * intensityScale;
+        cruelty += 0.72 * intensityScale;
         if (!disrespectLabel) disrespectLabel = 'Siết cổ (Zugzwang)';
       }
     } catch {
@@ -774,9 +883,14 @@ export function scoreHumiliationMove(params: {
     }
   }
 
+  const combinedCruelty = clamp(cruelty + chaos * 0.78, -2.2, 6.0);
+  const manicActive = chaos >= 0.75 || hasSacMotif;
+
   return {
     predatorActive,
-    crueltyScore: clamp(cruelty, -2.0, 5.0),
+    manicActive,
+    crueltyScore: combinedCruelty,
+    chaosScore: clamp(chaos, -2.0, 5.0),
     disrespectLabel,
     isDisrespectUnderpromotion,
   };

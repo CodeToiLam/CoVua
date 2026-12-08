@@ -41,7 +41,7 @@ import cv2
 import mss
 import chess
 import chess.engine
-from human_logic import HumanLogicEngine
+from human_logic import HumanLogicEngine, BulletPredictionPlanner
 try:
     import local_upgrade_bridge as _phantom_bridge
 except Exception:
@@ -1826,54 +1826,186 @@ class HumanMoveSelector:
     }
 
     HUMAN_OPENING_BOOK = {
-        # 1. CẦM TRẮNG XUẤT PHÁT: Pha trộn e4 (50%), d4 (36%), Nimzo-Larsen b3 (14%)
-        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w": [("e2e4", 0.50), ("d2d4", 0.36), ("b2b3", 0.14)],
-        "rnbqkbnr/pppppppp/8/8/8/1P6/P1PPPPPP/RNBQKBNR b": [("e7e5", 0.55), ("d7d5", 0.45)],
-        "rnbqkbnr/pppp1ppp/8/4p3/8/1P6/P1PPPPPP/RNBQKBNR w": [("c1b2", 0.88), ("c2c4", 0.12)],
-
-        # 2. HỆ THỐNG VIENNA GAME & VIENNA GAMBIT (1.e4 e5 2.Nc3 Nf6/Nc6 3.f4/Bc4)
-        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.62), ("f1c4", 0.24), ("g1f3", 0.14)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.58), ("f1c4", 0.42)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f1c4", 0.64), ("f2f4", 0.24), ("g1f3", 0.12)],
-        "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("g8f6", 0.64), ("f8c5", 0.36)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("f1c4", 0.65), ("d2d4", 0.25), ("b1c3", 0.10)],
-        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("c2c3", 0.60), ("d2d3", 0.28), ("b2b4", 0.12)],
-
-        # 3. CHỐNG SICILIAN: Alapin (2.c3) & Chuỗi liên hoàn Grand Prix Attack (1.e4 c5 2.Nc3 Nc6/d6/e6 3.f4!)
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.48), ("c2c3", 0.38), ("g1f3", 0.14)],
-        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.68), ("f1b5", 0.20), ("g2g3", 0.12)],
-        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.72), ("g2g3", 0.28)],
-        "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.65), ("g1f3", 0.35)],
-        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("d2d4", 0.76), ("f1b5", 0.24)],
-
-        # 4. CHỐNG CARO-KANN: Chuỗi liên hoàn Fantasy Variation (1.e4 c6 2.d4 d5 3.f3!)
-        "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.84), ("b1c3", 0.16)],
-        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("f2f3", 0.74), ("b1c3", 0.26)],
-        "rnbqkbnr/pp2pppp/2p5/8/3Pp3/5P2/PPP3PP/RNBQKBNR w": [("f3e4", 0.92), ("b1c3", 0.08)],
-
-        # 5. CHỐNG PHÁP: 1.e4 e6 2.d4 d5 3.Nc3/e5 & 2.b3 (Réti-French Gambit)
-        "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.78), ("b2b3", 0.22)],
-        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 0.64), ("e4e5", 0.36)],
-
-        # 6. CẦM TRẮNG 1.d4: Chuỗi liên hoàn Jobava London (1.d4 d5/Nf6 2.Nc3 + 3.Bf4) & Trompowsky (2.Bg5)
-        "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w": [("b1c3", 0.74), ("c1f4", 0.26)],
-        "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/2N5/PPP1PPPP/R1BQKBNR w": [("c1f4", 0.84), ("c1g5", 0.16)],
-        "rnbqkbnr/pp2pppp/2p5/3p4/3P4/2N5/PPP1PPPP/R1BQKBNR w": [("c1f4", 0.80), ("e2e4", 0.20)],
-        "rnbqkb1r/pppppppp/5n2/8/3P4/8/PPP1PPPP/RNBQKBNR w": [("b1c3", 0.48), ("c1g5", 0.36), ("c1f4", 0.16)],
-        "rnbqkb1r/pppppppp/5n2/8/3P4/2N5/PPP1PPPP/R1BQKBNR b": [("d7d5", 0.75), ("g7g6", 0.25)],
-
-        # 7. CẦM ĐEN CHỐNG 1.e4: Scandinavian Hiện đại (1...d5 2.exd5 Nf6) & Hyper-Accelerated Dragon (2...g6)
-        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b": [("d7d5", 0.46), ("c7c5", 0.36), ("g7g6", 0.18)],
-        "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4d5", 0.90), ("b1c3", 0.10)],
-        "rnbqkbnr/ppp1pppp/8/3P4/8/8/PPPP1PPP/RNBQKBNR b": [("g8f6", 0.82), ("d8d5", 0.18)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("g7g6", 0.58), ("d7d6", 0.26), ("b8c6", 0.16)],
-
-        # 8. CẦM ĐEN CHỐNG 1.d4: Chuỗi liên hoàn Budapest Gambit (1.d4 Nf6 2.c4 e5 3.dxe5 Ng4) & Albin Countergambit
-        "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b": [("g8f6", 0.70), ("d7d5", 0.18), ("f7f5", 0.12)],
-        "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b": [("e7e5", 0.62), ("c7c5", 0.24), ("g7g6", 0.14)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/2PP4/8/PP2PPPP/RNBQKBNR w": [("d4e5", 0.85), ("d4d5", 0.15)],
-        "rnbqkb1r/pppp1ppp/5n2/4P3/2P5/8/PP2PPPP/RNBQKBNR b": [("f6g4", 0.86), ("f6e4", 0.14)],
-        "rnbqkbnr/ppp1pppp/8/3p4/2PP4/8/PP2PPPP/RNBQKBNR b": [("e7e5", 0.56), ("c7c6", 0.28), ("e7e6", 0.16)],
+        # v3.5 Deterministic Repertoire: White Vienna (82%) + Evans (18%) | Black Dragon + Benko + Marshall + Fixed Counters
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w": [("e2e4", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.82), ("g1f3", 0.18)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkb1r/pppp1ppp/5n2/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("e4e5", 1)],
+        "rnb1kb1r/ppppqppp/5n2/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("d1e2", 1)],
+        "rnbqkbnr/pppp1ppp/8/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 0.78), ("d2d4", 0.22)],
+        "rnbqkb1r/ppp2ppp/5n2/3pp3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+        "rnbqkb1r/ppp2ppp/8/3pP3/4n3/2N5/PPPP2PP/R1BQKBNR w": [("d1f3", 0.72), ("g1f3", 0.28)],
+        "r1bqkb1r/ppp2ppp/2n5/3pP3/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("f1b5", 1)],
+        "rnbqkb1r/ppp3pp/8/3pPp2/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("d2d3", 1)],
+        "rnbqk2r/ppp1bppp/8/3pP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+        "rnbqk2r/ppp2ppp/8/2bpP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+        "rn1qkb1r/ppp2ppp/8/3pP3/4n1b1/2N2N2/PPPP2PP/R1BQKB1R w": [("d1e2", 1)],
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+        "r1bqkb1r/pppp1ppp/5n2/4n3/4P3/2N5/PPPP2PP/R1BQKBNR w": [("d2d4", 1)],
+        "rnbqk2r/pppp1ppp/5n2/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
+        "rnbqkb1r/ppp2ppp/3p1n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.86), ("f1c4", 0.14)],
+        "r1bqkbnr/pppp1ppp/2n5/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "r1bqkbnr/pppp1p1p/2n5/6p1/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 0.68), ("h2h4", 0.32)],
+        "r1bqkbnr/pppp1p1p/2n5/8/2B1Ppp1/2N2N2/PPPP2PP/R1BQK2R w": [("e1g1", 1)],
+        "r1bqk1nr/pppp1pbp/2n5/6p1/2B1Pp2/2N2N2/PPPP2PP/R1BQK2R w": [("d2d4", 1)],
+        "r1bqkbnr/ppp2ppp/2np4/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
+        "r1bqk1nr/ppppbppp/2n5/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "r1bqkbnr/ppp2ppp/2np4/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("d1g4", 1)],
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("f2f4", 0.78), ("d2d3", 0.22)],
+        "rnbqk1nr/pppp1ppp/8/2b1p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqk1nr/ppp2ppp/3p4/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "rnbqk1nr/pppp1ppp/8/2b5/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqk1nr/pppp1ppp/8/4p3/1b2P3/2N5/PPPP1PPP/R1BQKBNR w": [("d1g4", 0.85), ("f2f4", 0.15)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("f1c4", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("b2b4", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/4p3/1bB1P3/5N2/P1PP1PPP/RNBQK2R w": [("c2c3", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/b3p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/b7/2BpP3/2P2N2/P4PPP/RNBQK2R w": [("e1g1", 1)],
+        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+        "r1bqk1nr/ppppbppp/2n5/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+        "r1bqk1nr/pppp1ppp/2nb4/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
+        "r1bqk1nr/pppp1ppp/1bn5/4p3/1PB1P3/5N2/P1PP1PPP/RNBQK2R w": [("a2a4", 0.8), ("b4b5", 0.2)],
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("f3g5", 1)],
+        "r1bqkb1r/ppp2ppp/2n2n2/3pp1N1/2B1P3/8/PPPP1PPP/RNBQK2R w": [("e4d5", 1)],
+        "r1bqkb1r/ppp2ppp/2n5/3np1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("g5f7", 1)],
+        "r1bqkb1r/ppp2ppp/5n2/n2Pp1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("c4b5", 1)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("b1c3", 0.85), ("f3e5", 0.15)],
+        "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("d2d4", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkbnr/pp1ppp1p/6p1/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
+        "r1bqkbnr/pp1ppp1p/2n3p1/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
+        "r1bqk1nr/pp1pppbp/2n3p1/2p5/4PP2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1b5", 0.72), ("f1c4", 0.28)],
+        "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("f2f3", 1)],
+        "rnbqkbnr/pp2pppp/2p5/8/3Pp3/5P2/PPP3PP/RNBQKBNR w": [("f3e4", 1)],
+        "rnbqkbnr/pp3ppp/2p1p3/3p4/3PP3/5P2/PPP3PP/RNBQKBNR w": [("b1c3", 1)],
+        "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+        "rnbqkb1r/ppp2ppp/4pn2/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 0.78), ("c1g5", 0.22)],
+        "rnbqkb1r/pppn1ppp/4p3/3pP3/3P4/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqk1nr/ppp2ppp/4p3/3p4/1b1PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 1)],
+        "rnbqkbnr/ppp2ppp/4p3/8/3Pp3/2N5/PPP2PPP/R1BQKBNR w": [("c3e4", 1)],
+        "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4d5", 1)],
+        "rnb1kbnr/ppp1pppp/8/3q4/8/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
+        "rnbqkb1r/ppp1pppp/5n2/3P4/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.85), ("c2c4", 0.15)],
+        "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqkb1r/ppp1pppp/3p1n2/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+        "rnbqkb1r/ppp1pp1p/3p1np1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkbnr/pppppp1p/6p1/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqk1nr/ppppppbp/6p1/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
+        "rnbqk1nr/ppp1ppbp/3p2p1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4e5", 1)],
+        "rnbqkb1r/pppppppp/8/3nP3/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqkb1r/ppp1pppp/3p4/3nP3/3P4/8/PPP2PPP/RNBQKBNR w": [("c2c4", 1)],
+        "rnbqkb1r/ppp1pppp/1n1p4/4P3/2PP4/8/PP3PPP/RNBQKBNR w": [("f2f4", 1)],
+        "rnbqkbnr/p1pppppp/1p6/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b": [("c7c5", 0.62), ("e7e5", 0.38)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("d7d6", 1)],
+        "rnbqkbnr/pp2pppp/3p4/2p5/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("c5d4", 1)],
+        "rnbqkbnr/pp2pppp/3p4/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
+        "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b": [("g7g6", 1)],
+        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N1B3/PPP2PPP/R2QKB1R b": [("f8g7", 1)],
+        "rnbqk2r/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b": [("e8g8", 1)],
+        "rnbq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R b": [("b8c6", 1)],
+        "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/2KR1B1R b": [("d6d5", 0.9), ("c6d4", 0.1)],
+        "r1bq1rk1/pp2ppbp/2np1np1/8/2BNP3/2N1BP2/PPPQ2PP/R3K2R b": [("c8d7", 0.78), ("c6d4", 0.22)],
+        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N5/PPP1BPPP/R1BQK2R b": [("f8g7", 1)],
+        "rnbqkb1r/pp2pp1p/3p1np1/8/2BNP3/2N5/PPP2PPP/R1BQK2R b": [("f8g7", 1)],
+        "rnbqkb1r/pp2pp1p/3p1np1/8/3NPP2/2N5/PPP3PP/R1BQKB1R b": [("f8g7", 0.85), ("b8c6", 0.15)],
+        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N3P1/PPP2P1P/R1BQKB1R b": [("f8g7", 1)],
+        "rnbqkbnr/pp2pppp/3p4/1Bp5/4P3/5N2/PPPP1PPP/RNBQK2R b": [("c8d7", 1)],
+        "rnbqkbnr/pp2pppp/3p4/2p5/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("b8c6", 1)],
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("g7g6", 1)],
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N3P1/PPPP1P1P/R1BQKBNR b": [("g7g6", 1)],
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g7g6", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/2P5/PP1P1PPP/RNBQKBNR b": [("g8f6", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2p1P3/8/2P5/PP1P1PPP/RNBQKBNR b": [("f6d5", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/4PP2/8/PPPP2PP/RNBQKBNR b": [("d7d5", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("e7e6", 1)],
+        "rnbqkbnr/pp1ppppp/8/2p5/3PP3/8/PPP2PPP/RNBQKBNR b": [("c5d4", 1)],
+        "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b": [("d4c3", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("b8c6", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("a7a6", 1)],
+        "r1bqkbnr/1ppp1ppp/p1n5/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+        "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1 b": [("f8e7", 1)],
+        "r1bqk2r/1pppbppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQR1K1 b": [("b7b5", 1)],
+        "r1bqk2r/2ppbppp/p1n2n2/1p2p3/4P3/1B3N2/PPPP1PPP/RNBQR1K1 b": [("e8g8", 1)],
+        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("d7d5", 1)],
+        "r1bq1rk1/2p1bppp/p1n2n2/1p1Pp3/8/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("f6d5", 1)],
+        "r1bq1rk1/2p1bppp/p1n5/1p1nN3/8/1BP5/PP1P1PPP/RNBQR1K1 b": [("c6e5", 1)],
+        "r1bq1rk1/2p1bppp/p7/1p1nR3/8/1BP5/PP1P1PPP/RNBQ2K1 b": [("c7c6", 1)],
+        "r1bq1rk1/4bppp/p1p5/1p1nR3/3P4/1BP5/PP3PPP/RNBQ2K1 b": [("e7d6", 1)],
+        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/P3P3/1B3N2/1PPP1PPP/RNBQR1K1 b": [("c8b7", 1)],
+        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1B3N1P/PPPP1PP1/RNBQR1K1 b": [("c8b7", 1)],
+        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/3PP3/1B3N2/PPP2PPP/RNBQR1K1 b": [("d7d6", 1)],
+        "r1bqkbnr/1ppp1ppp/p1B5/4p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("d7c6", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
+        "r1bqkb1r/pppp1ppp/2n2n2/4p1N1/2B1P3/8/PPPP1PPP/RNBQK2R b": [("d7d5", 1)],
+        "r1bqkb1r/ppp2ppp/2n2n2/3Pp1N1/2B5/8/PPPP1PPP/RNBQK2R b": [("c6a5", 0.78), ("b7b5", 0.22)],
+        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R b": [("f6e4", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("e5d4", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
+        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g8f6", 1)],
+        "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/2N2N2/PPPP1PPP/R1BQK2R b": [("c6d4", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("g8f6", 1)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("d7d5", 1)],
+        "rnbqkb1r/ppp2ppp/5n2/3pP3/4P3/2N5/PPPP2PP/R1BQKBNR b": [("f6e4", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("g8f6", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/4PP2/8/PPPP2PP/RNBQKBNR b": [("e5f4", 1)],
+        "rnbqkbnr/pppp1ppp/8/8/4Pp2/5N2/PPPP2PP/RNBQKB1R b": [("g7g5", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b": [("e5d4", 1)],
+        "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b": [("g8f6", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b": [("c7c5", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2pP4/2P5/8/PP2PPPP/RNBQKBNR b": [("b7b5", 1)],
+        "rnbqkb1r/p2ppppp/5n2/1PpP4/8/8/PP2PPPP/RNBQKBNR b": [("a7a6", 1)],
+        "rnbqkb1r/3ppppp/P4n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("g7g6", 0.65), ("c8a6", 0.35)],
+        "rnbqkb1r/3ppp1p/P4np1/2pP4/8/2N5/PP2PPPP/R1BQKBNR b": [("c8a6", 1)],
+        "rnbqkb1r/3ppppp/pP3n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("d7d6", 0.65), ("d8b6", 0.35)],
+        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/4P3/PP3PPP/RNBQKBNR b": [("g7g6", 1)],
+        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/5P2/PP2P1PP/RNBQKBNR b": [("e7e6", 1)],
+        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/2N5/PP2PPPP/R1BQKBNR b": [("a6b5", 1)],
+        "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/5N2/PP2PPPP/RNBQKB1R b": [("g7g6", 0.78), ("b5c4", 0.22)],
+        "rnbqkb1r/p2ppppp/5n2/1ppP4/P1P5/8/1P2PPPP/RNBQKBNR b": [("b5b4", 1)],
+        "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/8/PPQ1PPPP/RNB1KBNR b": [("b5c4", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/5N2/PP2PPPP/RNBQKB1R b": [("c5d4", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/8/2PN4/8/PP2PPPP/RNBQKB1R b": [("e7e5", 0.8), ("g7g6", 0.2)],
+        "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/4P3/PP3PPP/RNBQKBNR b": [("c5d4", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2P5/2P5/8/PP2PPPP/RNBQKBNR b": [("e7e6", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/3P1B2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/4P3/PPP2PPP/RN1QKBNR b": [("d8b6", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/2P5/PP2PPPP/RN1QKBNR b": [("d8b6", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2pP4/5B2/8/PPP1PPPP/RN1QKBNR b": [("d8b6", 1)],
+        "rnbqkb1r/pppppppp/5n2/6B1/3P4/8/PPP1PPPP/RN1QKBNR b": [("f6e4", 1)],
+        "rnbqkb1r/pppppppp/8/8/3PnB2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/3P4/2N5/PPP1PPPP/R1BQKBNR b": [("d7d5", 1)],
+        "rnbqkb1r/ppp1pppp/5n2/3p4/3P1B2/2N5/PPP1PPPP/R2QKBNR b": [("c7c5", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/3P4/5N2/PPP1PPPP/RNBQKB1R b": [("c7c5", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2pP4/8/5N2/PPP1PPPP/RNBQKB1R b": [("b7b5", 1)],
+        "rnbqkb1r/pp1ppppp/5n2/2p5/3P4/4PN2/PPP2PPP/RNBQKB1R b": [("g7g6", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/3P4/4P3/PPP2PPP/RNBQKBNR b": [("c7c5", 1)],
+        "rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b": [("e7e5", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/2P5/2N5/PP1PPPPP/R1BQKBNR b": [("g8f6", 1)],
+        "rnbqkb1r/pppp1ppp/5n2/4p3/2P5/2N3P1/PP1PPP1P/R1BQKBNR b": [("d7d5", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/2P5/6P1/PP1PPP1P/RNBQKBNR b": [("g8f6", 1)],
+        "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b": [("g8f6", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/2P5/5N2/PP1PPPPP/RNBQKB1R b": [("c7c5", 1)],
+        "rnbqkb1r/pppppppp/5n2/8/8/5NP1/PPPPPP1P/RNBQKB1R b": [("d7d5", 1)],
+        "rnbqkbnr/pppppppp/8/8/5P2/8/PPPPP1PP/RNBQKBNR b": [("e7e5", 1)],
+        "rnbqkbnr/pppp1ppp/8/4P3/8/8/PPPPP1PP/RNBQKBNR b": [("d7d6", 1)],
+        "rnbqkbnr/ppp2ppp/3P4/8/8/8/PPPPP1PP/RNBQKBNR b": [("f8d6", 1)],
+        "rnbqkbnr/pppppppp/8/8/8/1P6/P1PPPPPP/RNBQKBNR b": [("e7e5", 1)],
+        "rnbqkbnr/pppp1ppp/8/4p3/8/1P6/PBPPPPPP/RN1QKBNR b": [("b8c6", 1)],
+        "rnbqkbnr/pppppppp/8/8/8/6P1/PPPPPP1P/RNBQKBNR b": [("d7d5", 1)],
+        "rnbqkbnr/ppp1pppp/8/3p4/8/6P1/PPPPPPBP/RNBQK1NR b": [("e7e5", 1)],
+        "rnbqkbnr/pppppppp/8/8/8/2N5/PPPPPPPP/R1BQKBNR b": [("d7d5", 1)],
     }
     _repertoire_ext = None
     _repertoire_mtime = 0.0
@@ -1895,8 +2027,8 @@ class HumanMoveSelector:
         if raw is None:
             return None
         if isinstance(raw, dict):
-            return raw.get("moves", []), float(raw.get("tol", 0.32)), bool(raw.get("engine_ok", True))
-        return raw, 0.32, True
+            return raw.get("moves", []), float(raw.get("tol", 0.95)), bool(raw.get("engine_ok", True))
+        return raw, 0.95, True
 
     detect_game_phase = staticmethod(ChessUtils.detect_game_phase)
     _is_threatened = staticmethod(ChessUtils.is_threatened)
@@ -2270,11 +2402,11 @@ class HumanMoveSelector:
         prev_last_m = b_before.peek() if b_before.move_stack else None
         is_opp_recap = bool(prev_last_m and last_m.to_square == prev_last_m.to_square and b_before.is_capture(last_m))
         b_key_opp = b_before.board_fen() + (" w" if b_before.turn == chess.WHITE else " b")
-        in_book = (board.fullmove_number <= 6 and ep_loss <= 0.015) or any(u == u_str for u, _ in cls.HUMAN_OPENING_BOOK.get(b_key_opp, []))
+        in_book = (board.fullmove_number <= 12 and ep_loss <= 0.015) or any(u == u_str for u, _ in cls.HUMAN_OPENING_BOOK.get(b_key_opp, []))
 
         if n_legal_opp == 1:
             sym, tag, col = ("□", "Bắt buộc", "#94a3b8")
-        elif in_book and board.fullmove_number <= 6:
+        elif in_book and board.fullmove_number <= 12:
             sym, tag, col = ("📖", "Sách", "#d97706")
         elif (not is_opp_recap) and ep_loss <= 0.020 and 0.44 <= ep_after <= 0.92 and opp_mate_before is None and cls._is_true_wintrcat_sacrifice(b_before, last_m):
             sym, tag, col = ("!!", "Xuất thần!", "#06b6d4")
@@ -2536,19 +2668,20 @@ class HumanMoveSelector:
         mv_num = board.fullmove_number
         pos_rng = random.Random(hash((board.board_fen(), int(board.turn), cls._games_played)))
 
-        # 1. Tu Khai Cuoc Ngoai repertoire.json + Trong so Tu Hoc tu memory.db
-        if human_mode >= 1 and mv_num <= 8 and not board.is_check():
+        # 1. Tu Khai Cuoc Co Dinh (Vienna/Evans + Dragon/Benko/Marshall + Fixed Counters toi nuoc 12)
+        if human_mode >= 1 and mv_num <= 12 and not board.is_check():
             b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
             entry = cls.get_book_entry(b_key)
-            if entry is not None and gap < 0.90:
+            if entry is not None and gap < 1.35:
                 book_opts, entry_tol, eng_ok = entry
                 if mode_str != "BOT" or eng_ok:
-                    book_tol = min(0.22, entry_tol) if mode_str == "BOT" else entry_tol
+                    book_tol = min(0.35, entry_tol) if mode_str == "BOT" else entry_tol
                     b_moves, b_weights = [], []
                     cand_map = {c.move.uci(): c for c in cs}
                     for u_str, w_prob in book_opts:
                         mv_b = chess.Move.from_uci(u_str)
-                        if mv_b in board.legal_moves and not ChessUtils.leaves_piece_hanging(board, mv_b):
+                        is_pawn_gambit = (board.piece_type_at(mv_b.from_square) == chess.PAWN)
+                        if mv_b in board.legal_moves and (is_pawn_gambit or not ChessUtils.leaves_piece_hanging(board, mv_b)):
                             if u_str in cand_map and (best.my_raw_ev - cand_map[u_str].my_raw_ev) <= book_tol:
                                 mem_mult = ADAPTIVE_MEM.get_opening_weight_mult(b_key, u_str)
                                 b_moves.append(cand_map[u_str])
@@ -2577,8 +2710,12 @@ class HumanMoveSelector:
                 chosen = best
             else:
                 allow_inacc = False
+                early_shield = (board.fullmove_number <= 15)
                 if mode_str == "BOT":
                     max_cp_loss, max_ep_loss = 0.08, 0.012
+                elif early_shield:
+                    # Khien chuan xac <= 15 nuoc dau: cam random inaccuracy, siet chat cp_loss/ep_loss
+                    max_cp_loss, max_ep_loss = (0.14, 0.020) if board.is_check() else (0.18, 0.025)
                 elif board.is_check():
                     max_cp_loss, max_ep_loss = 0.16, 0.022
                 else:
@@ -2612,11 +2749,12 @@ class HumanMoveSelector:
                         w = math.exp(-1.1 * idx_c - 10.0 * cp_loss + sharp_bonus + 0.35 * dna_only_sc)
                     elif has_maia:
                         prior_p = max(0.020, 0.82 * c.human_prob + 0.18 * c.matilda_prob)
-                        cp_pen = 1.90 if allow_inacc else 2.85
+                        cp_pen = 4.20 if early_shield else (1.90 if allow_inacc else 2.85)
                         w = (prior_p ** 1.15) * math.exp(0.15 * prior_sc + 0.30 * dna_only_sc - cp_pen * cp_loss)
                     else:
                         prior_p = max(0.025, c.matilda_prob)
-                        w = (prior_p ** 1.05) * math.exp(0.30 * dna_only_sc - 2.60 * cp_loss - 0.18 * idx_c)
+                        cp_pen_fb = 4.00 if early_shield else 2.60
+                        w = (prior_p ** 1.05) * math.exp(0.30 * dna_only_sc - cp_pen_fb * cp_loss - 0.18 * idx_c)
 
                     safe_cands.append(c)
                     safe_weights.append(max(0.001, w))
@@ -3530,21 +3668,42 @@ def solve_piece_types(sqs, sims, color=None, hint_board=None, locked_counts=None
     BIG = 1e6
     if hint_board is not None and color is not None and len(hint_board.piece_map()) > 0:
         inv = (locked_counts or {}).get(color, {})
-        q_c = min(2, max(1, inv.get(chess.QUEEN, len(hint_board.pieces(chess.QUEEN, color)))))
-        r_c = min(2, max(2, inv.get(chess.ROOK, len(hint_board.pieces(chess.ROOK, color)))))
-        n_c = min(2, max(2, inv.get(chess.KNIGHT, len(hint_board.pieces(chess.KNIGHT, color)))))
+        hb_q = len(hint_board.pieces(chess.QUEEN, color))
+        hb_r = len(hint_board.pieces(chess.ROOK, color))
+        hb_n = len(hint_board.pieces(chess.KNIGHT, color))
+        hb_p = len(hint_board.pieces(chess.PAWN, color))
+        # Bao toan chinh xac so luong Hau/Xe/Ma/Tuong hien co tu hint_board (KHONG ep max(1, ...) lam bien Tuong thanh Hau!)
+        q_c = min(2, inv.get(chess.QUEEN, hb_q))
+        r_c = min(2, inv.get(chess.ROOK, hb_r))
+        n_c = min(2, inv.get(chess.KNIGHT, hb_n))
         b_sqs = list(hint_board.pieces(chess.BISHOP, color))
-        b_l = min(1, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 1))
-        b_d = min(1, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 0))
+        b_l = min(2, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 1))
+        b_d = min(2, sum(1 for s_i in b_sqs if ((s_i & 7) + (s_i >> 3)) % 2 == 0))
+        promo_rank = 7 if color == chess.WHITE else 0
+        has_promo_cand = any((sq >> 3) == promo_rank and hint_board.piece_at(sq) is None for sq in sqs)
         slots = (
             [(chess.KING, None, -50.0)]
             + [(chess.QUEEN, None, 0.0)] * q_c
             + [(chess.ROOK, None, 0.0)] * r_c
             + [(chess.KNIGHT, None, 0.0)] * n_c
-            + [(chess.BISHOP, 1, 0.0)] * max(1, b_l)
-            + [(chess.BISHOP, 0, 0.0)] * max(1, b_d)
-            + [(chess.PAWN, None, 0.0)] * 8
+            + [(chess.BISHOP, 1, 0.0)] * b_l
+            + [(chess.BISHOP, 0, 0.0)] * b_d
+            + [(chess.PAWN, None, 0.0)] * min(8, max(hb_p, 0))
         )
+        # Chi cho phep slot phong cap (voi phat nang) neu thuc su co Tot vua phong len hang 8/1
+        if has_promo_cand and hb_p > 0:
+            slots.append((chess.QUEEN, None, 2.35))
+            slots.append((chess.KNIGHT, None, 2.55))
+        # Neu van thieu slot (hiem gap khi hint_board cu bi mat nhieu quan), mo rong them voi phat nang
+        if n > len(slots):
+            slots += [
+                (chess.PAWN, None, 1.50),
+                (chess.BISHOP, 1, 1.80),
+                (chess.BISHOP, 0, 1.80),
+                (chess.KNIGHT, None, 1.80),
+                (chess.ROOK, None, 1.90),
+                (chess.QUEEN, None, 2.60),
+            ]
     else:
         slots = (
             [(chess.KING, None, -50.0)]
@@ -3555,7 +3714,7 @@ def solve_piece_types(sqs, sims, color=None, hint_board=None, locked_counts=None
             + [(chess.PAWN, None, 0.0)] * 8
         )
         if n <= 8:
-            slots += [(chess.QUEEN, None, 2.20)]
+            slots += [(chess.QUEEN, None, 2.40)]
 
     if n > len(slots):
         return None
@@ -3570,8 +3729,8 @@ def solve_piece_types(sqs, sims, color=None, hint_board=None, locked_counts=None
             if (pt == chess.PAWN and r in (0, 7)) or (pt == chess.BISHOP and par is not None and light != par):
                 row.append(BIG)
             else:
-                # Ưu tiên giữ nguyên loại quân ở các ô không di chuyển nếu có hint_board hợp lệ
-                hint_adj = (-0.55 if pt == h_pt else 0.12) if h_pt else 0.0
+                # Khoa chat danh tinh quan o cac o khong di chuyen de KHONG BAO GIO doi cho Tuong <-> Hau!
+                hint_adj = (-2.60 if pt == h_pt else 0.45) if h_pt else 0.0
                 row.append((1.0 - sim[pt]) + extra + hint_adj)
         cost.append(row)
     assign = _hungarian_min_cost(cost)
@@ -5758,6 +5917,7 @@ class AssistantController:
         self._chat_lock = threading.Lock()
         self.last_auto_fen = ""
         self.last_premove_fen = ""
+        self.bullet_planner = BulletPredictionPlanner()
         self.elo_idx = 0
         self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0]
         self.tc_idx = 0
@@ -6507,6 +6667,8 @@ class AssistantController:
         return None
 
     def _manual_resync(self, obs: VisionObservation, allow_hint: bool = True):
+        self.bullet_planner.reset()
+        self.last_premove_fen = ""
         with self.board_lock:
             cur = self.board.copy()
 
@@ -6538,6 +6700,54 @@ class AssistantController:
             if hw != hb_c:
                 inferred_turn = chess.BLACK if hw > hb_c else chess.WHITE
 
+        # BAO TOAN DANH TINH QUAN TRUC TIEP: Neu moi ben chi co <=1 quan doi vi tri,
+        # chuyen thang loai quan tu o cu sang o moi -> KHONG BAO GIO doan nham Tuong thanh Hau!
+        if use_hint:
+            w_vac = list(chess.scan_forward(cur_w & ~obs.white_bb))
+            w_app = list(chess.scan_forward(obs.white_bb & ~cur_w))
+            b_vac = list(chess.scan_forward(cur_b & ~obs.black_bb))
+            b_app = list(chess.scan_forward(obs.black_bb & ~cur_b))
+            if len(w_app) <= 1 and len(b_app) <= 1 and len(w_app) <= len(w_vac) and len(b_app) <= len(b_vac):
+                rebuilt = chess.Board(None)
+                for sq_u in chess.scan_forward((cur_w & obs.white_bb) | (cur_b & obs.black_bb)):
+                    if p_old := cur.piece_at(sq_u):
+                        rebuilt.set_piece_at(sq_u, p_old)
+                ok_direct = True
+                for color_c, vac_list, app_list in ((chess.WHITE, w_vac, w_app), (chess.BLACK, b_vac, b_app)):
+                    if len(app_list) == 1:
+                        to_sq = app_list[0]
+                        # Chon o roi di hop ly nhat (uu tien o vac co quan co the di den to_sq)
+                        chosen_p = None
+                        for vsq in vac_list:
+                            vp = cur.piece_at(vsq)
+                            if vp is None:
+                                continue
+                            # Kiem tra nhanh mau o neu la Tuong
+                            if vp.piece_type == chess.BISHOP and (((vsq & 7) + (vsq >> 3)) % 2 != ((to_sq & 7) + (to_sq >> 3)) % 2):
+                                continue
+                            chosen_p = vp
+                            break
+                        if chosen_p is None and vac_list:
+                            chosen_p = cur.piece_at(vac_list[0])
+                        if chosen_p is None:
+                            ok_direct = False
+                            break
+                        promo_r = 7 if color_c == chess.WHITE else 0
+                        if chosen_p.piece_type == chess.PAWN and (to_sq >> 3) == promo_r:
+                            chosen_p = chess.Piece(chess.QUEEN, color_c)
+                        rebuilt.set_piece_at(to_sq, chosen_p)
+                if ok_direct:
+                    rebuilt.turn = inferred_turn
+                    rebuilt.castling_rights = cur.castling_rights
+                    self.vision.enforce_castling_locks(rebuilt)
+                    rebuilt.ep_square = None
+                    rebuilt.fullmove_number = max(1, cur.fullmove_number)
+                    if rebuilt.status() & chess.STATUS_OPPOSITE_CHECK:
+                        rebuilt.turn = not rebuilt.turn
+                    if rebuilt.is_valid() and _mismatch(_board_state(rebuilt), obs.state) == 0:
+                        self._commit_board(rebuilt, obs, clear_hist=False)
+                        return
+
         if ib := self.vision.build_board_from_image(obs, hint_b, default_turn=inferred_turn):
             if use_hint and changed_sqs <= 8:
                 ib_merged = ib.copy()
@@ -6546,6 +6756,24 @@ class AssistantController:
                 for sq_u in chess.scan_forward(unchanged_w | unchanged_b):
                     if p_old := cur.piece_at(sq_u):
                         ib_merged.set_piece_at(sq_u, p_old)
+                # Khoa bao toan so luong Hau: chan tuyet doi viec merge tao ra Hau ao (Tuong -> Hau)!
+                for color_c, cur_bb, obs_bb in ((chess.WHITE, cur_w, obs.white_bb), (chess.BLACK, cur_b, obs.black_bb)):
+                    old_q_cnt = len(cur.pieces(chess.QUEEN, color_c))
+                    new_q_sqs = list(ib_merged.pieces(chess.QUEEN, color_c))
+                    if len(new_q_sqs) > old_q_cnt:
+                        promo_r = 7 if color_c == chess.WHITE else 0
+                        app_sqs = list(chess.scan_forward(obs_bb & ~cur_bb))
+                        vac_sqs = list(chess.scan_forward(cur_bb & ~obs_bb))
+                        pawn_promoted = (len(ib_merged.pieces(chess.PAWN, color_c)) < len(cur.pieces(chess.PAWN, color_c))) and any((sq >> 3) == promo_r for sq in app_sqs)
+                        if not pawn_promoted:
+                            vac_pts = [cur.piece_at(vs).piece_type for vs in vac_sqs if cur.piece_at(vs) and cur.piece_at(vs).piece_type != chess.QUEEN]
+                            for qsq in new_q_sqs:
+                                if qsq in app_sqs and vac_pts:
+                                    # Khoi phuc dung loai quan bi bien nham thanh Hau (uu tien Tuong cung mau o)
+                                    repl_pt = vac_pts.pop(0)
+                                    ib_merged.set_piece_at(qsq, chess.Piece(repl_pt, color_c))
+                                    if len(ib_merged.pieces(chess.QUEEN, color_c)) <= old_q_cnt:
+                                        break
                 ib_merged.turn = inferred_turn
                 if ib_merged.status() & chess.STATUS_OPPOSITE_CHECK:
                     ib_merged.turn = not ib_merged.turn
@@ -6582,6 +6810,7 @@ class AssistantController:
             self._commit_board(nb, obs, clear_hist=True)
             self.last_auto_fen = ""
             self.last_premove_fen = ""
+            self.bullet_planner.reset()
             self._last_chat_sent_key = ""
             self._last_chat_sent_ts = 0.0
             self._pending_manual_chat = None
@@ -6605,6 +6834,8 @@ class AssistantController:
                     break
                 bc.pop()
                 if _mismatch(_board_state(bc), obs.state) == 0:
+                    self.bullet_planner.reset()
+                    self.last_premove_fen = ""
                     self._commit_board(bc, obs)
                     self.request_analysis(self.board_snapshot.copy(), prefix=f"[Lùi {steps} nước]")
                     return True
@@ -6782,12 +7013,27 @@ class AssistantController:
                 self._pending_manual_chat = None
                 self._dispatch_auto_chat(_pm_msg, _pm_fk, self.frame.get_board_screen_roi(), followup_text=_pm_fup)
 
-            if (not my_turn) and self.auto_play and (not b_an.is_game_over()) and (not self.game_finished_reported) and s_left_now <= 10.0 and bm and pm:
+            is_bullet_1p_mode = (getattr(self, "match_total_secs", 180.0) <= 65.0)
+            my_c_now = chess.BLACK if self.flipped else chess.WHITE
+
+            # Bullet 1p (<=65s): Chi du doan truoc DUNG 1 nuoc trong RAM (KHONG dat premove do len web tranh nhieu Vision & lech ban co khi MISS!)
+            if (not my_turn) and self.auto_play and is_bullet_1p_mode and (not b_an.is_game_over()) and (not self.game_finished_reported):
                 pm_fkey = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
                 if pm_fkey != getattr(self, "last_premove_fen", ""):
+                    self.last_premove_fen = pm_fkey
+                    pv_seed = list(getattr(res.candidates[0], "pv", []) or []) if res.candidates else []
+                    steps_b = self.bullet_planner.plan_batch(b_an, my_c_now, pv_moves=pv_seed, desired_depth=1)
+                    if steps_b:
+                        st0 = steps_b[0]
+                        self.log("BULLET-1P", f"Chuẩn bị sẵn 1 nước (#{self.bullet_planner.batch_id}): {st0.expected_opp_uci}→{st0.my_premove_uci} (không tô đỏ web)")
+
+            # Premove vat ly tren web CHI cho phep khi can gio <=10s va dat chuan an toan tuyet doi (RecaptureAutoCancel / UltraLowClockSafe)
+            if (not my_turn) and self.auto_play and (not b_an.is_game_over()) and (not self.game_finished_reported) and s_left_now <= 10.0 and bm and pm:
+                pm_fkey_safe = "safe:" + b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
+                if pm_fkey_safe != getattr(self, "last_premove_fen", ""):
                     pm_mv, pm_reason = HumanLogicEngine.select_safe_premove(b_an, bm, pm, secs_left=s_left_now)
                     if pm_mv is not None:
-                        self.last_premove_fen = pm_fkey
+                        self.last_premove_fen = pm_fkey_safe
                         def _do_premove(mv_p=pm_mv, opp_p=bm, rsn=pm_reason, v=ver, sl=s_left_now):
                             time.sleep(random.uniform(0.14, 0.28))
                             if not self.running or not self.auto_play or getattr(self, "is_auto_hidden", False) or self.analysis_version != v or self.game_finished_reported:
@@ -6801,10 +7047,15 @@ class AssistantController:
                                 if self.board.turn == my_c_chk:
                                     return
                             roi_p = self.frame.get_board_screen_roi()
-                            ok_pm = HumanAutoPlayer.execute_premove(
-                                mv_p, roi_p, self.flipped,
-                                lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported or (not self.browser_detector.is_chess_context_active())
-                            )
+                            self.auto_moving = True
+                            try:
+                                ok_pm = HumanAutoPlayer.execute_premove(
+                                    mv_p, roi_p, self.flipped,
+                                    lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported or (not self.browser_detector.is_chess_context_active())
+                                )
+                                time.sleep(0.08)
+                            finally:
+                                self.auto_moving = False
                             if ok_pm:
                                 self.log("PREMOVE", f"Cạn giờ ({sl:.1f}s) -> Đặt sẵn premove an toàn {mv_p.uci()} ({rsn}, dự đoán {opp_p.uci()})")
                         threading.Thread(target=_do_premove, daemon=True).start()
@@ -6827,6 +7078,19 @@ class AssistantController:
                     est_motor_s = HumanAutoPlayer.estimate_move_motor_sec(bm, roi_est, self.flipped, urgency=urgency)
                     _floor_rem = random.uniform(0.025, 0.085) if (is_fast_reflex or s_left < 18.0) else random.uniform(0.11, 0.24)
                     rem = max(_floor_rem, w_s - el_s * random.uniform(0.82, 0.94) - est_motor_s * 0.88)
+
+                    # Bullet 1p Resolution (1-Move Safe): khop nuoc du doan trong RAM (HIT + tu can bang) hoac bo qua di chuan theo the co thuc (MISS)
+                    if is_bullet_1p_mode and opp_mv_obj is not None:
+                        b_res = self.bullet_planner.resolve_opponent_move(b_an, opp_mv_obj, secs_left=s_left)
+                        if b_res.get("status") == "HIT" and b_res.get("move") in b_an.legal_moves:
+                            bm = b_res["move"]
+                            rem = max(0.05, float(b_res["delay_s"]) - est_motor_s * 0.55)
+                            urgency = _clamp(float(b_res.get("urgency", urgency)), 1.25, 1.88)
+                            self.log("BULLET-1P", f"{b_res.get('log_tag', 'Khớp dự đoán')} -> {bm.uci()} ({rem:.2f}s)")
+                        elif b_res.get("status") in ("MISS", "UNSAFE_CANCEL"):
+                            rem = max(float(b_res.get("delay_s", 0.35)), min(rem, 0.85))
+                            self.log("BULLET-1P", f"{b_res.get('log_tag', 'Sai dự đoán')} -> Hủy dự đoán cũ & đánh chuẩn theo thế cờ thực ({rem:.2f}s)")
+
                     self.auto_deadline = time.perf_counter() + rem + 2.6
                     taunt_now = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
                     taunt_follow_now = str(getattr(self.analyzer, "last_taunt_followup", "") or "").strip()
@@ -7002,6 +7266,7 @@ class AssistantController:
                             self._commit_board(mb, obs, clear_hist=True)
                         self.last_auto_fen = ""
                         self.last_premove_fen = ""
+                        self.bullet_planner.reset()
                         self._last_chat_sent_key = ""
                         self._last_chat_sent_ts = 0.0
                         self._pending_manual_chat = None
@@ -7105,6 +7370,8 @@ class AssistantController:
                         self._sync_clock_immediate(sct, roi, is_new_game=False)
                         self.signals.update_ui.emit({"vision_state": obs.state, "show_grid": False})
                         self.last_auto_fen = ""
+                        self.last_premove_fen = ""
+                        self.bullet_planner.reset()
                         self._last_req_key = None
                         self.request_analysis(self.board_snapshot.copy(), prefix="[⚡ Đã đồng bộ]")
                     streak = 0

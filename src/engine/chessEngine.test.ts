@@ -5,9 +5,11 @@ import {
   analyzePosition,
   classifyMove,
   computeSEE,
+  EngineCandidate,
   evaluateBoardCp,
   expectedPoints,
   findHangingPieces,
+  PositionAnalysis,
 } from './chessCore';
 import {
   buildHumanTypingPlan,
@@ -16,7 +18,19 @@ import {
   generateQuickTaunt,
   scoreHumiliationMove,
 } from './humiliationEngine';
-import { HumanMimicrySession, selectSafePremove, softBound } from './humanMimicry';
+import {
+  EARLY_PRECISION_SHIELD_MAX_MOVE,
+  HumanMimicrySession,
+  PERSONA_ARCHETYPES,
+  selectSafePremove,
+  softBound,
+} from './humanMimicry';
+import {
+  exportRepertoireAsPlainBook,
+  getCompiledRepertoire,
+  lookupRepertoire,
+} from './openingRepertoire';
+import { BulletPredictionEngine } from './bulletPredictor';
 import { generateUpgradedPythonSuite } from './pythonSuiteGenerator';
 import {
   buildSideBySideAscii,
@@ -474,6 +488,481 @@ test('humiliationEngine v3.4: enforces human-realistic chat frequency (budget <=
   assert.ok(totalGenerated >= 10, `Expected enough samples, got ${totalGenerated}`);
   assert.ok(shortCount / totalGenerated >= 0.25, `Expected natural micro-reaction share >=25%, got ${shortCount}/${totalGenerated}`);
 });
+
+test('openingRepertoire v3.5: compiles all lines legally and enforces White Vienna(primary)/Evans(secondary) + Black Dragon/Benko/Marshall + Fixed Counters', () => {
+  const compiled = getCompiledRepertoire();
+  assert.ok(compiled.size >= 150, `Expected rich deterministic repertoire >= 150 positions, got ${compiled.size}`);
+
+  // Helper to advance SAN moves and lookup repertoire
+  const lookupAfter = (moves: string[]) => {
+    const c = new Chess();
+    for (const m of moves) {
+      const ok = c.move(m);
+      assert.ok(ok, `Setup move ${m} must be legal in sequence [${moves.join(' ')}]`);
+    }
+    return lookupRepertoire(c.fen());
+  };
+
+  // White Move 1: 100% 1.e4
+  const w1 = lookupAfter([]);
+  assert.ok(w1 && w1.choices.length === 1 && w1.choices[0].uci === 'e2e4');
+
+  // White vs 1...e5: Vienna Gambit (2.Nc3 ~82%) primary, Evans Gambit (2.Nf3 ~18%) secondary
+  const wVsE5 = lookupAfter(['e4', 'e5']);
+  assert.ok(wVsE5);
+  const viennaChoice = wVsE5!.choices.find((ch) => ch.uci === 'b1c3');
+  const evansChoice = wVsE5!.choices.find((ch) => ch.uci === 'g1f3');
+  assert.ok(viennaChoice && evansChoice);
+  assert.ok(viennaChoice!.weight >= 0.75, `Vienna must be dominant, got ${viennaChoice!.weight}`);
+  assert.ok(evansChoice!.weight > 0 && evansChoice!.weight <= 0.25, `Evans must be secondary, got ${evansChoice!.weight}`);
+
+  // Vienna Gambit 3.f4!
+  const wViennaF4 = lookupAfter(['e4', 'e5', 'Nc3', 'Nf6']);
+  assert.ok(wViennaF4 && wViennaF4.choices[0].uci === 'f2f4');
+
+  // Evans Gambit 4.b4!!
+  const wEvansB4 = lookupAfter(['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5']);
+  assert.ok(wEvansB4 && wEvansB4.choices[0].uci === 'b2b4');
+
+  // Black vs 1.e4: only Sicilian Dragon (c5) & Marshall Attack (e5)
+  const bVsE4 = lookupAfter(['e4']);
+  assert.ok(bVsE4);
+  const bE4Ucis = bVsE4!.choices.map((c) => c.uci).sort();
+  assert.deepEqual(bE4Ucis, ['c7c5', 'e7e5']);
+
+  // Sicilian Dragon 5...g6!
+  const bDragonG6 = lookupAfter(['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3']);
+  assert.ok(bDragonG6 && bDragonG6.choices[0].uci === 'g7g6');
+
+  // Marshall Attack 8...d5!!
+  const bMarshallD5 = lookupAfter(['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', 'Be7', 'Re1', 'b5', 'Bb3', 'O-O', 'c3']);
+  assert.ok(bMarshallD5 && bMarshallD5.choices[0].uci === 'd7d5');
+
+  // Benko Gambit 1.d4 Nf6 2.c4 c5 3.d5 b5!! 4.cxb5 a6!
+  const bBenkoB5 = lookupAfter(['d4', 'Nf6', 'c4', 'c5', 'd5']);
+  assert.ok(bBenkoB5 && bBenkoB5.choices[0].uci === 'b7b5');
+  const bBenkoA6 = lookupAfter(['d4', 'Nf6', 'c4', 'c5', 'd5', 'b5', 'cxb5']);
+  assert.ok(bBenkoA6 && bBenkoA6.choices[0].uci === 'a7a6');
+
+  // Deterministic Fixed Counters (not random!) when opponent deviates outside the 3 core openings
+  const bVsLondon = lookupAfter(['d4', 'Nf6', 'Bf4']);
+  assert.ok(bVsLondon && bVsLondon.isFixedCounter && bVsLondon.choices[0].uci === 'c7c5');
+  const bVsLondonQb6 = lookupAfter(['d4', 'Nf6', 'Bf4', 'c5', 'e3']);
+  assert.ok(bVsLondonQb6 && bVsLondonQb6.isFixedCounter && bVsLondonQb6.choices[0].uci === 'd8b6');
+  const bVsTrompowsky = lookupAfter(['d4', 'Nf6', 'Bg5']);
+  assert.ok(bVsTrompowsky && bVsTrompowsky.isFixedCounter && bVsTrompowsky.choices[0].uci === 'f6e4');
+  const bVsAlapin = lookupAfter(['e4', 'c5', 'c3']);
+  assert.ok(bVsAlapin && bVsAlapin.isFixedCounter && bVsAlapin.choices[0].uci === 'g8f6');
+  const bVsEnglish = lookupAfter(['c4']);
+  assert.ok(bVsEnglish && bVsEnglish.isFixedCounter && bVsEnglish.choices[0].uci === 'e7e5');
+  const bVsBird = lookupAfter(['f4']);
+  assert.ok(bVsBird && bVsBird.isFixedCounter && bVsBird.choices[0].uci === 'e7e5');
+
+  // Plain book export for Python sync is non-empty and matches compiled size
+  const plain = exportRepertoireAsPlainBook();
+  assert.equal(Object.keys(plain).length, compiled.size);
+});
+
+test('humanMimicry & humiliationEngine v3.5: executes Vienna/Benko/Marshall moves in session, applies Manic Chaos scoring, and syncs Python suite', () => {
+  assert.equal(PERSONA_ARCHETYPES[0].id, 'berserker');
+
+  // 1. Across 25 seeded games vs 1...e5, White chooses Vienna (b1c3) majority & Evans (g1f3) secondary
+  let viennaCount = 0;
+  let evansCount = 0;
+  const afterE4E5 = new Chess();
+  afterE4E5.move('e4');
+  afterE4E5.move('e5');
+  const analysisE4E5 = analyzePosition(afterE4E5.fen(), 2, 5);
+  for (let seed = 1; seed <= 25; seed++) {
+    const sess = new HumanMimicrySession('berserker', 2200, createSeededRng(seed * 31));
+    const dec = sess.chooseMove({
+      chess: new Chess(afterE4E5.fen()),
+      analysis: analysisE4E5,
+      intensity: 'humiliate',
+      oppLastClassification: null,
+      secsLeft: 290,
+      totalSecs: 300,
+      fastDemoScale: 1.0,
+    });
+    assert.ok(dec !== null);
+    assert.equal(dec!.isBookMove, true);
+    if (dec!.candidate.uci === 'b1c3') viennaCount++;
+    if (dec!.candidate.uci === 'g1f3') evansCount++;
+  }
+  assert.equal(viennaCount + evansCount, 25, 'White vs 1...e5 should stick strictly to Vienna/Evans repertoire');
+  assert.ok(viennaCount > evansCount, `Expected Vienna (${viennaCount}) > Evans (${evansCount})`);
+  assert.ok(evansCount >= 1, `Expected secondary Evans Gambit to appear at least once, got ${evansCount}`);
+
+  // 2. Benko Gambit 3...b5!! is played even if shallow search ranks it slightly below quiet moves
+  const benkoPos = new Chess();
+  for (const mv of ['d4', 'Nf6', 'c4', 'c5', 'd5']) benkoPos.move(mv);
+  const benkoAn = analyzePosition(benkoPos.fen(), 2, 5);
+  const bSess = new HumanMimicrySession('berserker', 2200, createSeededRng(17));
+  const bDec = bSess.chooseMove({
+    chess: new Chess(benkoPos.fen()),
+    analysis: benkoAn,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 280,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(bDec !== null);
+  assert.equal(bDec!.candidate.uci, 'b7b5', `Expected Benko Gambit b7b5, got ${bDec!.candidate.uci}`);
+  assert.ok(bDec!.openingLineVi?.includes('Benko'));
+
+  // 3. Manic Berserker style: penalizes boring queen-trade in equal sharp position and rewards flank/king-zone attack
+  const sharpFen = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 10';
+  const sharpChess = new Chess(sharpFen);
+  const sharpAn = analyzePosition(sharpFen, 2, 6);
+  const bestCand = sharpAn.candidates[0];
+  // Synthetic flank storm h2h4 vs quiet retreat g2g3 (evaluated equally)
+  const h4Move = sharpChess.moves({ verbose: true }).find((m) => m.from === 'h2' && m.to === 'h4')!;
+  const kb1Move = sharpChess.moves({ verbose: true }).find((m) => m.from === 'c1' && m.to === 'b1')!;
+  assert.ok(h4Move && kb1Move);
+  const h4Score = scoreHumiliationMove({
+    chess: sharpChess,
+    candidate: { ...bestCand, move: h4Move, uci: 'h2h4', san: 'h4', myEval: bestCand.myEval - 0.1, motifs: [] },
+    bestCandidate: bestCand,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    oppHungPieceValue: 0,
+  });
+  const kb1Score = scoreHumiliationMove({
+    chess: sharpChess,
+    candidate: { ...bestCand, move: kb1Move, uci: 'c1b1', san: 'Kb1', myEval: bestCand.myEval - 0.1, motifs: [] },
+    bestCandidate: bestCand,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    oppHungPieceValue: 0,
+  });
+  assert.equal(h4Score.manicActive, true);
+  assert.ok(h4Score.chaosScore > kb1Score.chaosScore, `Expected flank storm h4 (${h4Score.chaosScore}) > passive Kb1 (${kb1Score.chaosScore})`);
+
+  // 4. Python suite v3.5 sync check
+  const files = generateUpgradedPythonSuite({});
+  assert.ok(files[0].code.includes('OPENING_REPERTOIRE_BOOK'));
+  assert.ok(files[0].code.includes('Berserker'));
+  assert.ok(files[0].code.includes('Thí quân điên cuồng!'));
+  assert.ok(files[0].code.includes('b7b5'), 'Python book must include Benko Gambit b7b5');
+  assert.ok(files[0].code.includes('b2b4'), 'Python book must include Evans Gambit b2b4');
+});
+
+test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging moves on moves <=15 while keeping opening gambits & post-15 variance intact', () => {
+  assert.equal(EARLY_PRECISION_SHIELD_MAX_MOVE, 15);
+
+  // Non-book middlegame position on move 14 & 15 vs same board on move 16 & 24
+  const fenMove14 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 14';
+  const fenMove15 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 15';
+  const fenMove16 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 16';
+  const fenMove24 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 24';
+
+  const makeControlledAnalysis = (fen: string): PositionAnalysis => {
+    const c = new Chess(fen);
+    const legal = c.moves({ verbose: true });
+    const kb1 = legal.find((m) => m.from === 'c1' && m.to === 'b1')!;
+    const g4 = legal.find((m) => m.from === 'g2' && m.to === 'g4')!;
+    const h4 = legal.find((m) => m.from === 'h2' && m.to === 'h4')!;
+    const bc4 = legal.find((m) => m.from === 'f1' && m.to === 'c4')!;
+    const bh6 = legal.find((m) => m.from === 'e3' && m.to === 'h6')!;
+    assert.ok(kb1 && g4 && h4 && bc4 && bh6);
+
+    const cands: EngineCandidate[] = [
+      {
+        move: kb1,
+        uci: 'c1b1',
+        san: kb1.san,
+        evalWhite: 0.65,
+        myEval: 0.65,
+        mate: null,
+        myMate: null,
+        pv: ['c1b1'],
+        motifs: [],
+        seeGain: 0,
+        leavesHanging: false,
+      },
+      {
+        move: g4,
+        uci: 'g2g4',
+        san: g4.san,
+        evalWhite: 0.51, // cpLoss = 0.14 (within 0.24 shield -> allowed sharp move)
+        myEval: 0.51,
+        mate: null,
+        myMate: null,
+        pv: ['g2g4'],
+        motifs: [],
+        seeGain: 0,
+        leavesHanging: false,
+      },
+      {
+        move: h4,
+        uci: 'h2h4',
+        san: h4.san,
+        evalWhite: 0.23, // cpLoss = 0.42 (exceeds 0.24 early shield -> MUST be blocked on <= 15)
+        myEval: 0.23,
+        mate: null,
+        myMate: null,
+        pv: ['h2h4'],
+        motifs: [],
+        seeGain: 0,
+        leavesHanging: false,
+      },
+      {
+        move: bc4,
+        uci: 'f1c4',
+        san: bc4.san,
+        evalWhite: 0.47, // cpLoss = 0.18 but leavesHanging=true & not sacrifice -> MUST be blocked on <= 15
+        myEval: 0.47,
+        mate: null,
+        myMate: null,
+        pv: ['f1c4'],
+        motifs: [],
+        seeGain: 0,
+        leavesHanging: true,
+      },
+      {
+        move: bh6,
+        uci: 'e3h6',
+        san: bh6.san,
+        evalWhite: -8.0, // Walks into forced mate -> MUST be blocked
+        myEval: -8.0,
+        mate: -2,
+        myMate: -2,
+        pv: ['e3h6'],
+        motifs: [],
+        seeGain: 0,
+        leavesHanging: true,
+      },
+    ];
+
+    return {
+      fen,
+      phase: 'MIDDLEGAME',
+      tension: 0.45,
+      evalWhite: 0.65,
+      mate: null,
+      candidates: cands,
+      hangingSquares: [],
+      threatMoveSan: null,
+    };
+  };
+
+  // 1. Moves 14 and 15: Shield active, NEVER selects sloppy (h2h4), hanging (f1c4), or mate-blunder (e3h6)
+  for (const fen of [fenMove14, fenMove15]) {
+    const an = makeControlledAnalysis(fen);
+    for (let seed = 1; seed <= 30; seed++) {
+      const sess = new HumanMimicrySession('berserker', 1650, createSeededRng(seed * 23));
+      const dec = sess.chooseMove({
+        chess: new Chess(fen),
+        analysis: an,
+        intensity: 'humiliate',
+        oppLastClassification: null,
+        secsLeft: 240,
+        totalSecs: 300,
+        fastDemoScale: 1.0,
+      });
+      assert.ok(dec !== null);
+      assert.equal(dec!.isEarlyShieldActive, true);
+      assert.ok(dec!.delayFactors.includes('Shield15'), 'Non-book shielded move must tag Shield15');
+      assert.ok(
+        dec!.candidate.uci === 'c1b1' || dec!.candidate.uci === 'g2g4',
+        `Early shield on move ${new Chess(fen).moveNumber()} leaked sloppy/hanging move: ${dec!.candidate.uci}`
+      );
+    }
+  }
+
+  // 2. Moves 16 and 24 (after move 15): Shield turns off and normal manic variance resumes
+  for (const fenAfter of [fenMove16, fenMove24]) {
+    const anAfter = makeControlledAnalysis(fenAfter);
+    let pickedH4After15 = 0;
+    for (let seed = 1; seed <= 40; seed++) {
+      const sess = new HumanMimicrySession('berserker', 1650, createSeededRng(seed * 19));
+      const dec = sess.chooseMove({
+        chess: new Chess(fenAfter),
+        analysis: anAfter,
+        intensity: 'humiliate',
+        oppLastClassification: null,
+        secsLeft: 200,
+        totalSecs: 300,
+        fastDemoScale: 1.0,
+      });
+      assert.ok(dec !== null);
+      assert.equal(dec!.isEarlyShieldActive, false);
+      assert.ok(!dec!.delayFactors.includes('Shield15'));
+      if (dec!.candidate.uci === 'h2h4') pickedH4After15++;
+    }
+    assert.ok(pickedH4After15 >= 1, `After move 15 (${new Chess(fenAfter).moveNumber()}), normal manic chaos variance should allow aggressive 0.42-cp flank push`);
+  }
+
+  // 3. scoreHumiliationMove on move 12 strictly rejects 0.35-pawn inaccuracy while rewarding 0.10-pawn aggression
+  const c12 = new Chess('r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 12');
+  const an12 = makeControlledAnalysis(c12.fen());
+  const sloppyScore = scoreHumiliationMove({
+    chess: c12,
+    candidate: { ...an12.candidates[2], myEval: an12.candidates[0].myEval - 0.35 },
+    bestCandidate: an12.candidates[0],
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    oppHungPieceValue: 0,
+  });
+  assert.ok(sloppyScore.crueltyScore <= -2.5, `Expected strict penalty on move 12 inaccuracy, got ${sloppyScore.crueltyScore}`);
+
+  const soundAggroScore = scoreHumiliationMove({
+    chess: c12,
+    candidate: { ...an12.candidates[1], myEval: an12.candidates[0].myEval - 0.10 },
+    bestCandidate: an12.candidates[0],
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    oppHungPieceValue: 0,
+  });
+  assert.ok(soundAggroScore.chaosScore > 0, `Expected sound aggressive move on move 12 to keep chaos bonus, got ${soundAggroScore.chaosScore}`);
+
+  // 4. Opening repertoire gambits (<=12 moves) remain unblocked while shield is active
+  const viennaPos = new Chess();
+  for (const mv of ['e4', 'e5', 'Nc3', 'Nf6']) viennaPos.move(mv);
+  const viennaAn = analyzePosition(viennaPos.fen(), 2, 5);
+  const vSess = new HumanMimicrySession('berserker', 2200, createSeededRng(7));
+  const vDec = vSess.chooseMove({
+    chess: new Chess(viennaPos.fen()),
+    analysis: viennaAn,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 290,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(vDec !== null);
+  assert.equal(vDec!.candidate.uci, 'f2f4');
+  assert.equal(vDec!.isBookMove, true);
+  assert.equal(vDec!.isEarlyShieldActive, true);
+
+  // 5. Synced Python suite v3.6 embeds EARLY_SHIELD_MAX_MOVE and Shield15
+  const files = generateUpgradedPythonSuite({});
+  assert.ok(files[0].code.includes('EARLY_SHIELD_MAX_MOVE = 15'));
+  assert.ok(files[0].code.includes('early_shield_active'));
+  assert.ok(files[0].code.includes('Shield15'));
+});
+
+test('Bullet 1m Single-Move Safe Predictor v3.8: caps prediction strictly to 1 move, self-balances fast streaks against bot detection, replans cleanly on MISS, and syncs Python', () => {
+  // 1. Strictly 1 move per planBatch (even if desiredDepth > 1 is passed)
+  const engine = new BulletPredictionEngine(createSeededRng(101));
+  const live = new Chess();
+  const delays: number[] = [];
+  let balancedCount = 0;
+  let consecutiveUnbalancedFast = 0;
+  let maxConsecutiveFast = 0;
+
+  // Run 5 sequential 1-move predict -> HIT cycles
+  for (let cycle = 0; cycle < 5; cycle++) {
+    const batch = engine.planBatch({
+      fen: live.fen(),
+      mySide: 'b',
+      reason: cycle === 0 ? 'INITIAL_BATCH' : 'BATCH_COMPLETED',
+      desiredDepth: 5, // Must still be strictly capped to 1!
+    });
+    assert.ok(batch !== null);
+    assert.equal(batch!.steps.length, 1, `Expected strictly 1 predicted step (cycle ${cycle}), got ${batch!.steps.length}`);
+    const step = batch!.steps[0];
+    if (cycle === 0) {
+      assert.equal(step.expectedOppUci, 'e2e4', 'Should predict White mainline 1.e4');
+      assert.ok(
+        step.myPremoveUci === 'c7c5' || step.myPremoveUci === 'e7e5',
+        `Expected Black repertoire reply (c5/e5), got ${step.myPremoveUci}`
+      );
+    }
+
+    const oppRes = live.move({
+      from: step.expectedOppUci.slice(0, 2),
+      to: step.expectedOppUci.slice(2, 4),
+    });
+    assert.ok(oppRes, `Predicted opponent move ${step.expectedOppUci} must be legal`);
+
+    const res = engine.resolveOpponentMove({
+      fenAfterOppMove: live.fen(),
+      oppPlayedUci: step.expectedOppUci,
+      mySide: 'b',
+      secsLeft: 52 - cycle * 2,
+      fastDemoScale: 1.0,
+    });
+    assert.equal(res.status, 'HIT', `Expected HIT on cycle ${cycle}, got ${res.status}`);
+    assert.equal(res.premoveUci, step.myPremoveUci);
+    assert.equal(res.remainingInBatch, 0, 'Single-move batch must have 0 remaining steps after HIT');
+    delays.push(res.execDelayMs);
+
+    if (res.balanceAdjusted) {
+      balancedCount++;
+      consecutiveUnbalancedFast = 0;
+    } else {
+      consecutiveUnbalancedFast++;
+      maxConsecutiveFast = Math.max(maxConsecutiveFast, consecutiveUnbalancedFast);
+    }
+
+    const myRes = live.move({
+      from: res.from!,
+      to: res.to!,
+      promotion: res.promotion,
+    });
+    assert.ok(myRes, `Prepared reply ${res.premoveUci} must be legal on board`);
+  }
+
+  // Anti-detection invariants: capped fast streak <= 3, >= 1 balanced micro-check beat, non-zero timing variance
+  assert.ok(maxConsecutiveFast <= 3, `Fast streak cap breached: ${maxConsecutiveFast}`);
+  assert.ok(balancedCount >= 1, `Expected >= 1 anti-bot self-balanced pause across 5 HITs, got ${balancedCount}`);
+  const mean = delays.reduce((a, b) => a + b, 0) / delays.length;
+  const stdDev = Math.sqrt(delays.reduce((a, b) => a + (b - mean) ** 2, 0) / delays.length);
+  assert.ok(stdDev >= 20, `Expected human timing variance (stdDev >= 20ms), got ${stdDev.toFixed(1)}ms`);
+
+  const snapAfterHits = engine.getTelemetry(true);
+  assert.equal(snapAfterHits.hits, 5);
+  assert.ok(snapAfterHits.stealthScore >= 80, `Expected stealthScore >= 80, got ${snapAfterHits.stealthScore}`);
+
+  // 2. White 1-move prediction after 1.e4 -> surprise off-line move -> MISS & clean 1-move REPLAN
+  const whiteEngine = new BulletPredictionEngine(createSeededRng(77));
+  const wBoard = new Chess();
+  wBoard.move('e4');
+  const wBatch1 = whiteEngine.planBatch({
+    fen: wBoard.fen(),
+    mySide: 'w',
+    reason: 'INITIAL_BATCH',
+  });
+  assert.ok(wBatch1 !== null && wBatch1!.steps.length === 1);
+  const expectedOpp = wBatch1!.steps[0].expectedOppUci;
+
+  const surpriseOpp = expectedOpp === 'a7a6' ? 'h7h6' : 'a7a6';
+  wBoard.move({ from: surpriseOpp.slice(0, 2), to: surpriseOpp.slice(2, 4) });
+
+  const missRes = whiteEngine.resolveOpponentMove({
+    fenAfterOppMove: wBoard.fen(),
+    oppPlayedUci: surpriseOpp,
+    mySide: 'w',
+    secsLeft: 55,
+    fastDemoScale: 1.0,
+  });
+  assert.equal(missRes.status, 'MISS', 'Off-line opponent move must trigger MISS');
+  assert.equal(whiteEngine.getNextQueuedStep(), null, 'Stale prediction must be flushed immediately on MISS');
+  assert.ok(missRes.execDelayMs >= 200, `Expected human surprise delay >= 200ms on MISS, got ${missRes.execDelayMs}ms`);
+
+  wBoard.move('d4');
+  const wBatch2 = whiteEngine.planBatch({
+    fen: wBoard.fen(),
+    mySide: 'w',
+    reason: 'REPLAN_ON_MISS',
+  });
+  assert.ok(wBatch2 !== null && wBatch2!.steps.length === 1);
+  assert.equal(wBatch2!.batchId, wBatch1!.batchId + 1);
+  const snapAfterMiss = whiteEngine.getTelemetry(true);
+  assert.equal(snapAfterMiss.misses, 1);
+  assert.equal(snapAfterMiss.replans, 1);
+
+  // 3. Python suite v3.8 sync check
+  const files = generateUpgradedPythonSuite({});
+  assert.ok(files[0].code.includes('BulletPredictionPlanner'), 'Python suite must embed BulletPredictionPlanner');
+  assert.ok(files[0].code.includes('depth = 1'), 'Python suite must cap prediction depth strictly to 1');
+  assert.ok(files[0].code.includes('v3.8'), 'Python suite must reflect v3.8');
+});
+
+
+
 
 
 
