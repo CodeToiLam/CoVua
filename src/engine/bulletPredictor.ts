@@ -680,7 +680,7 @@ export class BulletPredictionEngine {
       }
     }
 
-    // 2. Ultra-fast (<5ms) tactical rollout respecting Early-Game 15-Move Precision Shield
+    // 2. Ultra-fast (<5ms) tactical rollout respecting Early-Game 20-Move Precision Shield
     const ranked = this.rankFastBulletMoves(chess, legal, 6);
     if (ranked.length === 0) {
       return {

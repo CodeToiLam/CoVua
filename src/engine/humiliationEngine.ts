@@ -681,8 +681,17 @@ export function scoreHumiliationMove(params: {
   intensity: HumiliationLevel;
   oppLastClassification: MoveClassification | null;
   oppHungPieceValue: number;
+  tacticalShieldActive?: boolean;
 }): PredatorEval {
-  const { chess, candidate, bestCandidate, intensity, oppLastClassification, oppHungPieceValue } = params;
+  const {
+    chess,
+    candidate,
+    bestCandidate,
+    intensity,
+    oppLastClassification,
+    oppHungPieceValue,
+    tacticalShieldActive = false,
+  } = params;
 
   const oppBlundered =
     (oppLastClassification &&
@@ -696,39 +705,56 @@ export function scoreHumiliationMove(params: {
   const predatorActive = Boolean(oppBlundered || crushing);
 
   const mvNum = chess.moveNumber();
-  const earlyShieldActive = mvNum <= 15;
+  const earlyShieldActive = mvNum <= 20;
+  const anyShieldActive = earlyShieldActive || tacticalShieldActive;
   const cpLoss = Math.max(0, bestCandidate.myEval - candidate.myEval);
   const intensityScale = intensity === 'humiliate' ? 1.55 : intensity === 'ruthless' ? 1.2 : 0.78;
 
-  // Hard anti-blunder guardrail + Early-Game 15-Move Precision Shield:
-  // In the first 15 moves, restrict mistakes strictly (<= 0.24 pawns, or <= 0.34 for sound sacrifices/crushing),
-  // so the bot stays manic and aggressive ONLY among sound, accurate moves.
-  const hasSacMotif = candidate.motifs.some((m) => m.type === 'SACRIFICE');
-  const maxAllowedCpLoss = earlyShieldActive
+  // Hard anti-blunder guardrail + Precision Shield (<= 20 moves OR 5-move !! / 3-move ! shield)
+  const rawSacMotif = candidate.motifs.some((m) => m.type === 'SACRIFICE');
+  const victimVal = candidate.move.captured ? PIECE_VALUES[candidate.move.captured] : 0;
+  const isQueenSac = candidate.move.piece === 'q' && victimVal < 500;
+  const sacMaxLoss = bestCandidate.myEval >= 2.5 ? 0.05 : isQueenSac ? 0.08 : anyShieldActive ? 0.10 : 0.18;
+  const hasSoundSac =
+    rawSacMotif &&
+    candidate.leavesHanging &&
+    (candidate.myEval >= 0.0 || (candidate.myMate !== null && candidate.myMate > 0)) &&
+    (cpLoss <= sacMaxLoss || (candidate.myMate !== null && candidate.myMate > 0));
+
+  const maxAllowedCpLoss = tacticalShieldActive
     ? crushing
-      ? 0.38
-      : hasSacMotif
-        ? 0.34
+      ? 0.18
+      : hasSoundSac
+        ? 0.10
         : oppBlundered
+          ? 0.12
+          : 0.15
+    : earlyShieldActive
+      ? crushing
+        ? 0.30
+        : hasSoundSac
+          ? 0.10
+          : oppBlundered
+            ? 0.18
+            : 0.24
+      : crushing
+        ? 0.55
+        : hasSoundSac
           ? 0.18
-          : 0.24
-    : crushing
-      ? 0.62
-      : hasSacMotif
-        ? 0.68
-        : oppBlundered
-          ? 0.28
-          : 0.46;
+          : oppBlundered
+            ? 0.24
+            : 0.65;
 
   if (
-    (cpLoss > maxAllowedCpLoss && candidate.myMate === null) ||
-    (earlyShieldActive && candidate.leavesHanging && !hasSacMotif && cpLoss > 0.12)
+    (candidate.myMate !== null && candidate.myMate < 0) ||
+    (cpLoss > maxAllowedCpLoss && (candidate.myMate === null || candidate.myMate <= 0)) ||
+    (candidate.leavesHanging && !hasSoundSac && bestCandidate.myEval > -4.0)
   ) {
     return {
       predatorActive,
       manicActive: false,
-      crueltyScore: earlyShieldActive ? -3.4 : -2.2,
-      chaosScore: earlyShieldActive ? -2.4 : -1.6,
+      crueltyScore: anyShieldActive ? -3.8 : -2.8,
+      chaosScore: anyShieldActive ? -2.6 : -2.0,
       disrespectLabel: null,
       isDisrespectUnderpromotion: false,
     };
@@ -753,11 +779,11 @@ export function scoreHumiliationMove(params: {
   // =========================================================================
   // PART A: MANIC BERSERKER CHAOS ENGINE (Always active in non-losing games!)
   // =========================================================================
-  const manicAllowed = !candidate.leavesHanging || hasSacMotif || candidate.myEval >= -0.35;
+  const manicAllowed = !candidate.leavesHanging || hasSoundSac;
   if (manicAllowed && candidate.myEval >= -1.8) {
-    // 1. Speculative Tal-Style Sacrifice (sacrificing material for initiative/king attack)
-    if (hasSacMotif && candidate.myEval >= -0.75) {
-      chaos += 2.15 * intensityScale;
+    // 1. Speculative Tal-Style Sacrifice (only when strictly sound by engine)
+    if (hasSoundSac && candidate.myEval >= 0.0) {
+      chaos += 0.75 * intensityScale;
       disrespectLabel = 'Thí quân điên cuồng (Tal Style)';
     }
 
@@ -844,8 +870,8 @@ export function scoreHumiliationMove(params: {
     } else if (motif.type === 'HANGING_CAPTURE' && predatorActive) {
       cruelty += 1.3 * intensityScale;
       disrespectLabel = motif.labelVi;
-    } else if (motif.type === 'SACRIFICE' && cpLoss <= 0.28) {
-      cruelty += 1.95 * intensityScale;
+    } else if (motif.type === 'SACRIFICE' && hasSoundSac) {
+      cruelty += 0.75 * intensityScale;
       disrespectLabel = 'Thí quân hủy diệt';
     }
   }
@@ -884,7 +910,7 @@ export function scoreHumiliationMove(params: {
   }
 
   const combinedCruelty = clamp(cruelty + chaos * 0.78, -2.2, 6.0);
-  const manicActive = chaos >= 0.75 || hasSacMotif;
+  const manicActive = chaos >= 0.75 || hasSoundSac;
 
   return {
     predatorActive,

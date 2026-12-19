@@ -41,7 +41,7 @@ import cv2
 import mss
 import chess
 import chess.engine
-from human_logic import HumanLogicEngine, BulletPredictionPlanner
+from human_logic import HumanLogicEngine, BulletPredictionPlanner, PERSONAL_OPENING_BOOK, PersonalPGNProfiler
 try:
     import local_upgrade_bridge as _phantom_bridge
 except Exception:
@@ -70,7 +70,7 @@ PIECE_VALUES = {
     chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
     chess.ROOK: 500, chess.QUEEN: 950, chess.KING: 20000,
 }
-ELO_PRESETS = ["HUMILIATE", "HUMAN", "BOT"]
+ELO_PRESETS = ["PERSONAL", "BOT"]
 
 _popcount = int.bit_count
 _board_state = lambda b: (b.occupied_co[chess.WHITE], b.occupied_co[chess.BLACK])
@@ -523,6 +523,22 @@ class AdaptiveMemory:
                     lines.append(f"  • {sd:<5} | {rs:<7} | {mc:>2} nước | Acc ~{acc:.0f}% {nt}")
             else:
                 lines.append("  (Chưa có lịch sử ván hoàn chỉnh)")
+            try:
+                prof = PersonalPGNProfiler.get_profile()
+                lines.append("-" * 44)
+                lines.append(f"🧬 PERSONAL PROFILE: {prof.name}")
+                lines.append("• Trắng: Evans Gambit (1.e4) / Jobava London (1.d4)")
+                lines.append("• Đen  : Sicilian Najdorf (1.e4) / Benko & Benoni (1.d4)")
+                if prof.source_games > 0:
+                    lines.append(f"• Đã học PGN: {prof.source_games} ván ({prof.source_moves} nước)")
+                else:
+                    lines.append("• PGN cá nhân: Chưa nạp (đặt personal.pgn cạnh tool để học)")
+                lines.append(
+                    f"• Hổ báo: {prof.aggression:+.2f} | Thí quân: {prof.sacrifice_affinity:+.2f} | "
+                    f"Nhịp công/thủ: {prof.attack_tempo_mult:.2f}x / {prof.defense_tempo_mult:.2f}x"
+                )
+            except Exception:
+                pass
             return "\n".join(lines)
         except Exception as e:
             return f"Lỗi đọc bộ nhớ: {e}"
@@ -697,15 +713,25 @@ class ChessUtils:
                         if victim and victim.color == us:
                             v_val = PIECE_VALUES.get(victim.piece_type, 0)
                             a_val = PIECE_VALUES.get(attacker.piece_type, 100) if attacker else 100
-                            # Chi coi la mat quan neu gia tri quan bi an lon hon quan ta vua an duoc >= 200
-                            if (v_val - captured_val >= 200) and (not board.is_attacked_by(us, opp_m.to_square) or (v_val - a_val >= 180)):
+                            is_king_cap = bool(attacker and attacker.piece_type == chess.KING)
+                            # Chi coi la mat quan neu gia tri quan bi an lon hon quan ta vua an duoc >= 180
+                            if (v_val - captured_val >= 180) and (
+                                is_king_cap
+                                or (not board.is_attacked_by(us, opp_m.to_square))
+                                or (v_val - a_val >= 180)
+                            ):
                                 return True
                 return False
 
             # 1. Xet tai o dich (move.to_square): Neu ta vua an quan ngang gia hoac lon hon (captured_val >= mover_val - 50)
             #    thi du doi thu an lai cung la DOI QUAN (Trade), KHONG PHAI treo quan!
-            if (mover_val - captured_val >= 180) and cls.is_threatened(board, move.to_square, us):
-                return True
+            if mover_val - captured_val >= 180:
+                if cls.is_threatened(board, move.to_square, us):
+                    return True
+                for opp_m in board.legal_moves:
+                    if opp_m.to_square == move.to_square and board.is_capture(opp_m):
+                        if cls.see_capture_gain(board, opp_m) - captured_val >= 180:
+                            return True
 
             # 2. Xet cac quan khac tren ban co bi ho suon sau khi di
             after = {
@@ -1241,7 +1267,7 @@ def send_json(obj):
 def main():
     try:
         import torch
-        torch.set_num_threads(min(2, max(1, (os.cpu_count() or 2) // 2)))
+        torch.set_num_threads(min(4, max(2, (os.cpu_count() or 4) // 4)))
         try:
             torch.set_flush_denormal(True)
         except Exception:
@@ -1256,20 +1282,20 @@ def main():
             return tokenize_board(chess.Board(fen_str))
 
         os.makedirs(MODEL_DIR, exist_ok=True)
-        cfg = None
-        for _m_spec in ("maia3-23m", "maia3-5m"):
+        cfg, tag_ver = None, "79M"
+        for _m_spec, _tv in (("maia3-79m", "79M"), ("maia3-23m", "23M"), ("maia3-5m", "5M")):
             try:
                 _c = parse_args(["--model", _m_spec, "--device", "cpu"])
                 try:
                     _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR, local_files_only=True)
                 except Exception:
                     _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR)
-                cfg = _c
+                cfg, tag_ver = _c, _tv
                 break
             except Exception:
                 continue
         if cfg is None:
-            raise RuntimeError("Khong tai duoc maia3-23m / maia3-5m")
+            raise RuntimeError("Khong tai duoc maia3-79m / maia3-23m / maia3-5m")
         model = load_model(cfg)
         model.eval()
         index = {m: i for i, m in enumerate(get_all_possible_moves())}
@@ -1277,7 +1303,7 @@ def main():
             ht0 = deque([_cached_tokenize(chess.STARTING_FEN)], maxlen=8)
             t0 = get_historical_tokens(ht0, cfg, base=180.0, inc=0.0, clk_left_before=180.0, clk_ponder=0.0).unsqueeze(0)
             model(t0, torch.tensor([1900], dtype=torch.long), torch.tensor([1900], dtype=torch.long))
-        send_json({"ready": True})
+        send_json({"ready": True, "tag": tag_ver})
     except Exception as e:
         send_json({"ready": False, "error": f"{type(e).__name__}: {e}"})
         return
@@ -1325,7 +1351,7 @@ def main():
                     continue
                 sub_logits = logits.float()[0, idx]
                 raw_logits = [round(float(x), 4) for x in sub_logits.tolist()]
-                temp = 0.88 if b_c.fullmove_number <= 8 else 0.52
+                temp = 0.95 if b_c.fullmove_number <= 6 else 0.82
                 probs = [round(float(x), 5) for x in torch.softmax(sub_logits / temp, dim=-1).tolist()]
                 wdl = torch.softmax(val.float(), dim=-1)
                 ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
@@ -1341,7 +1367,7 @@ if __name__ == "__main__":
 
 
 class MaiaPolicy:
-    """Module chính sách Maia-3 (5M): Tích hợp Built-in HF Downloader, LRU Token Cache & Request-ID Sync."""
+    """Module chính sách Maia-3 (79M / 23M / 5M): Tích hợp Built-in HF Downloader, LRU Token Cache & Request-ID Sync."""
 
     def __init__(self):
         self.available = False
@@ -1355,7 +1381,12 @@ class MaiaPolicy:
         self.index = {}
         self.status_name = "Matilda-Human"
         self.last_load_error = ""
-        self.model_dir = _phantom_bridge.resolve_local_maia3_23m_dir() if _phantom_bridge is not None else os.path.join(BASE_DIR, "maia3_models")
+        if _phantom_bridge is not None and hasattr(_phantom_bridge, "resolve_local_maia3_dir"):
+            self.model_dir = _phantom_bridge.resolve_local_maia3_dir()
+        elif _phantom_bridge is not None:
+            self.model_dir = _phantom_bridge.resolve_local_maia3_23m_dir()
+        else:
+            self.model_dir = os.path.join(BASE_DIR, "maia3_models")
         _install_builtin_hf_hub_shim(self.model_dir)
         self._exec = ThreadPoolExecutor(max_workers=1)
         self._loading = False
@@ -1403,7 +1434,7 @@ class MaiaPolicy:
         if not getattr(sys, "frozen", False):
             try:
                 import torch
-                torch.set_num_threads(min(2, max(1, (os.cpu_count() or 2) // 2)))
+                torch.set_num_threads(min(4, max(2, (os.cpu_count() or 4) // 4)))
                 try:
                     torch.set_flush_denormal(True)
                 except Exception:
@@ -1413,8 +1444,8 @@ class MaiaPolicy:
                 from maia3.utils import get_all_possible_moves
 
                 os.makedirs(self.model_dir, exist_ok=True)
-                cfg, tag_ver = None, "5M"
-                for _ms, _tv in (("maia3-23m", "23M"), ("maia3-5m", "5M")):
+                cfg, tag_ver = None, "79M"
+                for _ms, _tv in (("maia3-79m", "79M"), ("maia3-23m", "23M"), ("maia3-5m", "5M")):
                     try:
                         _c = parse_args(["--model", _ms, "--device", "cpu"])
                         try:
@@ -1426,7 +1457,7 @@ class MaiaPolicy:
                     except Exception:
                         continue
                 if cfg is None:
-                    raise RuntimeError("Khong nap duoc maia3-23m/5m")
+                    raise RuntimeError("Khong nap duoc maia3-79m/23m/5m")
                 model = load_model(cfg)
                 model.eval()
                 self.index = {m: i for i, m in enumerate(get_all_possible_moves())}
@@ -1491,7 +1522,8 @@ class MaiaPolicy:
                             self.proc = proc
                             self.available = True
                             self.last_load_error = ""
-                            self.status_name = "Matilda+Maia3"
+                            _tag_b = str(js.get("tag") or "79M")
+                            self.status_name = f"Maia3-{_tag_b}"
                             return True
                         else:
                             errors.append(f"{os.path.basename(py_exe)}: {js.get('error', 'Bridge init failed')}")
@@ -1579,7 +1611,7 @@ class MaiaPolicy:
                 return {}, {}, 0.0
             sub_logits = logits.float()[0, idx]
             raw_logits = sub_logits.tolist()
-            temp = 0.88 if board.fullmove_number <= 8 else 0.52
+            temp = 0.95 if board.fullmove_number <= 6 else 0.82
             probs = torch.softmax(sub_logits / temp, dim=-1).tolist()
             wdl = torch.softmax(val.float(), dim=-1)
             ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
@@ -1819,194 +1851,18 @@ class HumanMoveSelector:
     _games_played = 0
     _session_fatigue = 0.0
     _persona = {"speed": 1.0, "sd_k": 0.42, "premove_bias": 1.0}
+    _tactical_shield_left = 0
+    _tactical_shield_source = ""
+    _tactical_shield_applied_pos = ""
+    _tactical_shield_active_for_pos = (False, 0, "")
+    _tactical_shield_triggered_pos = ""
 
     last_move_meta = {
         "sym": "★", "tag": "Tốt nhất", "color": "#22c55e",
         "alt_sym": "✓", "alt_tag": "Tốt", "state_desc": ""
     }
 
-    HUMAN_OPENING_BOOK = {
-        # v3.5 Deterministic Repertoire: White Vienna (82%) + Evans (18%) | Black Dragon + Benko + Marshall + Fixed Counters
-        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w": [("e2e4", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 0.82), ("g1f3", 0.18)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkb1r/pppp1ppp/5n2/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("e4e5", 1)],
-        "rnb1kb1r/ppppqppp/5n2/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("d1e2", 1)],
-        "rnbqkbnr/pppp1ppp/8/4P3/5p2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 0.78), ("d2d4", 0.22)],
-        "rnbqkb1r/ppp2ppp/5n2/3pp3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
-        "rnbqkb1r/ppp2ppp/8/3pP3/4n3/2N5/PPPP2PP/R1BQKBNR w": [("d1f3", 0.72), ("g1f3", 0.28)],
-        "r1bqkb1r/ppp2ppp/2n5/3pP3/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("f1b5", 1)],
-        "rnbqkb1r/ppp3pp/8/3pPp2/4n3/2N2Q2/PPPP2PP/R1B1KBNR w": [("d2d3", 1)],
-        "rnbqk2r/ppp1bppp/8/3pP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
-        "rnbqk2r/ppp2ppp/8/2bpP3/4n3/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
-        "rn1qkb1r/ppp2ppp/8/3pP3/4n1b1/2N2N2/PPPP2PP/R1BQKB1R w": [("d1e2", 1)],
-        "r1bqkb1r/pppp1ppp/2n2n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
-        "r1bqkb1r/pppp1ppp/5n2/4n3/4P3/2N5/PPPP2PP/R1BQKBNR w": [("d2d4", 1)],
-        "rnbqk2r/pppp1ppp/5n2/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("f4e5", 1)],
-        "rnbqkb1r/ppp2ppp/3p1n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 0.86), ("f1c4", 0.14)],
-        "r1bqkbnr/pppp1ppp/2n5/8/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "r1bqkbnr/pppp1p1p/2n5/6p1/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 0.68), ("h2h4", 0.32)],
-        "r1bqkbnr/pppp1p1p/2n5/8/2B1Ppp1/2N2N2/PPPP2PP/R1BQK2R w": [("e1g1", 1)],
-        "r1bqk1nr/pppp1pbp/2n5/6p1/2B1Pp2/2N2N2/PPPP2PP/R1BQK2R w": [("d2d4", 1)],
-        "r1bqkbnr/ppp2ppp/2np4/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("d2d4", 1)],
-        "r1bqk1nr/ppppbppp/2n5/8/4Pp2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1c4", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "r1bqkbnr/ppp2ppp/2np4/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("d1g4", 1)],
-        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N5/PPPP1PPP/R1BQK1NR w": [("f2f4", 0.78), ("d2d3", 0.22)],
-        "rnbqk1nr/pppp1ppp/8/2b1p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqk1nr/ppp2ppp/3p4/2b1p3/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "rnbqk1nr/pppp1ppp/8/2b5/4Pp2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqk1nr/pppp1ppp/8/4p3/1b2P3/2N5/PPPP1PPP/R1BQKBNR w": [("d1g4", 0.85), ("f2f4", 0.15)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("f1c4", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("b2b4", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/4p3/1bB1P3/5N2/P1PP1PPP/RNBQK2R w": [("c2c3", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/b3p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/b7/2BpP3/2P2N2/P4PPP/RNBQK2R w": [("e1g1", 1)],
-        "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
-        "r1bqk1nr/ppppbppp/2n5/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
-        "r1bqk1nr/pppp1ppp/2nb4/4p3/2B1P3/2P2N2/P2P1PPP/RNBQK2R w": [("d2d4", 1)],
-        "r1bqk1nr/pppp1ppp/1bn5/4p3/1PB1P3/5N2/P1PP1PPP/RNBQK2R w": [("a2a4", 0.8), ("b4b5", 0.2)],
-        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w": [("f3g5", 1)],
-        "r1bqkb1r/ppp2ppp/2n2n2/3pp1N1/2B1P3/8/PPPP1PPP/RNBQK2R w": [("e4d5", 1)],
-        "r1bqkb1r/ppp2ppp/2n5/3np1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("g5f7", 1)],
-        "r1bqkb1r/ppp2ppp/5n2/n2Pp1N1/2B5/8/PPPP1PPP/RNBQK2R w": [("c4b5", 1)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("b1c3", 0.85), ("f3e5", 0.15)],
-        "rnbqkbnr/ppp2ppp/3p4/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w": [("d2d4", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
-        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkbnr/pp2pppp/3p4/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkbnr/pp1p1ppp/4p3/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkbnr/pp1ppp1p/6p1/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w": [("f2f4", 1)],
-        "r1bqkbnr/pp1ppp1p/2n3p1/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR w": [("g1f3", 1)],
-        "r1bqk1nr/pp1pppbp/2n3p1/2p5/4PP2/2N2N2/PPPP2PP/R1BQKB1R w": [("f1b5", 0.72), ("f1c4", 0.28)],
-        "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("f2f3", 1)],
-        "rnbqkbnr/pp2pppp/2p5/8/3Pp3/5P2/PPP3PP/RNBQKBNR w": [("f3e4", 1)],
-        "rnbqkbnr/pp3ppp/2p1p3/3p4/3PP3/5P2/PPP3PP/RNBQKBNR w": [("b1c3", 1)],
-        "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
-        "rnbqkb1r/ppp2ppp/4pn2/3p4/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 0.78), ("c1g5", 0.22)],
-        "rnbqkb1r/pppn1ppp/4p3/3pP3/3P4/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqk1nr/ppp2ppp/4p3/3p4/1b1PP3/2N5/PPP2PPP/R1BQKBNR w": [("e4e5", 1)],
-        "rnbqkbnr/ppp2ppp/4p3/8/3Pp3/2N5/PPP2PPP/R1BQKBNR w": [("c3e4", 1)],
-        "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4d5", 1)],
-        "rnb1kbnr/ppp1pppp/8/3q4/8/8/PPPP1PPP/RNBQKBNR w": [("b1c3", 1)],
-        "rnbqkb1r/ppp1pppp/5n2/3P4/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 0.85), ("c2c4", 0.15)],
-        "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqkb1r/ppp1pppp/3p1n2/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
-        "rnbqkb1r/ppp1pp1p/3p1np1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkbnr/pppppp1p/6p1/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqk1nr/ppppppbp/6p1/8/3PP3/8/PPP2PPP/RNBQKBNR w": [("b1c3", 1)],
-        "rnbqk1nr/ppp1ppbp/3p2p1/8/3PP3/2N5/PPP2PPP/R1BQKBNR w": [("f2f4", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("e4e5", 1)],
-        "rnbqkb1r/pppppppp/8/3nP3/8/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqkb1r/ppp1pppp/3p4/3nP3/3P4/8/PPP2PPP/RNBQKBNR w": [("c2c4", 1)],
-        "rnbqkb1r/ppp1pppp/1n1p4/4P3/2PP4/8/PP3PPP/RNBQKBNR w": [("f2f4", 1)],
-        "rnbqkbnr/p1pppppp/1p6/8/4P3/8/PPPP1PPP/RNBQKBNR w": [("d2d4", 1)],
-        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b": [("c7c5", 0.62), ("e7e5", 0.38)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("d7d6", 1)],
-        "rnbqkbnr/pp2pppp/3p4/2p5/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("c5d4", 1)],
-        "rnbqkbnr/pp2pppp/3p4/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
-        "rnbqkb1r/pp2pppp/3p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R b": [("g7g6", 1)],
-        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N1B3/PPP2PPP/R2QKB1R b": [("f8g7", 1)],
-        "rnbqk2r/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b": [("e8g8", 1)],
-        "rnbq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R b": [("b8c6", 1)],
-        "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/2KR1B1R b": [("d6d5", 0.9), ("c6d4", 0.1)],
-        "r1bq1rk1/pp2ppbp/2np1np1/8/2BNP3/2N1BP2/PPPQ2PP/R3K2R b": [("c8d7", 0.78), ("c6d4", 0.22)],
-        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N5/PPP1BPPP/R1BQK2R b": [("f8g7", 1)],
-        "rnbqkb1r/pp2pp1p/3p1np1/8/2BNP3/2N5/PPP2PPP/R1BQK2R b": [("f8g7", 1)],
-        "rnbqkb1r/pp2pp1p/3p1np1/8/3NPP2/2N5/PPP3PP/R1BQKB1R b": [("f8g7", 0.85), ("b8c6", 0.15)],
-        "rnbqkb1r/pp2pp1p/3p1np1/8/3NP3/2N3P1/PPP2P1P/R1BQKB1R b": [("f8g7", 1)],
-        "rnbqkbnr/pp2pppp/3p4/1Bp5/4P3/5N2/PPPP1PPP/RNBQK2R b": [("c8d7", 1)],
-        "rnbqkbnr/pp2pppp/3p4/2p5/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("b8c6", 1)],
-        "r1bqkbnr/pp1ppppp/2n5/2p5/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("g7g6", 1)],
-        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N3P1/PPPP1P1P/R1BQKBNR b": [("g7g6", 1)],
-        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g7g6", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/2P5/PP1P1PPP/RNBQKBNR b": [("g8f6", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2p1P3/8/2P5/PP1P1PPP/RNBQKBNR b": [("f6d5", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/4PP2/8/PPPP2PP/RNBQKBNR b": [("d7d5", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("e7e6", 1)],
-        "rnbqkbnr/pp1ppppp/8/2p5/3PP3/8/PPP2PPP/RNBQKBNR b": [("c5d4", 1)],
-        "rnbqkbnr/pp1ppppp/8/8/3pP3/2P5/PP3PPP/RNBQKBNR b": [("d4c3", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b": [("b8c6", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("a7a6", 1)],
-        "r1bqkbnr/1ppp1ppp/p1n5/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
-        "r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1 b": [("f8e7", 1)],
-        "r1bqk2r/1pppbppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQR1K1 b": [("b7b5", 1)],
-        "r1bqk2r/2ppbppp/p1n2n2/1p2p3/4P3/1B3N2/PPPP1PPP/RNBQR1K1 b": [("e8g8", 1)],
-        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("d7d5", 1)],
-        "r1bq1rk1/2p1bppp/p1n2n2/1p1Pp3/8/1BP2N2/PP1P1PPP/RNBQR1K1 b": [("f6d5", 1)],
-        "r1bq1rk1/2p1bppp/p1n5/1p1nN3/8/1BP5/PP1P1PPP/RNBQR1K1 b": [("c6e5", 1)],
-        "r1bq1rk1/2p1bppp/p7/1p1nR3/8/1BP5/PP1P1PPP/RNBQ2K1 b": [("c7c6", 1)],
-        "r1bq1rk1/4bppp/p1p5/1p1nR3/3P4/1BP5/PP3PPP/RNBQ2K1 b": [("e7d6", 1)],
-        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/P3P3/1B3N2/1PPP1PPP/RNBQR1K1 b": [("c8b7", 1)],
-        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/4P3/1B3N1P/PPPP1PP1/RNBQR1K1 b": [("c8b7", 1)],
-        "r1bq1rk1/2ppbppp/p1n2n2/1p2p3/3PP3/1B3N2/PPP2PPP/RNBQR1K1 b": [("d7d6", 1)],
-        "r1bqkbnr/1ppp1ppp/p1B5/4p3/4P3/5N2/PPPP1PPP/RNBQK2R b": [("d7c6", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b": [("g8f6", 1)],
-        "r1bqkb1r/pppp1ppp/2n2n2/4p1N1/2B1P3/8/PPPP1PPP/RNBQK2R b": [("d7d5", 1)],
-        "r1bqkb1r/ppp2ppp/2n2n2/3Pp1N1/2B5/8/PPPP1PPP/RNBQK2R b": [("c6a5", 0.78), ("b7b5", 0.22)],
-        "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/2N2N2/PPPP1PPP/R1BQK2R b": [("f6e4", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R b": [("e5d4", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/8/3NP3/8/PPP2PPP/RNBQKB1R b": [("g8f6", 1)],
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R b": [("g8f6", 1)],
-        "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/2N2N2/PPPP1PPP/R1BQK2R b": [("c6d4", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR b": [("g8f6", 1)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR b": [("d7d5", 1)],
-        "rnbqkb1r/ppp2ppp/5n2/3pP3/4P3/2N5/PPPP2PP/R1BQKBNR b": [("f6e4", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b": [("g8f6", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/4PP2/8/PPPP2PP/RNBQKBNR b": [("e5f4", 1)],
-        "rnbqkbnr/pppp1ppp/8/8/4Pp2/5N2/PPPP2PP/RNBQKB1R b": [("g7g5", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR b": [("e5d4", 1)],
-        "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b": [("g8f6", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b": [("c7c5", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2pP4/2P5/8/PP2PPPP/RNBQKBNR b": [("b7b5", 1)],
-        "rnbqkb1r/p2ppppp/5n2/1PpP4/8/8/PP2PPPP/RNBQKBNR b": [("a7a6", 1)],
-        "rnbqkb1r/3ppppp/P4n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("g7g6", 0.65), ("c8a6", 0.35)],
-        "rnbqkb1r/3ppp1p/P4np1/2pP4/8/2N5/PP2PPPP/R1BQKBNR b": [("c8a6", 1)],
-        "rnbqkb1r/3ppppp/pP3n2/2pP4/8/8/PP2PPPP/RNBQKBNR b": [("d7d6", 0.65), ("d8b6", 0.35)],
-        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/4P3/PP3PPP/RNBQKBNR b": [("g7g6", 1)],
-        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/5P2/PP2P1PP/RNBQKBNR b": [("e7e6", 1)],
-        "rnbqkb1r/3ppppp/p4n2/1PpP4/8/2N5/PP2PPPP/R1BQKBNR b": [("a6b5", 1)],
-        "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/5N2/PP2PPPP/RNBQKB1R b": [("g7g6", 0.78), ("b5c4", 0.22)],
-        "rnbqkb1r/p2ppppp/5n2/1ppP4/P1P5/8/1P2PPPP/RNBQKBNR b": [("b5b4", 1)],
-        "rnbqkb1r/p2ppppp/5n2/1ppP4/2P5/8/PPQ1PPPP/RNB1KBNR b": [("b5c4", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/5N2/PP2PPPP/RNBQKB1R b": [("c5d4", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/8/2PN4/8/PP2PPPP/RNBQKB1R b": [("e7e5", 0.8), ("g7g6", 0.2)],
-        "rnbqkb1r/pp1ppppp/5n2/2p5/2PP4/4P3/PP3PPP/RNBQKBNR b": [("c5d4", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2P5/2P5/8/PP2PPPP/RNBQKBNR b": [("e7e6", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/3P1B2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/4P3/PPP2PPP/RN1QKBNR b": [("d8b6", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2p5/3P1B2/2P5/PP2PPPP/RN1QKBNR b": [("d8b6", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2pP4/5B2/8/PPP1PPPP/RN1QKBNR b": [("d8b6", 1)],
-        "rnbqkb1r/pppppppp/5n2/6B1/3P4/8/PPP1PPPP/RN1QKBNR b": [("f6e4", 1)],
-        "rnbqkb1r/pppppppp/8/8/3PnB2/8/PPP1PPPP/RN1QKBNR b": [("c7c5", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/3P4/2N5/PPP1PPPP/R1BQKBNR b": [("d7d5", 1)],
-        "rnbqkb1r/ppp1pppp/5n2/3p4/3P1B2/2N5/PPP1PPPP/R2QKBNR b": [("c7c5", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/3P4/5N2/PPP1PPPP/RNBQKB1R b": [("c7c5", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2pP4/8/5N2/PPP1PPPP/RNBQKB1R b": [("b7b5", 1)],
-        "rnbqkb1r/pp1ppppp/5n2/2p5/3P4/4PN2/PPP2PPP/RNBQKB1R b": [("g7g6", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/3P4/4P3/PPP2PPP/RNBQKBNR b": [("c7c5", 1)],
-        "rnbqkbnr/pppppppp/8/8/2P5/8/PP1PPPPP/RNBQKBNR b": [("e7e5", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/2P5/2N5/PP1PPPPP/R1BQKBNR b": [("g8f6", 1)],
-        "rnbqkb1r/pppp1ppp/5n2/4p3/2P5/2N3P1/PP1PPP1P/R1BQKBNR b": [("d7d5", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/2P5/6P1/PP1PPP1P/RNBQKBNR b": [("g8f6", 1)],
-        "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b": [("g8f6", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/2P5/5N2/PP1PPPPP/RNBQKB1R b": [("c7c5", 1)],
-        "rnbqkb1r/pppppppp/5n2/8/8/5NP1/PPPPPP1P/RNBQKB1R b": [("d7d5", 1)],
-        "rnbqkbnr/pppppppp/8/8/5P2/8/PPPPP1PP/RNBQKBNR b": [("e7e5", 1)],
-        "rnbqkbnr/pppp1ppp/8/4P3/8/8/PPPPP1PP/RNBQKBNR b": [("d7d6", 1)],
-        "rnbqkbnr/ppp2ppp/3P4/8/8/8/PPPPP1PP/RNBQKBNR b": [("f8d6", 1)],
-        "rnbqkbnr/pppppppp/8/8/8/1P6/P1PPPPPP/RNBQKBNR b": [("e7e5", 1)],
-        "rnbqkbnr/pppp1ppp/8/4p3/8/1P6/PBPPPPPP/RN1QKBNR b": [("b8c6", 1)],
-        "rnbqkbnr/pppppppp/8/8/8/6P1/PPPPPP1P/RNBQKBNR b": [("d7d5", 1)],
-        "rnbqkbnr/ppp1pppp/8/3p4/8/6P1/PPPPPPBP/RNBQK1NR b": [("e7e5", 1)],
-        "rnbqkbnr/pppppppp/8/8/8/2N5/PPPPPPPP/R1BQKBNR b": [("d7d5", 1)],
-    }
+    HUMAN_OPENING_BOOK = PERSONAL_OPENING_BOOK
     _repertoire_ext = None
     _repertoire_mtime = 0.0
 
@@ -2043,6 +1899,11 @@ class HumanMoveSelector:
         cls._prev_think_s = cls._rng.uniform(0.8, 1.4)
         cls._prev_my_eval = 0.0
         cls._tilt = 0.0
+        cls._tactical_shield_left = 0
+        cls._tactical_shield_source = ""
+        cls._tactical_shield_applied_pos = ""
+        cls._tactical_shield_active_for_pos = (False, 0, "")
+        cls._tactical_shield_triggered_pos = ""
         if cls._games_played >= 3 and (cls._games_played % 4 == 0 or cls._rng.random() < 0.22):
             cls._session_fatigue = cls._rng.uniform(0.22, 0.45)
         else:
@@ -2322,14 +2183,19 @@ class HumanMoveSelector:
         is_recap = bool(last_m and m.to_square == last_m.to_square and board.is_capture(m))
 
         # 1. Nước đi Xuất thần (!! Brilliant) - Chuẩn WintrCat & Chess.com (Không đòi hỏi ep_gap cao)
-        if (not is_recap) and ep_loss <= 0.020 and 0.44 <= ep_chosen and ep_best <= 0.92 and best_c.my_mate is None:
-            if cls._is_true_wintrcat_sacrifice(board, m):
+        if (not is_recap) and ep_loss <= 0.020 and 0.44 <= ep_chosen:
+            sec_mate_v = second_c.my_mate if second_c else None
+            mate_bril_ok = (
+                (best_c.my_mate is None and ep_best <= 0.92)
+                or (best_c.my_mate is not None and best_c.my_mate >= 3 and (sec_mate_v is None or sec_mate_v < 0) and ep_second <= 0.80)
+            )
+            if mate_bril_ok and cls._is_true_wintrcat_sacrifice(board, m):
                 return ("!!", "Xuất thần", "#06b6d4")
 
         # 2. Nước đi Xuất sắc (! Great Move) - Nước duy nhất giữ ưu thế hoặc cứu vãn ván cờ
         is_only_good_move = (ep_gap >= 0.16 and 0.25 <= ep_chosen <= 0.92)
         is_saving_move = (ep_best >= 0.46 and ep_second <= 0.34 and ep_gap >= 0.12)
-        if (not is_recap) and (m == best_c.move or ep_loss <= 0.008) and (is_only_good_move or is_saving_move) and n_legal >= 3:
+        if second_c is not None and (not is_recap) and (m == best_c.move or ep_loss <= 0.008) and (is_only_good_move or is_saving_move) and n_legal >= 3:
             return ("!", "Xuất sắc", "#3b82f6")
 
         # 3. Nước đi Tốt nhất (★ Best), Tuyệt vời (✓ Excellent), Tốt (👍 Good)
@@ -2695,6 +2561,26 @@ class HumanMoveSelector:
         obvious_recap = bool(last_m and best.move.to_square == last_m.to_square and board.is_capture(best.move) and gap >= 0.75)
         ep_best = cls.expected_points(best.my_raw_ev, best.my_mate)
 
+        # Luon cap nhat/tieu thu Khien Chien Thuat (!! / !) cho vi tri hien tai, ke ca khi di book/ep buoc/an lai!
+        early_shield = (board.fullmove_number <= 20)
+        shield_pos_key = f"{board.board_fen()}_{int(board.turn)}_{board.fullmove_number}"
+        if human_mode >= 1:
+            if shield_pos_key != cls._tactical_shield_applied_pos:
+                cls._tactical_shield_applied_pos = shield_pos_key
+                if cls._tactical_shield_left > 0:
+                    rem_now = cls._tactical_shield_left
+                    src_now = cls._tactical_shield_source or "!"
+                    cls._tactical_shield_left -= 1
+                    if cls._tactical_shield_left == 0:
+                        cls._tactical_shield_source = ""
+                    cls._tactical_shield_active_for_pos = (True, rem_now, src_now)
+                else:
+                    cls._tactical_shield_active_for_pos = (False, 0, "")
+            tact_shield, tact_rem, tact_src = cls._tactical_shield_active_for_pos
+        else:
+            tact_shield, tact_rem, tact_src = (False, 0, "")
+        any_shield = early_shield or tact_shield
+
         # 2. CHON NUOC: HUMAN 2300 (Maia3-23M Peak) vs ENGINE SF19 Max Styled
         if (not is_book) and human_mode >= 1 and len(cs) > 1 and board.legal_moves.count() > 1 and not obvious_recap:
             best_h_prior = max(best.human_prob, best.matilda_prob)
@@ -2710,18 +2596,20 @@ class HumanMoveSelector:
                 chosen = best
             else:
                 allow_inacc = False
-                early_shield = (board.fullmove_number <= 15)
                 if mode_str == "BOT":
                     max_cp_loss, max_ep_loss = 0.08, 0.012
+                elif tact_shield:
+                    # Khien Chien Thuat (!! 5 nuoc / ! 3 nuoc) -> siet chat tuyet doi
+                    max_cp_loss, max_ep_loss = (0.12, 0.016) if board.is_check() else (0.15, 0.020)
                 elif early_shield:
-                    # Khien chuan xac <= 15 nuoc dau: cam random inaccuracy, siet chat cp_loss/ep_loss
+                    # Khien chuan xac 20 nuoc dau (<= 20 nuoc dau)
                     max_cp_loss, max_ep_loss = (0.14, 0.020) if board.is_check() else (0.18, 0.025)
                 elif board.is_check():
                     max_cp_loss, max_ep_loss = 0.16, 0.022
                 else:
                     max_cp_loss, max_ep_loss = 0.25, 0.035
-                    if (phase == "MIDDLEGAME" or len(cs) >= 4) and best.my_raw_ev > -1.50 and pos_rng.random() < 0.12:
-                        max_cp_loss, max_ep_loss = 0.50, 0.065
+                    if (phase == "MIDDLEGAME" or len(cs) >= 4) and best.my_raw_ev > -1.50 and pos_rng.random() < 0.14:
+                        max_cp_loss, max_ep_loss = 0.60, 0.075
                         allow_inacc = True
 
                 safe_cands, safe_weights, sig_flags = [], [], []
@@ -2749,11 +2637,11 @@ class HumanMoveSelector:
                         w = math.exp(-1.1 * idx_c - 10.0 * cp_loss + sharp_bonus + 0.35 * dna_only_sc)
                     elif has_maia:
                         prior_p = max(0.020, 0.82 * c.human_prob + 0.18 * c.matilda_prob)
-                        cp_pen = 4.20 if early_shield else (1.90 if allow_inacc else 2.85)
+                        cp_pen = 4.20 if any_shield else (1.90 if allow_inacc else 2.85)
                         w = (prior_p ** 1.15) * math.exp(0.15 * prior_sc + 0.30 * dna_only_sc - cp_pen * cp_loss)
                     else:
                         prior_p = max(0.025, c.matilda_prob)
-                        cp_pen_fb = 4.00 if early_shield else 2.60
+                        cp_pen_fb = 4.00 if any_shield else 2.60
                         w = (prior_p ** 1.05) * math.exp(0.30 * dna_only_sc - cp_pen_fb * cp_loss - 0.18 * idx_c)
 
                     safe_cands.append(c)
@@ -2771,8 +2659,19 @@ class HumanMoveSelector:
 
         alt = best if chosen.move != best.move else second
         sym, tag_vi, hex_col = cls.classify_chesscom_move(board, chosen, best, gap, is_book=is_book, second_c=second)
+        shield_pos_key_post = f"{board.board_fen()}_{int(board.turn)}_{board.fullmove_number}"
+        if human_mode >= 1 and shield_pos_key_post != cls._tactical_shield_triggered_pos and sym in ("!!", "!"):
+            cls._tactical_shield_triggered_pos = shield_pos_key_post
+            if sym == "!!":
+                cls._tactical_shield_left = max(cls._tactical_shield_left, 5)
+                cls._tactical_shield_source = "!!"
+            elif sym == "!" and cls._tactical_shield_left < 3:
+                cls._tactical_shield_left = 3
+                cls._tactical_shield_source = "!"
         if mode_str == "HUMAN" and is_signature_move and sym in ("★", "✓", "👍"):
             tag_vi = f"{tag_vi} • Cá tính"
+        if tact_shield:
+            tag_vi = f"{tag_vi} • Khiên {tact_src} ({tact_rem}n)"
         alt_sym, alt_tag, _ = cls.classify_chesscom_move(board, alt, best, gap, is_book=False, second_c=second) if alt else ("", "", "")
         cls.last_move_meta = {
             "sym": sym, "tag": tag_vi, "color": hex_col,
@@ -2792,22 +2691,20 @@ class HumanMoveSelector:
 class ChessBrain:
     """
     Bộ điều phối phân tích trung tâm với 2 Chế độ:
-    - Chế độ HUMAN: Kết hợp Maia3 + Matilda + Stockfish Shield (Mạnh, ổn định & giống người thật nhất).
-    - Chế độ BOT  : Thuần Stockfish + Giả lập con người tự làm (Không dùng Maia3, 100% sức mạnh SF + Style/Pacing).
+    - Chế độ PERSONAL: Kết hợp Maia3-79M + Personal Style / PGN + Bộ khai cuộc Evans/Jobava & Najdorf/Benko + Stockfish Guardrail.
+    - Chế độ BOT     : Thuần Stockfish + Giả lập nhịp (Không dùng Maia3, 100% sức mạnh SF).
     """
 
     def __init__(self, saved_path: str = ""):
         self.sf_core = StockfishCore()
         self.maia = MaiaPolicy()
         self.human_logic = HumanLogicEngine()
-        self.elo_limit = "HUMILIATE"
+        self.elo_limit = "PERSONAL"
         self._last_opp_sym = ""
         self._last_opp_ep_loss = 0.0
         self.last_blunder_double_take = False
         self.last_is_fast_reflex = False
         self.last_mouse_urgency = 1.15
-        self.last_taunt_text = ""
-        self.last_taunt_followup = ""
         self.last_alt_hover_move = None
         self.last_delay_breakdown = ""
         self._prefetch_cache = {}
@@ -2863,7 +2760,7 @@ class ChessBrain:
 
     def set_strength(self, mode_val):
         _mv = str(mode_val).upper()
-        self.elo_limit = _mv if _mv in ("BOT", "HUMILIATE", "HUMAN") else "HUMAN"
+        self.elo_limit = "BOT" if _mv == "BOT" else "PERSONAL"
         self.sf_core.cancel.set()
 
     def clear_hash_on_new_game(self):
@@ -2914,12 +2811,21 @@ class ChessBrain:
             return AnalysisResult()
 
         is_bot_mode = (str(self.elo_limit).upper() == "BOT")
+        if is_bot_mode:
+            eff_elo = 2600
+        else:
+            try:
+                _cfg_elo = int(load_config().get("personal_elo", load_config().get("human_elo", 2050)))
+            except Exception:
+                _cfg_elo = 2050
+            eff_elo = int(_clamp(_cfg_elo, 1100, 2500))
+
         maia_probs, maia_logits, maia_ev = {}, {}, None
         maia_token = None
 
         if human_mode >= 1 and not is_bot_mode and self.maia.available:
             maia_token = self.maia.submit_async(
-                board, elo=2300, secs_left=secs_left, total_secs=match_total_secs
+                board, elo=eff_elo, secs_left=secs_left, total_secs=match_total_secs
             )
 
         pkey = (board.board_fen(), int(board.turn), int(board.castling_rights))
@@ -2963,7 +2869,7 @@ class ChessBrain:
             pv_moves = list(getattr(self.sf_core, "last_top_pv", []))
 
         if maia_token is not None:
-            m_to = 0.18 if secs_left < 20.0 else 1.25
+            m_to = 0.35 if secs_left < 20.0 else 1.85
             maia_probs, maia_logits, maia_ev = self.maia.collect_async(maia_token, timeout=m_to)
 
         if not cands:
@@ -2996,8 +2902,6 @@ class ChessBrain:
         t_best_uci = t_best.move.uci()
         t_best_mate = t_best.mate
 
-        self.last_taunt_text = ""
-        self.last_taunt_followup = ""
         self.last_alt_hover_move = None
         self.last_blunder_double_take = False
         self.last_is_fast_reflex = False
@@ -3018,10 +2922,8 @@ class ChessBrain:
             )
 
         phase = ChessUtils.detect_game_phase(board)
-        eff_elo = 2600 if is_bot_mode else 2300
 
-        # CHE DO HUMAN: Dung HumanLogicEngine thuan Maia-3 (Nucleus top_p + Persona + Entropy Pacing + Resign/Draw)
-        # Stockfish chi cham diem Eval Bar & Game Review, KHONG chan hay ep nuoc di cua Maia-3!
+        # CHE DO PERSONAL: Maia3-79M + Personal Style / PGN + Evans/Jobava & Najdorf/Benko + Stockfish Guardrail
         if (not is_bot_mode) and maia_logits:
             b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
             bk_entry = HumanMoveSelector.get_book_entry(b_key)
@@ -3038,22 +2940,37 @@ class ChessBrain:
                     opp_prob = {0: 0.55, 1: 0.25, 2: 0.12, 3: 0.08}.get(rk_o, 0.04)
             _sign_h = 1.0 if board.turn == chess.WHITE else -1.0
             _sf_map_h = {c.move.uci(): (float(c.eval_white) * _sign_h, None if c.mate is None else int(c.mate * _sign_h)) for c in sorted_true}
-            _hum_lvl = "humiliate" if str(self.elo_limit).upper() == "HUMILIATE" else "subtle"
+            _sf_primary_ucis = set(_sf_map_h.keys())
+            if self.sf_core.engine is not None and secs_left >= 15.0 and not (should_abort and should_abort()):
+                _extra_maia = []
+                for _u_m, _ in sorted(maia_logits.items(), key=lambda x: x[1], reverse=True)[:10]:
+                    if _u_m not in _sf_map_h:
+                        try:
+                            _mv_m = chess.Move.from_uci(_u_m)
+                            if _mv_m in board.legal_moves and not ChessUtils.leaves_piece_hanging(board, _mv_m):
+                                _extra_maia.append(_mv_m)
+                        except Exception:
+                            pass
+                    if len(_extra_maia) >= 5:
+                        break
+                if _extra_maia:
+                    _ev_extra = self.sf_core.eval_specific_moves(board, _extra_maia, depth=10, time_limit=0.075, should_abort=should_abort)
+                    for _ce in _ev_extra:
+                        _sf_map_h[_ce.move.uci()] = (float(_ce.eval_white) * _sign_h, None if _ce.mate is None else int(_ce.mate * _sign_h))
             h_dec = self.human_logic.choose_move(
                 board, maia_logits, maia_ev_white=maia_ev, elo=eff_elo,
                 secs_left=secs_left, match_total_secs=match_total_secs,
-                book_ucis=bk_ucis, top_p=0.90,
+                book_ucis=bk_ucis, top_p=0.92,
                 opp_move_prob=opp_prob, opp_think_s=opp_think_s,
                 sf_eval_map=_sf_map_h,
                 opp_ep_loss=getattr(self, "_last_opp_ep_loss", 0.0),
                 opp_move_sym=getattr(self, "_last_opp_sym", ""),
-                humiliation_level=_hum_lvl
+                sf_primary_ucis=_sf_primary_ucis,
+                opening_weight_fn=ADAPTIVE_MEM.get_opening_weight_mult,
             )
             self.last_blunder_double_take = bool(getattr(h_dec, "is_blunder_double_take", False)) if h_dec else False
             self.last_is_fast_reflex = bool(getattr(h_dec, "is_fast_reflex", False)) if h_dec else False
             self.last_mouse_urgency = float(getattr(h_dec, "mouse_urgency", 1.15)) if h_dec else 1.15
-            self.last_taunt_text = str(getattr(h_dec, "taunt_text", "")) if h_dec else ""
-            self.last_taunt_followup = str(getattr(h_dec, "taunt_followup", "")) if h_dec else ""
             self.last_alt_hover_move = getattr(h_dec, "alt_hover_move", None) if h_dec else None
             self.last_delay_breakdown = str(getattr(h_dec, "delay_breakdown", "")) if h_dec else ""
             if h_dec is not None:
@@ -3079,12 +2996,9 @@ class ChessBrain:
                     tag_vi = f"{tag_vi} • 🏳️ Nên đầu hàng"
                 elif h_dec.can_accept_draw:
                     tag_vi = f"{tag_vi} • 🤝 Có thể hòa"
-                _t_txt = getattr(h_dec, "taunt_text", "")
-                _c_tag = getattr(h_dec, "cruelty_tag", "")
-                if _c_tag:
-                    tag_vi = f"{tag_vi} • {_c_tag}"
-                if _t_txt:
-                    tag_vi = f"{tag_vi} | {_t_txt}"
+                _s_tag = getattr(h_dec, "style_tag", "")
+                if _s_tag:
+                    tag_vi = f"{tag_vi} • {_s_tag}"
                 HumanMoveSelector.last_move_meta = {"sym": sym, "tag": tag_vi, "color": hex_col}
                 return AnalysisResult(
                     best_move=h_dec.move, alt_move=alt_mv, ponder_move=pm,
@@ -3096,6 +3010,11 @@ class ChessBrain:
                     true_best_uci=t_best_uci, true_best_mate=t_best_mate
                 )
 
+        if hasattr(self.human_logic, "export_tactical_shield_state"):
+            _hl_left, _hl_src = self.human_logic.export_tactical_shield_state()
+            if _hl_left > HumanMoveSelector._tactical_shield_left:
+                HumanMoveSelector._tactical_shield_left = _hl_left
+                HumanMoveSelector._tactical_shield_source = _hl_src
         matilda_probs = HybridReranker.compute_matilda_policy(
             board, sorted_true, maia_logits, phase, eff_elo, secs_left, match_total_secs
         )
@@ -3104,6 +3023,11 @@ class ChessBrain:
             self.elo_limit, secs_left, match_total_secs,
             maia_probs=maia_probs, maia_logits=maia_logits, matilda_probs=matilda_probs
         )
+        if hasattr(self.human_logic, "sync_tactical_shield_state"):
+            self.human_logic.sync_tactical_shield_state(
+                HumanMoveSelector._tactical_shield_left,
+                HumanMoveSelector._tactical_shield_source,
+            )
         if not is_bot_mode:
             ps = f"[SF-Fallback] {ps}"
         return AnalysisResult(
@@ -5391,7 +5315,6 @@ class BoardCanvasOverlay(QWidget):
 class GlassFrameWindow(QWidget):
     request_start_or_sync = pyqtSignal()
     request_toggle_autoplay = pyqtSignal()
-    request_toggle_autochat = pyqtSignal()
     request_autosnap = pyqtSignal()
     request_select_tc = pyqtSignal(int)
     request_select_elo = pyqtSignal(int)
@@ -5496,10 +5419,8 @@ class GlassFrameWindow(QWidget):
         self.cmb_elo.setFixedSize(116, 26)
         self.cmb_elo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for ev in ELO_PRESETS:
-            if ev == "HUMILIATE":
-                self.cmb_elo.addItem("🔥 Humiliate 2300")
-            elif ev == "HUMAN":
-                self.cmb_elo.addItem("👤 Human 2300")
+            if ev == "PERSONAL":
+                self.cmb_elo.addItem("🧠 Personal 79M")
             elif ev == "BOT":
                 self.cmb_elo.addItem("🤖 Engine SF19")
             else:
@@ -5533,11 +5454,6 @@ class GlassFrameWindow(QWidget):
         self.btn_autoplay.setToolTip("Bật/Tắt tự động đi quân (Alt+1)")
         self.btn_autoplay.clicked.connect(self.request_toggle_autoplay.emit)
 
-        self.btn_autochat = QPushButton("💬 Chat")
-        self.btn_autochat.setFixedHeight(26)
-        self.btn_autochat.setToolTip("Bật/Tắt tự động nhận diện ô chat, gõ tiếng Anh Gen-Z & bấm Enter (Alt+6)")
-        self.btn_autochat.clicked.connect(self.request_toggle_autochat.emit)
-
         self.btn_snap = QPushButton("🎯")
         self.btn_snap.setFixedSize(28, 26)
         self.btn_snap.setToolTip("Tự động bắt khung 8x8")
@@ -5565,7 +5481,7 @@ class GlassFrameWindow(QWidget):
         )
         btn_close.clicked.connect(QApplication.quit)
 
-        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_autochat, self.btn_snap, self.btn_log):
+        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_snap, self.btn_log):
             w_item.setCursor(Qt.CursorShape.PointingHandCursor)
             row1.addWidget(w_item)
         row1.addStretch(1)
@@ -5780,15 +5696,6 @@ class GlassFrameWindow(QWidget):
                 else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
                      "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }"
             )
-        if "auto_chat" in data:
-            chat_on = bool(data["auto_chat"])
-            self.btn_autochat.setText("💬 Chat ON" if chat_on else "💬 Chat")
-            self.btn_autochat.setStyleSheet(
-                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ea580c, stop:1 #dc2626); "
-                "border: 1px solid #fdba74; color: #ffffff; border-radius: 10px; padding: 2px 8px; font-weight: 700; }" if chat_on
-                else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
-                     "border-radius: 10px; padding: 2px 8px; color: #94a3b8; }"
-            )
         if "set_pgn" in data:
             self.log_drawer.current_pgn = data["set_pgn"]
             if hasattr(self.log_drawer, "txt_pgn_view"):
@@ -5854,7 +5761,7 @@ class GlassFrameWindow(QWidget):
         p.drawText(
             14, self.height() - 8,
             "🔒 ĐÃ KHÓA KHUNG XUYÊN CHUỘT (Alt+2 để mở)" if self.locked
-            else "⌨️ `: Ẩn/Hiện • Alt+1: Auto • Alt+2: Khóa • Alt+3: Sync • Alt+6: Auto-Chat"
+            else "⌨️ `: Ẩn/Hiện • Alt+1: Auto • Alt+2: Khóa • Alt+3: Sync • Alt+4: Mũi tên"
         )
 
         grip_pen = QPen(QColor(56, 189, 248, 180) if not self.locked else QColor(245, 158, 11, 180), 1.6)
@@ -5901,7 +5808,6 @@ class AssistantController:
 
         self.frame.request_start_or_sync.connect(self._on_click_start_or_sync)
         self.frame.request_toggle_autoplay.connect(self.trigger_toggle_autoplay)
-        self.frame.request_toggle_autochat.connect(self.trigger_toggle_autochat)
         self.frame.request_autosnap.connect(lambda: setattr(self, "need_autosnap", True))
         self.frame.request_select_tc.connect(self.on_select_tc_idx)
         self.frame.request_select_elo.connect(self.on_select_elo_idx)
@@ -5909,12 +5815,6 @@ class AssistantController:
         cfg = load_config()
         self.human_mode = 1
         self.auto_play = self.auto_moving = self.flipped = False
-        self.auto_chat = bool(cfg.get("auto_chat", True))
-        self._cached_chat_box = cfg.get("pinned_chat_box", None)
-        self._last_chat_sent_key = ""
-        self._last_chat_sent_ts = 0.0
-        self._pending_manual_chat = None
-        self._chat_lock = threading.Lock()
         self.last_auto_fen = ""
         self.last_premove_fen = ""
         self.bullet_planner = BulletPredictionPlanner()
@@ -5963,7 +5863,7 @@ class AssistantController:
         self.analysis_event = threading.Event()
         self.pending_board = self.pending_prefix = None
 
-        self.signals.update_ui.emit({"elo_idx": self.elo_idx, "tc_label": "⏱ Auto", "auto_play": self.auto_play, "auto_chat": self.auto_chat})
+        self.signals.update_ui.emit({"elo_idx": self.elo_idx, "tc_label": "⏱ Auto", "auto_play": self.auto_play})
         # Khong tu ep mau ban co cu luc khoi dong de ho tro doi mau ban co bat ky
         self.hotkey_state = {}
         self._last_slow_tick = 0.0
@@ -6027,7 +5927,7 @@ class AssistantController:
     def _init_engine_async(self, saved_path: str):
         def _when_maia_ready(ok: bool, status_name: str):
             if ok:
-                self.log("MAIA-3", f"✅ Đã nạp thành công mạng nơ-ron Maia-3 (5M) -> Engine: {self.analyzer.engine_id_name}")
+                self.log("MAIA-3", f"✅ Đã nạp thành công mạng nơ-ron {status_name} -> Engine: {self.analyzer.engine_id_name}")
             else:
                 err_m = getattr(self.analyzer.maia, "last_load_error", "") or "Chưa tìm thấy môi trường torch/maia3"
                 self.log("MAIA-3", f"ℹ️ Đang chạy chế độ Matilda+SF ({err_m})")
@@ -6202,9 +6102,6 @@ class AssistantController:
                 0x33: self._on_click_start_or_sync,
                 0x34: lambda: setattr(self.frame.canvas, "show_arrows", not self.frame.canvas.show_arrows) or self.frame.canvas.update(),
                 0x35: self._on_click_start_or_sync,
-                0x36: self.trigger_toggle_autochat,
-                0x37: self.trigger_locate_chat_box,
-                0x38: self.trigger_quick_taunt,
             }
             for vk, fn in vk_map.items():
                 pressed = alt and bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
@@ -6220,133 +6117,6 @@ class AssistantController:
         self.signals.update_ui.emit({"auto_play": self.auto_play, "status_text": f"Giả lập Tự đánh: {st}"})
         if self.auto_play and self.vision.is_calibrated and not self.game_finished_reported:
             self.request_analysis(self.board_snapshot.copy())
-
-    def trigger_toggle_autochat(self):
-        self.auto_chat = not self.auto_chat
-        save_config({"auto_chat": self.auto_chat})
-        st = "BẬT (Tự tìm ô chat & cà khịa như người thật | Alt+7 định vị ô chat)" if self.auto_chat else "TẮT"
-        self.log("AUTO-CHAT", f"Tự động Chat Sỉ Nhục: {st}")
-        self.signals.update_ui.emit({"auto_chat": self.auto_chat, "status_text": f"Auto-Chat: {st}"})
-
-    def trigger_locate_chat_box(self):
-        """Alt+7: Tu dong quet tim o chat (UIA+Tab+CV2); giu them Shift+Alt+7 de ghim dung vi tri con tro hien tai!"""
-        if _phantom_bridge is None:
-            return
-        roi_now = self.frame.get_board_screen_roi()
-        shift_held = bool(ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000)
-        if shift_held:
-            pt = wintypes.POINT()
-            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-                packed = _phantom_bridge.pack_relative_chat_box((pt.x, pt.y, "PIN"), roi_now)
-                self._cached_chat_box = packed
-                save_config({"pinned_chat_box": packed})
-                msg = f"📌 Đã ghim thủ công ô chat tại ({pt.x}, {pt.y})!"
-                self.log("CHAT", msg)
-                self.signals.update_ui.emit({"status_text": msg})
-                return
-
-        def _scan():
-            self.log("CHAT", "🔍 Đang tự động quét tìm ô chat (UIA + Auto-Tab + OpenCV)...")
-            box = _phantom_bridge.find_chat_input_box(roi_now, auto_player_cls=HumanAutoPlayer, allow_tab_switch=True)
-            if box:
-                packed = _phantom_bridge.pack_relative_chat_box(box, roi_now)
-                self._cached_chat_box = packed
-                save_config({"pinned_chat_box": packed})
-                msg = f"✅ Đã khóa ô chat ({box[2]}) tại ({box[0]}, {box[1]})!"
-            else:
-                msg = "⚠️ Chưa thấy ô chat — Hãy di chuột vào ô chat rồi bấm Shift+Alt+7 để ghim!"
-            self.log("CHAT", msg)
-            self.signals.update_ui.emit({"status_text": msg})
-
-        threading.Thread(target=_scan, daemon=True).start()
-
-    def trigger_quick_taunt(self):
-        """Alt+8: Gui nhanh 1 cau ca khia phu hop tinh huong hien tai."""
-        if _phantom_bridge is None:
-            return
-        taunt_txt = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
-        if not taunt_txt:
-            taunt_txt = random.choice([
-                "bro is actually cooked ngl",
-                "you sure about that move?",
-                "take your time lil bro, no rush",
-                "ts is getting spicy ngl",
-            ])
-        fkey = f"manual_{int(time.time())}"
-        self._dispatch_auto_chat(taunt_txt, fkey, self.frame.get_board_screen_roi(), force=True)
-
-    def _dispatch_auto_chat(self, taunt_text: str, fkey: str, board_roi: dict, followup_text: str = "", force: bool = False):
-        msg = (taunt_text or "").strip()
-        if not msg or _phantom_bridge is None:
-            return
-        if (not force) and (not getattr(self, "auto_chat", False)):
-            return
-        if (not force) and ELO_PRESETS[self.elo_idx] not in ("HUMILIATE", "HUMAN"):
-            return
-        is_endgame_gg = any(k in msg.lower() for k in ("gg", "chiếu hết", "checkmate"))
-        if (not force) and (not is_endgame_gg):
-            # Nguoi that KHONG bao gio go chat giua van khi con duoi 18s hoac moi chat chua toi 20s!
-            if getattr(self, "virtual_secs_left", 180.0) < 18.0:
-                return
-            last_ts = getattr(self, "_last_chat_sent_ts", 0.0)
-            if last_ts > 0.0 and (time.monotonic() - last_ts) < 20.0:
-                return
-        if (not force) and fkey == getattr(self, "_last_chat_sent_key", ""):
-            return
-        self._last_chat_sent_key = fkey
-        wpm_now = float(getattr(getattr(self.analyzer.human_logic, "persona", None), "typing_wpm", 78.0))
-
-        def _worker():
-            if not self._chat_lock.acquire(blocking=False):
-                return
-            try:
-                # Nhip dung tu nhien sau khi di quan (1.15s .. 2.65s) thay vi bay ngay sang o chat nhu robot
-                wait_beat = 0.14 if force else random.uniform(1.15, 2.65)
-                t_end = time.perf_counter() + wait_beat
-                while time.perf_counter() < t_end:
-                    if not self.running or ((not force) and not self.auto_chat) or getattr(self, "is_auto_hidden", False):
-                        return
-                    if (not force) and (not is_endgame_gg) and getattr(self, "virtual_secs_left", 180.0) < 18.0:
-                        return
-                    time.sleep(0.05)
-
-                def _should_abort_chat():
-                    if not self.running or ((not force) and not self.auto_chat) or getattr(self, "is_auto_hidden", False):
-                        return True
-                    if (not force) and (not is_endgame_gg):
-                        s_rem = getattr(self, "virtual_secs_left", 180.0)
-                        if s_rem < 18.0:
-                            return True
-                        # Neu doi thu di qua nhanh va toi luot minh luc dong ho duoi 28s -> dung go de tap trung danh co!
-                        my_c_chk = chess.BLACK if self.flipped else chess.WHITE
-                        if s_rem < 28.0 and self.board_snapshot.turn == my_c_chk:
-                            return True
-                    return False
-
-                if _should_abort_chat():
-                    return
-                ok, box, log_msg = _phantom_bridge.send_human_chat_taunt(
-                    HumanAutoPlayer,
-                    msg,
-                    board_roi,
-                    is_context_ok=self.browser_detector.is_chess_context_active,
-                    cached_box=self._cached_chat_box,
-                    abort_check=_should_abort_chat,
-                    followup_text=followup_text,
-                    wpm=wpm_now,
-                )
-                if ok:
-                    self._last_chat_sent_ts = time.monotonic()
-                    if box:
-                        self._cached_chat_box = box
-                elif isinstance(self._cached_chat_box, dict) and self._cached_chat_box.get("method") != "PIN":
-                    self._cached_chat_box = None
-                if log_msg:
-                    self.log("CHAT", log_msg)
-            finally:
-                self._chat_lock.release()
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     def _sync_clock_immediate(self, sct, roi: dict, is_new_game: bool = False):
         if is_new_game:
@@ -6396,11 +6166,10 @@ class AssistantController:
             mode_val = ELO_PRESETS[idx]
             self.analyzer.set_strength(mode_val)
             if mode_val == "BOT":
-                msg = "🤖 Chế độ BOT: Thuần Stockfish + Giả lập con người tự làm (Tắt Maia3)"
-            elif mode_val == "HUMILIATE":
-                msg = "🔥 Chế độ HUMILIATE: Giả lập Người Thật + Săn Sai Lầm Tàn Nhẫn + Blunder Double-Take"
+                msg = "🤖 Chế độ BOT: Thuần Stockfish + Giả lập nhịp (Tắt Maia3)"
             else:
-                msg = "👤 Chế độ HUMAN: Fake Người Thật + Dấu Ấn Cá Nhân Độc Lạ + Khiên Stockfish"
+                prof_n = getattr(getattr(self.analyzer.human_logic, "style_profile", None), "name", "Personal")
+                msg = f"🧠 Chế độ PERSONAL: Maia3-79M + {prof_n} (Evans/Jobava & Najdorf/Benko)"
             self.log("MODE", msg)
             self.signals.update_ui.emit({"elo_idx": idx, "status_text": msg})
             if self.vision.is_calibrated:
@@ -6811,9 +6580,6 @@ class AssistantController:
             self.last_auto_fen = ""
             self.last_premove_fen = ""
             self.bullet_planner.reset()
-            self._last_chat_sent_key = ""
-            self._last_chat_sent_ts = 0.0
-            self._pending_manual_chat = None
             self.analyzer.clear_hash_on_new_game()
             self._eval_cache.clear()
             self.move_review_history.clear()
@@ -7002,17 +6768,6 @@ class AssistantController:
                     should_abort=lambda: self.analysis_version != ver or not self.running
                 )
 
-            if my_turn and (not self.auto_play) and self.auto_chat and not b_an.is_game_over() and not self.game_finished_reported:
-                _t_man = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
-                _tf_man = str(getattr(self.analyzer, "last_taunt_followup", "") or "").strip()
-                if _t_man:
-                    _fk_man = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
-                    self._pending_manual_chat = (_fk_man, _t_man, _tf_man)
-            elif (not my_turn) and (not self.auto_play) and self.auto_chat and getattr(self, "_pending_manual_chat", None):
-                _pm_fk, _pm_msg, _pm_fup = self._pending_manual_chat
-                self._pending_manual_chat = None
-                self._dispatch_auto_chat(_pm_msg, _pm_fk, self.frame.get_board_screen_roi(), followup_text=_pm_fup)
-
             is_bullet_1p_mode = (getattr(self, "match_total_secs", 180.0) <= 65.0)
             my_c_now = chess.BLACK if self.flipped else chess.WHITE
 
@@ -7021,7 +6776,9 @@ class AssistantController:
                 pm_fkey = b_an.board_fen() + (" w" if b_an.turn == chess.WHITE else " b")
                 if pm_fkey != getattr(self, "last_premove_fen", ""):
                     self.last_premove_fen = pm_fkey
-                    pv_seed = list(getattr(res.candidates[0], "pv", []) or []) if res.candidates else []
+                    pv_seed = list(getattr(res, "pv_moves", []) or [])
+                    if not pv_seed and res.best_move:
+                        pv_seed = [res.best_move] + ([res.ponder_move] if res.ponder_move else [])
                     steps_b = self.bullet_planner.plan_batch(b_an, my_c_now, pv_moves=pv_seed, desired_depth=1)
                     if steps_b:
                         st0 = steps_b[0]
@@ -7076,28 +6833,45 @@ class AssistantController:
                     # Motor-Budget Subtraction (Pre-Emptive Launch): tru thoi gian bay chuot vao Cognitive Delay de KHONG cong don!
                     roi_est = self.frame.get_board_screen_roi()
                     est_motor_s = HumanAutoPlayer.estimate_move_motor_sec(bm, roi_est, self.flipped, urgency=urgency)
-                    _floor_rem = random.uniform(0.025, 0.085) if (is_fast_reflex or s_left < 18.0) else random.uniform(0.11, 0.24)
+                    _floor_rem = random.uniform(0.03, 0.09) if (is_fast_reflex or s_left < 15.0 or is_bullet_1p_mode) else random.uniform(0.18, 0.34)
                     rem = max(_floor_rem, w_s - el_s * random.uniform(0.82, 0.94) - est_motor_s * 0.88)
 
-                    # Bullet 1p Resolution (1-Move Safe): khop nuoc du doan trong RAM (HIT + tu can bang) hoac bo qua di chuan theo the co thuc (MISS)
+                    # Bullet 1p Resolution (1-Move Safe): khop nuoc du doan trong RAM (HIT + tu can bang)
+                    # CHI dung nuoc du doan neu trung khop voi `bm` da qua Stockfish/Shield hoac nam trong Top-K an toan cua SF!
                     if is_bullet_1p_mode and opp_mv_obj is not None:
                         b_res = self.bullet_planner.resolve_opponent_move(b_an, opp_mv_obj, secs_left=s_left)
-                        if b_res.get("status") == "HIT" and b_res.get("move") in b_an.legal_moves:
-                            bm = b_res["move"]
-                            rem = max(0.05, float(b_res["delay_s"]) - est_motor_s * 0.55)
-                            urgency = _clamp(float(b_res.get("urgency", urgency)), 1.25, 1.88)
-                            self.log("BULLET-1P", f"{b_res.get('log_tag', 'Khớp dự đoán')} -> {bm.uci()} ({rem:.2f}s)")
+                        b_mv = b_res.get("move")
+                        if b_res.get("status") == "HIT" and b_mv in b_an.legal_moves:
+                            b_sign = 1.0 if b_an.turn == chess.WHITE else -1.0
+                            b_cand = next((c for c in res.candidates if c.move == b_mv), None)
+                            best_has_win_mate = (res.true_best_mate is not None and res.true_best_mate * b_sign > 0)
+                            b_has_win_mate = (b_cand is not None and b_cand.mate is not None and b_cand.mate * b_sign > 0)
+                            b_cp_loss = (
+                                0.0 if (best_has_win_mate and b_has_win_mate)
+                                else (99.0 if best_has_win_mate else (max(0.0, (res.true_best_ev - b_cand.eval_white) * b_sign) if b_cand else 99.0))
+                            )
+                            b_safe = (b_mv == bm) or (
+                                b_cand is not None
+                                and b_cp_loss <= 0.14
+                                and (not ChessUtils.leaves_piece_hanging(b_an, b_mv))
+                                and (b_cand.mate is None or b_cand.mate * b_sign > 0)
+                            )
+                            if b_safe:
+                                bm = b_mv
+                                rem = max(0.05, float(b_res["delay_s"]) - est_motor_s * 0.55)
+                                urgency = _clamp(float(b_res.get("urgency", urgency)), 1.25, 1.88)
+                                self.log("BULLET-1P", f"{b_res.get('log_tag', 'Khớp dự đoán')} -> {bm.uci()} ({rem:.2f}s)")
+                            else:
+                                self.log("BULLET-1P", f"Khớp dự đoán {b_mv.uci()} nhưng bị Khiên/SF chặn -> giữ nước chuẩn {bm.uci()}")
                         elif b_res.get("status") in ("MISS", "UNSAFE_CANCEL"):
                             rem = max(float(b_res.get("delay_s", 0.35)), min(rem, 0.85))
                             self.log("BULLET-1P", f"{b_res.get('log_tag', 'Sai dự đoán')} -> Hủy dự đoán cũ & đánh chuẩn theo thế cờ thực ({rem:.2f}s)")
 
                     self.auto_deadline = time.perf_counter() + rem + 2.6
-                    taunt_now = str(getattr(self.analyzer, "last_taunt_text", "") or "").strip()
-                    taunt_follow_now = str(getattr(self.analyzer, "last_taunt_followup", "") or "").strip()
                     alt_hover_now = getattr(self.analyzer, "last_alt_hover_move", None)
                     is_dbl_now = bool(getattr(self.analyzer, "last_blunder_double_take", False))
 
-                    def _auto(fk=fkey, m=bm, v=ver, rw=rem, urg=urgency, fast_rfx=is_fast_reflex, dbl_tk=is_dbl_now, taunt_msg=taunt_now, taunt_fup=taunt_follow_now, alt_hm=alt_hover_now):
+                    def _auto(fk=fkey, m=bm, v=ver, rw=rem, urg=urgency, fast_rfx=is_fast_reflex, dbl_tk=is_dbl_now, alt_hm=alt_hover_now):
                         t_start = time.perf_counter()
                         te = t_start + rw
                         did_hover = False
@@ -7125,9 +6899,9 @@ class AssistantController:
                                         HumanAutoPlayer, alt_hm, self.frame.get_board_screen_roi(), self.flipped,
                                         lambda: not self.running or not self.auto_play or self.analysis_version != v
                                     )
-                            if (not fast_rfx) and (not dbl_tk) and (not did_hover) and rw >= 0.85 and now_t >= hover_at and (not is_left_mouse_down()):
+                            if (not fast_rfx) and (not dbl_tk) and (not did_hover) and rw >= 1.95 and now_t >= hover_at and (not is_left_mouse_down()):
                                 did_hover = True
-                                if random.random() < 0.68:
+                                if random.random() < 0.38:
                                     HumanAutoPlayer.pre_hover_near_move(
                                         m, self.frame.get_board_screen_roi(), self.flipped,
                                         lambda: not self.running or not self.auto_play or self.analysis_version != v
@@ -7187,8 +6961,6 @@ class AssistantController:
                                             valid_obs = settled_obs if (settled_obs and _mismatch(_board_state(self.board), settled_obs.state) == 0) else None
                                             self._commit_board(self.board, valid_obs)
                                     self.request_analysis(self.board_snapshot.copy(), prefix=f"[Auto đã đi {m.uci()}]")
-                                    if taunt_msg:
-                                        self._dispatch_auto_chat(taunt_msg, fk, roi_now, followup_text=taunt_fup)
                                     break
                                 else:
                                     self.last_auto_fen = ""
@@ -7221,7 +6993,6 @@ class AssistantController:
 
                 if self.need_autosnap:
                     self.need_autosnap = False
-                    self._cached_chat_box = None
                     r = BoardVision.auto_find_chessboard_on_screen()
                     self.signals.update_ui.emit({
                         "snap_rect": r,
@@ -7267,9 +7038,6 @@ class AssistantController:
                         self.last_auto_fen = ""
                         self.last_premove_fen = ""
                         self.bullet_planner.reset()
-                        self._last_chat_sent_key = ""
-                        self._last_chat_sent_ts = 0.0
-                        self._pending_manual_chat = None
                         self._last_req_key = None
                         self.analyzer.clear_hash_on_new_game()
                         self._eval_cache.clear()
@@ -7321,9 +7089,9 @@ class AssistantController:
                             self.request_analysis(snap_now.copy(), prefix="[Tự đánh lại]")
                     else:
                         self.my_turn_stuck_t0 = None
-                        if self.auto_play and not is_my_turn_now and getattr(self, "virtual_secs_left", 180.0) > 14.0 and not getattr(self, "_drift_busy", False) and now >= getattr(self, "next_idle_drift_t", 0.0):
-                            self.next_idle_drift_t = now + random.uniform(5.2, 10.0)
-                            if random.random() < 0.60:
+                        if self.auto_play and not is_my_turn_now and getattr(self, "virtual_secs_left", 180.0) > 25.0 and not getattr(self, "_drift_busy", False) and now >= getattr(self, "next_idle_drift_t", 0.0):
+                            self.next_idle_drift_t = now + random.uniform(8.0, 16.0)
+                            if random.random() < 0.35:
                                 self._drift_busy = True
                                 def _run_drift(r_box=roi):
                                     try:

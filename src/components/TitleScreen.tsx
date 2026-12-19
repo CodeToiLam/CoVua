@@ -215,7 +215,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                     data-testid="title-shield-badge"
                   >
                     <ShieldCheck className="w-3 h-3 text-[#10B981] shrink-0" />
-                    <span>Khiên ≤15 nước</span>
+                    <span>Khiên ≤20 nước</span>
                   </span>
                   <span className="font-semibold text-[#FCA5A5] inline-flex items-center gap-1">
                     <Flame className="w-3 h-3 text-[#EF4444] shrink-0" />

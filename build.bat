@@ -17,12 +17,16 @@ if exist "stockfish-windows-x86-64-universal.exe" (
     echo [CANH BAO] Chua thay stockfish-windows-x86-64-universal.exe ngay canh thu muc nay!
 )
 
-if exist "UofTCSSLab__Maia3-23M" (
+if exist "UofTCSSLab__Maia3-79M" (
+    echo [OK] Da tim thay model Maia3-79M offline: UofTCSSLab__Maia3-79M
+) else if exist "maia3_models\UofTCSSLab__Maia3-79M" (
+    echo [OK] Da tim thay model Maia3-79M tai maia3_models\UofTCSSLab__Maia3-79M
+) else if exist "UofTCSSLab__Maia3-23M" (
     echo [OK] Da tim thay model Maia3-23M offline: UofTCSSLab__Maia3-23M
 ) else if exist "maia3_models\UofTCSSLab__Maia3-23M" (
     echo [OK] Da tim thay model Maia3-23M tai maia3_models\UofTCSSLab__Maia3-23M
 ) else (
-    echo [CANH BAO] Chua thay thu muc UofTCSSLab__Maia3-23M - Tool se dung thu muc maia3_models.
+    echo [CANH BAO] Chua thay thu muc Maia3 offline - Tool se dung thu muc maia3_models.
 )
 
 :: 2. Tim Python

@@ -45,6 +45,9 @@ interface HumiliationPanelProps {
     isPredatorMode: boolean;
     isManicMode?: boolean;
     isEarlyShieldActive?: boolean;
+    isTacticalShieldActive?: boolean;
+    tacticalShieldSource?: '!!' | '!' | null;
+    tacticalShieldMovesRemaining?: number;
     disrespectLabel: string | null;
     openingLineVi?: string | null;
   } | null;
@@ -233,7 +236,18 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#6EE7B7] font-medium" data-testid="arena-shield-indicator">
-                    Khiên ≤15 nước
+                    Khiên ≤20 nước
+                  </span>
+                </>
+              )}
+              {lastDecisionMeta?.isTacticalShieldActive && lastDecisionMeta.tacticalShieldSource && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`font-medium ${lastDecisionMeta.tacticalShieldSource === '!!' ? 'text-[#22D3EE]' : 'text-[#60A5FA]'}`}
+                    data-testid="arena-tactical-shield-indicator"
+                  >
+                    Khiên {lastDecisionMeta.tacticalShieldSource} ({lastDecisionMeta.tacticalShieldMovesRemaining} nước)
                   </span>
                 </>
               )}

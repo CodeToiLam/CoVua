@@ -552,7 +552,13 @@ function negamax(
   return { score: bestScore, pv: bestPv };
 }
 
-export function extractTacticalMotifs(chess: Chess, move: Move, myEvalAfter: number, myMate: number | null): TacticalMotif[] {
+export function extractTacticalMotifs(
+  chess: Chess,
+  move: Move,
+  myEvalAfter: number,
+  myMate: number | null,
+  bestEvalMy?: number
+): TacticalMotif[] {
   const motifs: TacticalMotif[] = [];
   const us = chess.turn();
   const enemy: Color = us === 'w' ? 'b' : 'w';
@@ -674,8 +680,14 @@ export function extractTacticalMotifs(chess: Chess, move: Move, myEvalAfter: num
     });
   }
 
-  // Sacrifice detection: leaves material on destination yet eval remains winning
-  if (!move.captured && leavesPieceHanging(chess, move) && myEvalAfter >= 1.2) {
+  // Sacrifice detection: leaves material on destination yet eval remains sound (never tag Queen blunders or random winning throws!)
+  const simCpLoss = bestEvalMy !== undefined ? Math.max(0, bestEvalMy - myEvalAfter) : 0;
+  const maxSacLoss = bestEvalMy !== undefined && bestEvalMy >= 2.5 ? 0.06 : move.piece === 'q' ? 0.08 : 0.14;
+  if (
+    leavesPieceHanging(chess, move) &&
+    (myEvalAfter >= 0.0 || (myMate !== null && myMate > 0)) &&
+    (simCpLoss <= maxSacLoss || (myMate !== null && myMate > 0))
+  ) {
     motifs.push({ type: 'SACRIFICE', labelVi: 'Thí quân chiến thuật', weight: 5.5 });
   }
 
@@ -763,9 +775,10 @@ export function analyzePosition(fen: string, depth = 3, multiPv = 5): PositionAn
   });
 
   const topCands = scored.slice(0, Math.min(multiPv, scored.length));
+  const bestMyEval = topCands[0].myEval;
   for (const c of topCands) {
     c.leavesHanging = leavesPieceHanging(chess, c.move);
-    c.motifs = extractTacticalMotifs(chess, c.move, c.myEval, c.myMate);
+    c.motifs = extractTacticalMotifs(chess, c.move, c.myEval, c.myMate, bestMyEval);
   }
 
   // Quick null-move threat detection (if not in check)
@@ -849,7 +862,10 @@ export function classifyMove(params: {
   const cpLoss = playedBest ? 0 : Math.max(0, bestEvalMy - afterEvalMy);
   const accuracy = computeMoveAccuracy(epBest, epAfter);
 
-  if (isSacrifice && epLoss <= 0.025 && epAfter >= 0.44 && epBest <= 0.92) {
+  const mateBrilliantOk =
+    (bestMateMy === null && epBest <= 0.92) ||
+    (bestMateMy !== null && bestMateMy >= 3 && afterMateMy !== null && afterMateMy >= 3 && epSecond <= 0.8);
+  if (isSacrifice && epLoss <= 0.025 && epAfter >= 0.44 && mateBrilliantOk) {
     return { sym: '!!', labelVi: 'Xuất thần', color: '#06B6D4', accuracy, epLoss, cpLoss };
   }
   if ((playedBest || epLoss <= 0.008) && epGap >= 0.16 && epAfter >= 0.25 && epAfter <= 0.92 && legalCount >= 3) {

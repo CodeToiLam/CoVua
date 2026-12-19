@@ -8,6 +8,7 @@ import {
   EngineCandidate,
   evaluateBoardCp,
   expectedPoints,
+  extractTacticalMotifs,
   findHangingPieces,
   PositionAnalysis,
 } from './chessCore';
@@ -19,7 +20,9 @@ import {
   scoreHumiliationMove,
 } from './humiliationEngine';
 import {
+  BRILLIANT_SHIELD_MOVES,
   EARLY_PRECISION_SHIELD_MAX_MOVE,
+  GREAT_SHIELD_MOVES,
   HumanMimicrySession,
   PERSONA_ARCHETYPES,
   selectSafePremove,
@@ -648,14 +651,14 @@ test('humanMimicry & humiliationEngine v3.5: executes Vienna/Benko/Marshall move
   assert.ok(files[0].code.includes('b2b4'), 'Python book must include Evans Gambit b2b4');
 });
 
-test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging moves on moves <=15 while keeping opening gambits & post-15 variance intact', () => {
-  assert.equal(EARLY_PRECISION_SHIELD_MAX_MOVE, 15);
+test('Early-Game 20-Move Precision Shield v3.9: strictly blocks sloppy/hanging moves on moves <=20 while keeping opening gambits & post-20 variance intact', () => {
+  assert.equal(EARLY_PRECISION_SHIELD_MAX_MOVE, 20);
 
-  // Non-book middlegame position on move 14 & 15 vs same board on move 16 & 24
-  const fenMove14 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 14';
-  const fenMove15 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 15';
-  const fenMove16 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 16';
-  const fenMove24 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 24';
+  // Non-book middlegame position on move 19 & 20 vs same board on move 21 & 26
+  const fenMove19 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 19';
+  const fenMove20 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 20';
+  const fenMove21 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 21';
+  const fenMove26 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 26';
 
   const makeControlledAnalysis = (fen: string): PositionAnalysis => {
     const c = new Chess(fen);
@@ -698,8 +701,8 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
         move: h4,
         uci: 'h2h4',
         san: h4.san,
-        evalWhite: 0.23, // cpLoss = 0.42 (exceeds 0.24 early shield -> MUST be blocked on <= 15)
-        myEval: 0.23,
+        evalWhite: 0.37, // cpLoss = 0.28 (exceeds 0.24 early shield -> MUST be blocked on <= 20, allowed on > 20)
+        myEval: 0.37,
         mate: null,
         myMate: null,
         pv: ['h2h4'],
@@ -711,7 +714,7 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
         move: bc4,
         uci: 'f1c4',
         san: bc4.san,
-        evalWhite: 0.47, // cpLoss = 0.18 but leavesHanging=true & not sacrifice -> MUST be blocked on <= 15
+        evalWhite: 0.47, // cpLoss = 0.18 but leavesHanging=true & not sacrifice -> MUST be blocked on <= 20
         myEval: 0.47,
         mate: null,
         myMate: null,
@@ -747,8 +750,8 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
     };
   };
 
-  // 1. Moves 14 and 15: Shield active, NEVER selects sloppy (h2h4), hanging (f1c4), or mate-blunder (e3h6)
-  for (const fen of [fenMove14, fenMove15]) {
+  // 1. Moves 19 and 20: Shield active, NEVER selects sloppy (h2h4), hanging (f1c4), or mate-blunder (e3h6)
+  for (const fen of [fenMove19, fenMove20]) {
     const an = makeControlledAnalysis(fen);
     for (let seed = 1; seed <= 30; seed++) {
       const sess = new HumanMimicrySession('berserker', 1650, createSeededRng(seed * 23));
@@ -763,7 +766,7 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
       });
       assert.ok(dec !== null);
       assert.equal(dec!.isEarlyShieldActive, true);
-      assert.ok(dec!.delayFactors.includes('Shield15'), 'Non-book shielded move must tag Shield15');
+      assert.ok(dec!.delayFactors.includes('Shield20'), 'Non-book shielded move must tag Shield20');
       assert.ok(
         dec!.candidate.uci === 'c1b1' || dec!.candidate.uci === 'g2g4',
         `Early shield on move ${new Chess(fen).moveNumber()} leaked sloppy/hanging move: ${dec!.candidate.uci}`
@@ -771,10 +774,10 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
     }
   }
 
-  // 2. Moves 16 and 24 (after move 15): Shield turns off and normal manic variance resumes
-  for (const fenAfter of [fenMove16, fenMove24]) {
+  // 2. Moves 21 and 26 (after move 20): Shield turns off and normal variance resumes
+  for (const fenAfter of [fenMove21, fenMove26]) {
     const anAfter = makeControlledAnalysis(fenAfter);
-    let pickedH4After15 = 0;
+    let pickedH4After20 = 0;
     for (let seed = 1; seed <= 40; seed++) {
       const sess = new HumanMimicrySession('berserker', 1650, createSeededRng(seed * 19));
       const dec = sess.chooseMove({
@@ -788,34 +791,34 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
       });
       assert.ok(dec !== null);
       assert.equal(dec!.isEarlyShieldActive, false);
-      assert.ok(!dec!.delayFactors.includes('Shield15'));
-      if (dec!.candidate.uci === 'h2h4') pickedH4After15++;
+      assert.ok(!dec!.delayFactors.includes('Shield20'));
+      if (dec!.candidate.uci === 'h2h4') pickedH4After20++;
     }
-    assert.ok(pickedH4After15 >= 1, `After move 15 (${new Chess(fenAfter).moveNumber()}), normal manic chaos variance should allow aggressive 0.42-cp flank push`);
+    assert.ok(pickedH4After20 >= 1, `After move 20 (${new Chess(fenAfter).moveNumber()}), normal variance should allow 0.28-cp flank push`);
   }
 
-  // 3. scoreHumiliationMove on move 12 strictly rejects 0.35-pawn inaccuracy while rewarding 0.10-pawn aggression
-  const c12 = new Chess('r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 12');
-  const an12 = makeControlledAnalysis(c12.fen());
+  // 3. scoreHumiliationMove on move 18 strictly rejects 0.35-pawn inaccuracy while rewarding 0.10-pawn aggression
+  const c18 = new Chess('r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 18');
+  const an18 = makeControlledAnalysis(c18.fen());
   const sloppyScore = scoreHumiliationMove({
-    chess: c12,
-    candidate: { ...an12.candidates[2], myEval: an12.candidates[0].myEval - 0.35 },
-    bestCandidate: an12.candidates[0],
+    chess: c18,
+    candidate: { ...an18.candidates[2], myEval: an18.candidates[0].myEval - 0.35 },
+    bestCandidate: an18.candidates[0],
     intensity: 'humiliate',
     oppLastClassification: null,
     oppHungPieceValue: 0,
   });
-  assert.ok(sloppyScore.crueltyScore <= -2.5, `Expected strict penalty on move 12 inaccuracy, got ${sloppyScore.crueltyScore}`);
+  assert.ok(sloppyScore.crueltyScore <= -2.5, `Expected strict penalty on move 18 inaccuracy, got ${sloppyScore.crueltyScore}`);
 
   const soundAggroScore = scoreHumiliationMove({
-    chess: c12,
-    candidate: { ...an12.candidates[1], myEval: an12.candidates[0].myEval - 0.10 },
-    bestCandidate: an12.candidates[0],
+    chess: c18,
+    candidate: { ...an18.candidates[1], myEval: an18.candidates[0].myEval - 0.10 },
+    bestCandidate: an18.candidates[0],
     intensity: 'humiliate',
     oppLastClassification: null,
     oppHungPieceValue: 0,
   });
-  assert.ok(soundAggroScore.chaosScore > 0, `Expected sound aggressive move on move 12 to keep chaos bonus, got ${soundAggroScore.chaosScore}`);
+  assert.ok(soundAggroScore.chaosScore > 0, `Expected sound aggressive move on move 18 to keep chaos bonus, got ${soundAggroScore.chaosScore}`);
 
   // 4. Opening repertoire gambits (<=12 moves) remain unblocked while shield is active
   const viennaPos = new Chess();
@@ -836,11 +839,11 @@ test('Early-Game 15-Move Precision Shield v3.6: strictly blocks sloppy/hanging m
   assert.equal(vDec!.isBookMove, true);
   assert.equal(vDec!.isEarlyShieldActive, true);
 
-  // 5. Synced Python suite v3.6 embeds EARLY_SHIELD_MAX_MOVE and Shield15
+  // 5. Synced Python suite v3.9 embeds EARLY_SHIELD_MAX_MOVE = 20 and Shield20
   const files = generateUpgradedPythonSuite({});
-  assert.ok(files[0].code.includes('EARLY_SHIELD_MAX_MOVE = 15'));
+  assert.ok(files[0].code.includes('EARLY_SHIELD_MAX_MOVE = 20'));
   assert.ok(files[0].code.includes('early_shield_active'));
-  assert.ok(files[0].code.includes('Shield15'));
+  assert.ok(files[0].code.includes('Shield20'));
 });
 
 test('Bullet 1m Single-Move Safe Predictor v3.8: caps prediction strictly to 1 move, self-balances fast streaks against bot detection, replans cleanly on MISS, and syncs Python', () => {
@@ -958,7 +961,327 @@ test('Bullet 1m Single-Move Safe Predictor v3.8: caps prediction strictly to 1 m
   const files = generateUpgradedPythonSuite({});
   assert.ok(files[0].code.includes('BulletPredictionPlanner'), 'Python suite must embed BulletPredictionPlanner');
   assert.ok(files[0].code.includes('depth = 1'), 'Python suite must cap prediction depth strictly to 1');
-  assert.ok(files[0].code.includes('v3.8'), 'Python suite must reflect v3.8');
+  assert.ok(files[0].code.includes('v3.9'), 'Python suite must reflect v3.9');
+});
+
+test('Tactical Precision Shields: 5-move shield on !! and 3-move shield on ! + unshielded blunder guardrails', () => {
+  assert.equal(BRILLIANT_SHIELD_MOVES, 5);
+  assert.equal(GREAT_SHIELD_MOVES, 3);
+
+  const fenMove25 = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 25';
+
+  const makeBrilliantAnalysis = (fen: string): PositionAnalysis => {
+    const c = new Chess(fen);
+    const ms = c.moves({ verbose: true });
+    const sacMove = ms.find((m) => m.from === 'd4' && m.to === 'c6') || ms[0];
+    const quietMove = ms.find((m) => m.from === 'c1' && m.to === 'b1') || ms[1];
+    return {
+      fen,
+      phase: 'MIDDLEGAME',
+      tension: 0.55,
+      evalWhite: 0.7,
+      mate: null,
+      hangingSquares: [],
+      threatMoveSan: null,
+      candidates: [
+        {
+          move: sacMove,
+          uci: `${sacMove.from}${sacMove.to}`,
+          san: sacMove.san,
+          evalWhite: 0.7,
+          myEval: 0.7,
+          mate: null,
+          myMate: null,
+          pv: [`${sacMove.from}${sacMove.to}`],
+          motifs: [{ type: 'SACRIFICE', labelVi: 'Thí quân chiến thuật', weight: 5.5 }],
+          seeGain: -200,
+          leavesHanging: true,
+        },
+        {
+          move: quietMove,
+          uci: `${quietMove.from}${quietMove.to}`,
+          san: quietMove.san,
+          evalWhite: 0.25,
+          myEval: 0.25,
+          mate: null,
+          myMate: null,
+          pv: [`${quietMove.from}${quietMove.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+      ],
+    };
+  };
+
+  const makeGreatAnalysis = (fen: string): PositionAnalysis => {
+    const c = new Chess(fen);
+    const ms = c.moves({ verbose: true });
+    const onlyMove = ms.find((m) => m.from === 'c1' && m.to === 'b1') || ms[0];
+    const badAlt = ms.find((m) => m.from === 'h2' && m.to === 'h4') || ms[1];
+    return {
+      fen,
+      phase: 'MIDDLEGAME',
+      tension: 0.45,
+      evalWhite: 0.9,
+      mate: null,
+      hangingSquares: [],
+      threatMoveSan: null,
+      candidates: [
+        {
+          move: onlyMove,
+          uci: `${onlyMove.from}${onlyMove.to}`,
+          san: onlyMove.san,
+          evalWhite: 0.9,
+          myEval: 0.9,
+          mate: null,
+          myMate: null,
+          pv: [`${onlyMove.from}${onlyMove.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+        {
+          move: badAlt,
+          uci: `${badAlt.from}${badAlt.to}`,
+          san: badAlt.san,
+          evalWhite: -1.4, // huge epGap >= 0.16 so onlyMove is '!' Great
+          myEval: -1.4,
+          mate: null,
+          myMate: null,
+          pv: [`${badAlt.from}${badAlt.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+      ],
+    };
+  };
+
+  const makeFollowupAnalysis = (fen: string): PositionAnalysis => {
+    const c = new Chess(fen);
+    const ms = c.moves({ verbose: true });
+    const kb1 = ms.find((m) => m.from === 'c1' && m.to === 'b1') || ms[0];
+    const g4 = ms.find((m) => m.from === 'g2' && m.to === 'g4') || ms[1];
+    const h4 = ms.find((m) => m.from === 'h2' && m.to === 'h4') || ms[2];
+    const qHang = ms.find((m) => m.piece === 'q') || ms[3];
+    return {
+      fen,
+      phase: 'MIDDLEGAME',
+      tension: 0.45,
+      evalWhite: 0.65,
+      mate: null,
+      hangingSquares: [],
+      threatMoveSan: null,
+      candidates: [
+        {
+          move: kb1,
+          uci: `${kb1.from}${kb1.to}`,
+          san: kb1.san,
+          evalWhite: 0.65,
+          myEval: 0.65,
+          mate: null,
+          myMate: null,
+          pv: [`${kb1.from}${kb1.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+        {
+          move: g4,
+          uci: `${g4.from}${g4.to}`,
+          san: g4.san,
+          evalWhite: 0.55,
+          myEval: 0.55,
+          mate: null,
+          myMate: null,
+          pv: [`${g4.from}${g4.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+        {
+          move: h4,
+          uci: `${h4.from}${h4.to}`,
+          san: h4.san,
+          evalWhite: 0.23, // cpLoss = 0.42 -> MUST be blocked while 5-move !! or 3-move ! shield is active
+          myEval: 0.23,
+          mate: null,
+          myMate: null,
+          pv: [`${h4.from}${h4.to}`],
+          motifs: [],
+          seeGain: 0,
+          leavesHanging: false,
+        },
+        {
+          move: qHang,
+          uci: `${qHang.from}${qHang.to}`,
+          san: qHang.san,
+          evalWhite: -8.5, // Queen blunder -> MUST NEVER be selected even unshielded
+          myEval: -8.5,
+          mate: null,
+          myMate: null,
+          pv: [`${qHang.from}${qHang.to}`],
+          motifs: [],
+          seeGain: -950,
+          leavesHanging: true,
+        },
+      ],
+    };
+  };
+
+  // 1. Playing !! activates a 5-move shield for moves 1..5 after !!, and expires on move 6
+  const sBrilliant = new HumanMimicrySession('berserker', 2200, createSeededRng(17));
+  const decBril = sBrilliant.chooseMove({
+    chess: new Chess(fenMove25),
+    analysis: makeBrilliantAnalysis(fenMove25),
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 180,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(decBril !== null);
+  assert.equal(decBril!.triggeredShieldSym, '!!');
+  assert.equal(decBril!.isTacticalShieldActive, false);
+
+  for (let step = 5; step >= 1; step--) {
+    const fDec = sBrilliant.chooseMove({
+      chess: new Chess(fenMove25),
+      analysis: makeFollowupAnalysis(fenMove25),
+      intensity: 'humiliate',
+      oppLastClassification: null,
+      secsLeft: 175,
+      totalSecs: 300,
+      fastDemoScale: 1.0,
+    });
+    assert.ok(fDec !== null);
+    assert.equal(fDec!.isTacticalShieldActive, true, `Move after !! (remaining=${step}) must have tactical shield active`);
+    assert.equal(fDec!.tacticalShieldSource, '!!');
+    assert.equal(fDec!.tacticalShieldMovesRemaining, step);
+    assert.ok(fDec!.delayFactors.includes(`Shield!!(${step})`));
+    assert.notEqual(fDec!.candidate.uci, 'h2h4', 'Sloppy 0.42-cp move must be blocked during !! 5-move shield');
+  }
+
+  const after5 = sBrilliant.chooseMove({
+    chess: new Chess(fenMove25),
+    analysis: makeFollowupAnalysis(fenMove25),
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 170,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(after5 !== null);
+  assert.equal(after5!.isTacticalShieldActive, false, '6th move after !! must have tactical shield expired');
+
+  // 2. Playing ! activates a 3-move shield for moves 1..3 after !, and expires on move 4
+  const sGreat = new HumanMimicrySession('berserker', 2200, createSeededRng(31));
+  const decGreat = sGreat.chooseMove({
+    chess: new Chess(fenMove25),
+    analysis: makeGreatAnalysis(fenMove25),
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 180,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(decGreat !== null);
+  assert.equal(decGreat!.triggeredShieldSym, '!');
+
+  for (let step = 3; step >= 1; step--) {
+    const gDec = sGreat.chooseMove({
+      chess: new Chess(fenMove25),
+      analysis: makeFollowupAnalysis(fenMove25),
+      intensity: 'humiliate',
+      oppLastClassification: null,
+      secsLeft: 175,
+      totalSecs: 300,
+      fastDemoScale: 1.0,
+    });
+    assert.ok(gDec !== null);
+    assert.equal(gDec!.isTacticalShieldActive, true);
+    assert.equal(gDec!.tacticalShieldSource, '!');
+    assert.equal(gDec!.tacticalShieldMovesRemaining, step);
+    assert.ok(gDec!.delayFactors.includes(`Shield!(${step})`));
+    assert.notEqual(gDec!.candidate.uci, 'h2h4', 'Sloppy 0.42-cp move must be blocked during ! 3-move shield');
+  }
+
+  const after3 = sGreat.chooseMove({
+    chess: new Chess(fenMove25),
+    analysis: makeFollowupAnalysis(fenMove25),
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 170,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(after3 !== null);
+  assert.equal(after3!.isTacticalShieldActive, false, '4th move after ! must have tactical shield expired');
+
+  // 3. Audit guardrails: extractTacticalMotifs NEVER tags a Queen blunder (+10 -> +1.5) as SACRIFICE,
+  //    and unshielded chooseMove NEVER hangs a Queen or walks into forced mate or gives away pieces when winning (+5.0 -> +4.7)
+  const blunderQueenFen = '4k3/8/8/8/8/8/4Q3/4K3 w - - 0 22';
+  const bqChess = new Chess(blunderQueenFen);
+  const qMove = bqChess.moves({ verbose: true }).find((m) => m.from === 'e2' && m.to === 'e7');
+  assert.ok(qMove);
+  const falseSacMotifs = extractTacticalMotifs(bqChess, qMove!, 1.5, null, 10.0);
+  assert.equal(
+    falseSacMotifs.some((m) => m.type === 'SACRIFICE'),
+    false,
+    'Hanging Queen when ahead (+10 -> +1.5) must NEVER be tagged as SACRIFICE'
+  );
+
+  // Even if eval barely drops (+5.0 -> +4.72, cpLoss = 0.28), hanging a piece when winning must NOT be tagged as SACRIFICE
+  const falseWinSacMotifs = extractTacticalMotifs(bqChess, qMove!, 4.72, null, 5.0);
+  assert.equal(
+    falseWinSacMotifs.some((m) => m.type === 'SACRIFICE'),
+    false,
+    'Random piece sacrifice when already winning (+5.0 -> +4.72) must NEVER be tagged as SACRIFICE'
+  );
+
+  for (let seed = 1; seed <= 40; seed++) {
+    const sess = new HumanMimicrySession('berserker', 1400, createSeededRng(seed * 29));
+    const dec = sess.chooseMove({
+      chess: new Chess(fenMove25),
+      analysis: makeFollowupAnalysis(fenMove25),
+      intensity: 'humiliate',
+      oppLastClassification: null,
+      secsLeft: 160,
+      totalSecs: 300,
+      fastDemoScale: 1.0,
+    });
+    assert.ok(dec !== null);
+    assert.notEqual(dec!.candidate.leavesHanging, true, 'Unshielded session must never hang a Queen/piece for nothing');
+  }
+
+  // 4. Unshielded post-20-move play occasionally makes mild positional inaccuracies (cpLoss ~0.58) without hanging pieces
+  const inaccAn = makeFollowupAnalysis(fenMove25);
+  inaccAn.candidates[2] = { ...inaccAn.candidates[2], evalWhite: 0.07, myEval: 0.07 }; // cpLoss = 0.58 (mild ?!)
+  let pickedInacc = 0;
+  for (let seed = 1; seed <= 120; seed++) {
+    const sess = new HumanMimicrySession('berserker', 1900, createSeededRng(seed * 17));
+    const dec = sess.chooseMove({
+      chess: new Chess(fenMove25),
+      analysis: inaccAn,
+      intensity: 'humiliate',
+      oppLastClassification: null,
+      secsLeft: 160,
+      totalSecs: 300,
+      fastDemoScale: 1.0,
+    });
+    assert.ok(dec !== null);
+    assert.notEqual(dec!.candidate.leavesHanging, true);
+    if (dec!.candidate.uci === 'h2h4') pickedInacc++;
+  }
+  assert.ok(pickedInacc >= 1, `Expected occasional mild positional inaccuracy after move 20, got ${pickedInacc}/120`);
+
+  // 4. Synced Python suite includes 5-move !! and 3-move ! shields + blunder guardrails
+  const pyCode = generateUpgradedPythonSuite({})[0].code;
+  assert.ok(pyCode.includes('BRILLIANT_SHIELD_MOVES = 5'));
+  assert.ok(pyCode.includes('GREAT_SHIELD_MOVES = 3'));
+  assert.ok(pyCode.includes('_leaves_piece_hanging'));
+  assert.ok(pyCode.includes('tactical_shield_active'));
 });
 
 

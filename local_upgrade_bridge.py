@@ -914,27 +914,43 @@ def find_stockfish_universal(saved_path: str = "") -> str:
     return ""
 
 
-def resolve_local_maia3_23m_dir() -> str:
-    """Tu dong tim thu muc checkpoint UofTCSSLab__Maia3-23M offline (khong can tai lai tu mang)."""
-    candidates = [
-        os.path.join(BASE_DIR, "UofTCSSLab__Maia3-23M"),
-        os.path.join(BASE_DIR, "maia3_models", "UofTCSSLab__Maia3-23M"),
+def resolve_local_maia3_dir() -> str:
+    """Tu dong tim thu muc cache goc chua checkpoint Maia3-79M / Maia3-23M offline."""
+    def _has_ckpts(path_d: str) -> bool:
+        if not os.path.isdir(path_d):
+            return False
+        for ext in ("*.pt", "*.pth", "*.safetensors", "*.ckpt"):
+            if glob.glob(os.path.join(path_d, "**", ext), recursive=True):
+                return True
+        return False
+
+    cache_roots = [
         os.path.join(BASE_DIR, "maia3_models"),
-        os.path.join(os.getcwd(), "UofTCSSLab__Maia3-23M"),
-        os.path.expanduser("~/Downloads/UofTCSSLab__Maia3-23M"),
+        os.path.join(os.getcwd(), "maia3_models"),
+        BASE_DIR,
+        os.getcwd(),
     ]
-    for c in candidates:
-        if os.path.isdir(c):
-            ckpts = glob.glob(os.path.join(c, "**", "*.pt"), recursive=True) + \
-                    glob.glob(os.path.join(c, "**", "*.pth"), recursive=True) + \
-                    glob.glob(os.path.join(c, "**", "*.safetensors"), recursive=True) + \
-                    glob.glob(os.path.join(c, "**", "*.ckpt"), recursive=True)
-            if ckpts:
-                return c
+    for root in cache_roots:
+        for sub in ("UofTCSSLab__Maia3-79M", "UofTCSSLab__Maia3-23M"):
+            if _has_ckpts(os.path.join(root, sub)):
+                return root
+    for legacy in (
+        os.path.join(BASE_DIR, "UofTCSSLab__Maia3-79M"),
+        os.path.join(BASE_DIR, "UofTCSSLab__Maia3-23M"),
+        os.path.expanduser("~/Downloads/UofTCSSLab__Maia3-79M"),
+        os.path.expanduser("~/Downloads/UofTCSSLab__Maia3-23M"),
+    ):
+        if _has_ckpts(legacy):
+            return os.path.dirname(legacy) if os.path.basename(legacy).startswith("UofTCSSLab__") else legacy
     return os.path.join(BASE_DIR, "maia3_models")
 
 
-def select_humiliate_move_for_chess_assistant(
+def resolve_local_maia3_23m_dir() -> str:
+    """Giu tuong thich nguoc voi ten ham cu, tra ve thu muc cache Maia3 goc."""
+    return resolve_local_maia3_dir()
+
+
+def select_personal_move_for_chess_assistant(
     human_logic: HumanLogicEngine,
     board: chess.Board,
     sf_candidates: list,
@@ -945,7 +961,6 @@ def select_humiliate_move_for_chess_assistant(
     secs_left: float = 180.0,
     match_total_secs: float = 180.0,
     book_ucis: list = None,
-    humiliation_level: str = "humiliate",
     opp_think_s: float | None = None,
 ) -> HumanDecision | None:
     sign = 1.0 if board.turn == chess.WHITE else -1.0
@@ -959,7 +974,7 @@ def select_humiliate_move_for_chess_assistant(
         board=board,
         maia_logits=maia_logits,
         maia_ev_white=maia_ev_white,
-        elo=2300,
+        elo=2050,
         secs_left=secs_left,
         match_total_secs=match_total_secs,
         book_ucis=book_ucis or [],
@@ -967,12 +982,11 @@ def select_humiliate_move_for_chess_assistant(
         opp_ep_loss=opp_ep_loss,
         opp_move_sym=opp_move_sym,
         opp_think_s=opp_think_s,
-        humiliation_level=humiliation_level,
     )
 
 
 if __name__ == "__main__":
     print("=== KIEM TRA MOI TRUONG LOCAL ===")
     print("Stockfish Universal :", find_stockfish_universal() or "[CHUA TIM THAY]")
-    print("Maia3-23M Folder    :", resolve_local_maia3_23m_dir())
+    print("Maia3 Models Folder :", resolve_local_maia3_dir())
     print("Phantom Icon        :", ensure_phantom_icon_path() or "[CHUA CO]")

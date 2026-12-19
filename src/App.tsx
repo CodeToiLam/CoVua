@@ -105,7 +105,7 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess v3.8 sẵn sàng (Bullet 1p Dự đoán chuẩn 1 nước · Chống đọc nhầm quân · Khiên ≤15 nước).',
+    '[SYSTEM] Phantom Chess v3.9 sẵn sàng (Bullet 1p Dự đoán chuẩn 1 nước · Chống thí quân ảo · Khiên ≤20 nước & Khiên !!/!).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
 
@@ -166,6 +166,9 @@ export default function App() {
     isPredatorMode: boolean;
     isManicMode?: boolean;
     isEarlyShieldActive?: boolean;
+    isTacticalShieldActive?: boolean;
+    tacticalShieldSource?: '!!' | '!' | null;
+    tacticalShieldMovesRemaining?: number;
     disrespectLabel: string | null;
     openingLineVi?: string | null;
   } | null>(null);
@@ -694,6 +697,9 @@ export default function App() {
             isPredatorMode: decision.isPredatorMode,
             isManicMode: decision.isManicMode,
             isEarlyShieldActive: decision.isEarlyShieldActive,
+            isTacticalShieldActive: decision.isTacticalShieldActive,
+            tacticalShieldSource: decision.tacticalShieldSource,
+            tacticalShieldMovesRemaining: decision.tacticalShieldMovesRemaining,
             disrespectLabel: decision.disrespectLabel,
             openingLineVi: decision.openingLineVi,
           });
@@ -757,10 +763,16 @@ export default function App() {
 
           const factorTxt = decision.delayFactors.length > 0 ? ` [${decision.delayFactors.join('+')}]` : '';
           const bookTxt = decision.openingLineVi ? ` [BOOK: ${decision.openingLineVi}]` : '';
-          const shieldTxt = decision.isEarlyShieldActive && !decision.isBookMove ? ' [SHIELD ≤15]' : '';
+          const shieldTxt = decision.isEarlyShieldActive && !decision.isBookMove ? ' [SHIELD ≤20]' : '';
+          const tactShieldTxt = decision.isTacticalShieldActive && decision.tacticalShieldSource
+            ? ` [KHIÊN ${decision.tacticalShieldSource} · ${decision.tacticalShieldMovesRemaining}n]`
+            : '';
+          const trigTxt = decision.triggeredShieldSym
+            ? ` [KÍCH HOẠT KHIÊN ${decision.triggeredShieldSym}: ${decision.triggeredShieldSym === '!!' ? 5 : 3} NƯỚC]`
+            : '';
           const modeTxt = decision.isPredatorMode ? ' [SĂN MỒI]' : decision.isManicMode ? ' [ĐIÊN CUỒNG]' : '';
           appendOverlayLog(
-            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${factorTxt}${bookTxt}${shieldTxt}${modeTxt}`
+            `[ENGINE] Đối thủ đi ${applied.san} (${botClass.sym} · ${decision.pacingTagVi})${factorTxt}${bookTxt}${shieldTxt}${tactShieldTxt}${trigTxt}${modeTxt}`
           );
 
           // In Bullet 1p, immediately pre-plan a fresh 4-5 move prediction batch after bot's move!

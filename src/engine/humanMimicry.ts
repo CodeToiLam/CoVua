@@ -4,6 +4,7 @@ import {
   MoveClassification,
   PositionAnalysis,
   clamp,
+  classifyMove,
   computeSEE,
   extractTacticalMotifs,
   leavesPieceHanging,
@@ -48,7 +49,9 @@ export interface EmotionState {
   moodLabelVi: string;
 }
 
-export const EARLY_PRECISION_SHIELD_MAX_MOVE = 15;
+export const EARLY_PRECISION_SHIELD_MAX_MOVE = 20;
+export const BRILLIANT_SHIELD_MOVES = 5;
+export const GREAT_SHIELD_MOVES = 3;
 
 export interface CognitiveDecision {
   candidate: EngineCandidate;
@@ -65,6 +68,10 @@ export interface CognitiveDecision {
   isPredatorMode: boolean;
   isManicMode: boolean;
   isEarlyShieldActive: boolean;
+  isTacticalShieldActive: boolean;
+  tacticalShieldSource: '!!' | '!' | null;
+  tacticalShieldMovesRemaining: number;
+  triggeredShieldSym: '!!' | '!' | null;
   disrespectLabel: string | null;
   altHoverUci: string | null;
   entropy: number;
@@ -191,6 +198,8 @@ export class HumanMimicrySession {
   private wasInOpeningFlow = true;
   private didOutOfBookPause = false;
   private oppTempoEma = 2.6;
+  private tacticalShieldMovesLeft = 0;
+  private tacticalShieldSource: '!!' | '!' | null = null;
   private rng: () => number;
 
   // Telemetry for Anti-Detection Audit
@@ -224,6 +233,8 @@ export class HumanMimicrySession {
     this.wasInOpeningFlow = true;
     this.didOutOfBookPause = false;
     this.oppTempoEma = 2.6;
+    this.tacticalShieldMovesLeft = 0;
+    this.tacticalShieldSource = null;
     this.thinkHistorySec = [];
     this.cpLossHistory = [];
     this.lastDelayFactors = [];
@@ -629,17 +640,37 @@ export class HumanMimicrySession {
       }
     }
 
-    // 2. Hybrid Human Policy + Manic Berserker & Humiliate Scoring + Early-Game 15-Move Precision Shield
+    // 2. Hybrid Human Policy + Manic Berserker & Humiliate Scoring + Precision Shields (<=20 moves OR !! 5 moves / ! 3 moves)
+    let isTacticalShieldActive = false;
+    let activeShieldSource: '!!' | '!' | null = null;
+    let activeShieldRemaining = 0;
+    if (this.tacticalShieldMovesLeft > 0) {
+      isTacticalShieldActive = true;
+      activeShieldRemaining = this.tacticalShieldMovesLeft;
+      activeShieldSource = this.tacticalShieldSource || '!';
+      this.tacticalShieldMovesLeft -= 1;
+      if (this.tacticalShieldMovesLeft === 0) {
+        this.tacticalShieldSource = null;
+      }
+    }
+
     const isEarlyShieldActive = mvNum <= EARLY_PRECISION_SHIELD_MAX_MOVE;
+    const isAnyShieldActive = isEarlyShieldActive || isTacticalShieldActive;
     const eloNorm = clamp((this.persona.elo - 1100) / 1400, 0.05, 1.0);
     const naturalInaccuracyBudget = oppBlundered
-      ? 0.24
-      : clamp(0.72 - eloNorm * 0.38 + (this.emotion.fatigue / 100) * 0.14, 0.20, 0.72);
-    const calmInaccuracyBudget = isEarlyShieldActive
-      ? oppBlundered
-        ? 0.16
-        : 0.24
-      : naturalInaccuracyBudget;
+      ? 0.22
+      : clamp(0.42 - eloNorm * 0.18 + (this.emotion.fatigue / 100) * 0.06, 0.18, 0.38);
+    const calmInaccuracyBudget = isTacticalShieldActive
+      ? 0.15
+      : isEarlyShieldActive
+        ? oppBlundered
+          ? 0.16
+          : 0.24
+        : naturalInaccuracyBudget;
+
+    const allowSoftInacc =
+      !isAnyShieldActive && !oppBlundered && !chess.inCheck() && best.myEval > -1.5 && this.rng() < 0.14;
+    const unshieldedMax = oppBlundered ? 0.24 : allowSoftInacc ? 0.66 : 0.34;
 
     const rawLogits: number[] = [];
     const logits: number[] = [];
@@ -651,6 +682,7 @@ export class HumanMimicrySession {
         intensity,
         oppLastClassification,
         oppHungPieceValue: oppHungVal,
+        tacticalShieldActive: isTacticalShieldActive,
       })
     );
 
@@ -659,38 +691,63 @@ export class HumanMimicrySession {
       0.28,
       1.20
     );
-    const temp = isEarlyShieldActive ? clamp(baseTemp * 0.68, 0.24, 0.64) : baseTemp;
+    const temp = isTacticalShieldActive
+      ? clamp(baseTemp * 0.52, 0.22, 0.42)
+      : isEarlyShieldActive
+        ? clamp(baseTemp * 0.68, 0.24, 0.64)
+        : baseTemp;
 
     for (let i = 0; i < cands.length; i++) {
       const c = cands[i];
       const pred = predEvals[i];
       const cpLoss = Math.max(0, best.myEval - c.myEval);
       const posPrior = scorePositionalPrior(chess, c.move, analysis.phase);
-      const isSac = c.motifs.some((m) => m.type === 'SACRIFICE');
+      const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
+      const isSoundSac =
+        rawSac &&
+        c.leavesHanging &&
+        (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
+        (cpLoss <= (best.myEval >= 2.5 ? 0.05 : isAnyShieldActive ? 0.10 : 0.18) ||
+          (c.myMate !== null && c.myMate > 0));
 
       // Keep rawLogits unshielded so Shannon entropy & OutOfBookCliff timing reflect true human complexity
-      let baseLogit = posPrior * 1.1 - cpLoss * (oppBlundered ? 5.0 : isSac ? 1.55 : 2.0 + eloNorm * 2.1);
+      let baseLogit = posPrior * 1.1 - cpLoss * (oppBlundered ? 5.0 : isSoundSac ? 1.8 : allowSoftInacc ? 1.05 : 2.6 + eloNorm * 1.8);
 
       if (c.myMate !== null && c.myMate > 0) baseLogit += 7.5 / Math.max(1, c.myMate);
       if (c.myMate !== null && c.myMate < 0) baseLogit -= 8.5;
-      if (c.leavesHanging && !isSac && cpLoss > 0.28) baseLogit -= 2.9;
-      if (cpLoss > naturalInaccuracyBudget && !isSac && i > 0) baseLogit -= 3.2;
+      if (c.leavesHanging && !isSoundSac && i > 0) baseLogit -= 5.2;
+      if (cpLoss > (allowSoftInacc ? unshieldedMax : naturalInaccuracyBudget) && !isSoundSac && i > 0) baseLogit -= 3.6;
 
       rawLogits.push(baseLogit);
 
-      // Manic Berserker + Cruelty Amplification!
-      let logit = baseLogit + pred.crueltyScore * this.persona.crueltyBias + pred.chaosScore * 0.55;
+      // Manic Berserker + Cruelty Amplification (dampened when cpLoss > 0.10 to prevent weak throws)
+      const crueltyDamp = pred.crueltyScore > 0 && cpLoss > 0.10 ? Math.max(0.15, 1 - cpLoss * 2.4) : 1;
+      let logit = baseLogit + pred.crueltyScore * crueltyDamp * this.persona.crueltyBias + pred.chaosScore * 0.45;
 
-      if (c.move.captured || c.san.includes('+') || isSac) logit += this.persona.attackBias * 1.35;
+      if (c.move.captured || c.san.includes('+') || isSoundSac) logit += this.persona.attackBias * 1.15;
       if (c.move.flags.includes('k') || c.move.flags.includes('q')) logit += this.persona.solidBias;
 
-      // Early-Game 15-Move Precision Shield: punish sloppy moves & hanging pieces sharply while allowing sound attacks
-      if (isEarlyShieldActive) {
-        const earlyMaxLoss = best.myEval >= 3.2 ? 0.38 : isSac ? 0.34 : oppBlundered ? 0.18 : 0.24;
-        logit -= cpLoss * 2.4;
-        if (cpLoss > earlyMaxLoss && i > 0) logit -= 6.0;
-        if (c.leavesHanging && !isSac && cpLoss > 0.12 && i > 0) logit -= 6.5;
-        if (c.myMate !== null && c.myMate < 0 && i > 0) logit -= 10.0;
+      // Precision Shield (<=20 moves OR Tactical !! 5-move / ! 3-move shield)
+      if (isAnyShieldActive) {
+        const shieldMaxLoss = isTacticalShieldActive
+          ? best.myEval >= 3.2
+            ? 0.18
+            : oppBlundered
+              ? 0.12
+              : 0.15
+          : best.myEval >= 3.2
+            ? 0.30
+            : oppBlundered
+              ? 0.18
+              : 0.24;
+        logit -= cpLoss * (isTacticalShieldActive ? 3.8 : 2.6);
+        if (cpLoss > shieldMaxLoss && i > 0) logit -= 6.5;
+        if (c.leavesHanging && !isSoundSac && i > 0) logit -= 8.5;
+        if (c.myMate !== null && c.myMate < 0 && i > 0) logit -= 10.5;
+      } else if (i > 0) {
+        // Unshielded sanity guardrail: prevent absurd hanging-piece or mate blunders
+        if (c.myMate !== null && c.myMate < 0) logit -= 11.0;
+        if (c.leavesHanging && !isSoundSac) logit -= 8.5;
       }
 
       logits.push(logit);
@@ -711,7 +768,7 @@ export class HumanMimicrySession {
     const probs = exps.map((e) => e / sumExp);
 
     if (!chosen) {
-      const streakMaxLoss = isEarlyShieldActive ? 0.14 : calmInaccuracyBudget;
+      const streakMaxLoss = isAnyShieldActive ? 0.14 : Math.min(0.35, calmInaccuracyBudget);
       const tooRoboticStreak =
         !oppBlundered &&
         this.totalBotMoves >= 5 &&
@@ -726,18 +783,51 @@ export class HumanMimicrySession {
         chosen = cands[1];
       } else {
         let candidatePool = probs.map((pr, idx) => ({ pr, idx }));
-        if (isEarlyShieldActive) {
+        if (isAnyShieldActive) {
           const shielded = candidatePool.filter(({ idx }) => {
             if (idx === 0) return true;
             const c = cands[idx];
             const cpLoss = Math.max(0, best.myEval - c.myEval);
-            const isSac = c.motifs.some((m) => m.type === 'SACRIFICE');
-            const maxAllowed = best.myEval >= 3.2 ? 0.38 : isSac ? 0.34 : oppBlundered ? 0.18 : 0.24;
+            const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
+            const isSac =
+              rawSac &&
+              c.leavesHanging &&
+              (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
+              (cpLoss <= (best.myEval >= 2.5 ? 0.05 : 0.10) || (c.myMate !== null && c.myMate > 0));
+            const maxAllowed = isTacticalShieldActive
+              ? best.myEval >= 3.2
+                ? 0.18
+                : oppBlundered
+                  ? 0.12
+                  : 0.15
+              : best.myEval >= 3.2
+                ? 0.30
+                : oppBlundered
+                  ? 0.18
+                  : 0.24;
             if (c.myMate !== null && c.myMate < 0) return false;
-            if (c.leavesHanging && !isSac && cpLoss > 0.12) return false;
+            if (c.leavesHanging && !isSac) return false;
             return cpLoss <= maxAllowed;
           });
           if (shielded.length > 0) candidatePool = shielded;
+        } else {
+          // Hard sanity filter even without shield: never hang a piece for nothing, walk into mate, or make wild blunders
+          const bestHasNegMate = best.myMate !== null && best.myMate < 0;
+          const sane = candidatePool.filter(({ idx }) => {
+            if (idx === 0) return true;
+            const c = cands[idx];
+            const cpLoss = Math.max(0, best.myEval - c.myEval);
+            const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
+            const isSac =
+              rawSac &&
+              c.leavesHanging &&
+              (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
+              (cpLoss <= (best.myEval >= 2.5 ? 0.05 : 0.18) || (c.myMate !== null && c.myMate > 0));
+            if (!bestHasNegMate && c.myMate !== null && c.myMate < 0) return false;
+            if (c.leavesHanging && !isSac) return false;
+            return cpLoss <= unshieldedMax;
+          });
+          if (sane.length > 0) candidatePool = sane;
         }
 
         const order = candidatePool.sort((a, b) => b.pr - a.pr);
@@ -746,7 +836,7 @@ export class HumanMimicrySession {
         const poolSum = order.reduce((s, x) => s + x.pr, 0) || 1;
         for (const item of order) {
           const normPr = item.pr / poolSum;
-          if (nuc.length > 0 && normPr < 0.03) break;
+          if (nuc.length > 0 && normPr < 0.02) break;
           nuc.push({ pr: normPr, idx: item.idx });
           cum += normPr;
           if (cum >= 0.88) break;
@@ -770,6 +860,33 @@ export class HumanMimicrySession {
     isPredatorMode = chosenPred.predatorActive;
     isManicMode = isManicMode || chosenPred.manicActive;
     disrespectLabel = openingLineVi || chosenPred.disrespectLabel;
+
+    // Trigger 5-move shield on !! (Brilliant) or 3-move shield on ! (Great)
+    const secondCand = cands.length > 1 ? cands[1] : best;
+    const chosenClassForShield = classifyMove({
+      playedUci: chosen.uci,
+      bestEvalMy: best.myEval,
+      bestMateMy: best.myMate,
+      secondEvalMy: secondCand.myEval,
+      afterEvalMy: chosen.myEval,
+      afterMateMy: chosen.myMate,
+      bestUci: best.uci,
+      legalCount: chess.moves().length,
+      isBook: isBookMove,
+      isSacrifice: chosen.motifs.some((m) => m.type === 'SACRIFICE'),
+    });
+    let triggeredShieldSym: '!!' | '!' | null = null;
+    if (chosenClassForShield.sym === '!!') {
+      this.tacticalShieldMovesLeft = Math.max(this.tacticalShieldMovesLeft, BRILLIANT_SHIELD_MOVES);
+      this.tacticalShieldSource = '!!';
+      triggeredShieldSym = '!!';
+    } else if (chosenClassForShield.sym === '!') {
+      if (this.tacticalShieldMovesLeft < GREAT_SHIELD_MOVES) {
+        this.tacticalShieldMovesLeft = GREAT_SHIELD_MOVES;
+        this.tacticalShieldSource = '!';
+      }
+      triggeredShieldSym = '!';
+    }
 
     // Candidate #2 hover target for realistic hesitation micro-behavior during longer thinks
     const altCand = cands.find((c) => c.uci !== chosen!.uci && best.myEval - c.myEval <= 0.8) || null;
@@ -813,10 +930,13 @@ export class HumanMimicrySession {
       this.lastTauntMove = mvNum;
     }
 
-    const finalDelayFactors =
-      isEarlyShieldActive && !isBookMove
-        ? [...timing.delayFactors, 'Shield15']
-        : timing.delayFactors;
+    const finalDelayFactors = [...timing.delayFactors];
+    if (isEarlyShieldActive && !isBookMove) {
+      finalDelayFactors.push('Shield20');
+    }
+    if (isTacticalShieldActive && activeShieldSource) {
+      finalDelayFactors.push(`Shield${activeShieldSource}(${activeShieldRemaining})`);
+    }
 
     return {
       candidate: chosen,
@@ -833,6 +953,10 @@ export class HumanMimicrySession {
       isPredatorMode,
       isManicMode,
       isEarlyShieldActive,
+      isTacticalShieldActive,
+      tacticalShieldSource: activeShieldSource,
+      tacticalShieldMovesRemaining: activeShieldRemaining,
+      triggeredShieldSym,
       disrespectLabel,
       altHoverUci,
       entropy,
