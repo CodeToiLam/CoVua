@@ -922,3 +922,130 @@ export function scorePositionalPrior(chess: Chess, move: Move, phase: GamePhase)
   }
   return bonus;
 }
+
+/**
+ * Phát hiện nước chủ động đổi Hậu cầu an khi bàn cờ vẫn còn nhiều quân.
+ */
+export function isQueenTradeOffer(chess: Chess, move: Move): boolean {
+  if (move.piece !== 'q' || move.captured !== 'q') return false;
+  let otherPieces = 0;
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = board[r][c];
+      if (cell && cell.type !== 'p' && cell.type !== 'k' && cell.type !== 'q') {
+        otherPieces++;
+      }
+    }
+  }
+  return otherPieces >= 4;
+}
+
+/**
+ * Bộ lọc Gambit & King-Hunt Bias trên Top-4 ứng viên tự nhiên của Maia3-79M:
+ * - Cộng điểm cho thí Tốt/quân mở cột, chiếu Vua, bắt đôi, ghim, đẩy Tốt phá thành Vua.
+ * - Trừ điểm đổi Hậu cầu an (trừ chiếu hết / thắng lớn).
+ * - Tilt cao (>= 7, Yandere Berserk): càng ưu tiên đòn thí quân mạo hiểm săn Vua.
+ * - Confidence quá cao (>= 8, Autopilot): tự mãn đi nhanh, giảm tính toán săn Vua sâu.
+ */
+export function scoreGambitKingHuntBias(params: {
+  chess: Chess;
+  move: Move;
+  myEval: number;
+  bestEval: number;
+  myMate?: number | null;
+  isSoundSac?: boolean;
+  tilt?: number;
+  confidence?: number;
+}): { bonus: number; isGambitOrHunt: boolean; tagVi: string } {
+  const { chess, move, myEval, bestEval, myMate = null, isSoundSac = false, tilt = 0, confidence = 5 } = params;
+  const us = chess.turn();
+  const enemy = us === 'w' ? 'b' : 'w';
+  let bonus = 0;
+  let isGambitOrHunt = false;
+  let tagVi = '';
+
+  const sim = new Chess(chess.fen());
+  const played = sim.move(move);
+  const givesCheck = Boolean(played && sim.inCheck());
+  if (givesCheck) {
+    bonus += 0.38;
+    isGambitOrHunt = true;
+    tagVi = 'Chiếu Săn Vua';
+  }
+
+  const evDip = Math.max(0, bestEval - myEval);
+  if (isSoundSac) {
+    bonus += tilt >= 7 ? 0.62 : 0.44;
+    isGambitOrHunt = true;
+    tagVi = tilt >= 7 ? 'Thí quân Yandere' : 'Gambit Thí quân';
+  } else if (chess.moveNumber() <= 12 && move.piece === 'p') {
+    const fileIdx = move.to.charCodeAt(0) - 97;
+    const rankNum = parseInt(move.to[1], 10);
+    const relRank = us === 'w' ? rankNum - 1 : 8 - rankNum;
+    if (relRank >= 3 && relRank <= 4 && fileIdx >= 1 && evDip <= 1.25) {
+      const attackedByEnemy = sim.attackers(move.to, enemy).length > 0;
+      const defendedByUs = sim.attackers(move.to, us).length > 0;
+      if (attackedByEnemy && !defendedByUs) {
+        bonus += 0.48;
+        isGambitOrHunt = true;
+        tagVi = 'Tặng Tốt Gambit';
+      } else if (fileIdx >= 5) {
+        bonus += 0.22;
+      }
+    }
+  }
+
+  // Pawn storm / áp sát Vua đối thủ
+  const eBoard = chess.board();
+  let ekF = -1;
+  let ekR = -1;
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = eBoard[r][c];
+      if (cell && cell.color === enemy && cell.type === 'k') {
+        ekF = c;
+        ekR = 7 - r;
+      }
+    }
+  }
+  if (ekF >= 0) {
+    const mF = move.to.charCodeAt(0) - 97;
+    const mR = parseInt(move.to[1], 10) - 1;
+    const dist = Math.max(Math.abs(mF - ekF), Math.abs(mR - ekR));
+    if (move.piece === 'p' && Math.abs(mF - ekF) <= 2 && dist <= 4 && chess.moveNumber() >= 5) {
+      bonus += 0.24;
+      isGambitOrHunt = true;
+      if (!tagVi) tagVi = 'Phá thành Vua';
+    } else if (dist <= 2 && move.piece !== 'p' && move.piece !== 'k') {
+      bonus += 0.26;
+      isGambitOrHunt = true;
+      if (!tagVi) tagVi = 'Áp sát Vua';
+    }
+  }
+
+  if (isQueenTradeOffer(chess, move)) {
+    const winningTrade = (myMate !== null && myMate > 0) || myEval >= 2.8;
+    if (!winningTrade) {
+      bonus -= tilt >= 6 ? 0.72 : 0.52;
+      if (!tagVi) tagVi = 'Né đổi Hậu';
+    }
+  }
+
+  if (tilt >= 7 && (move.captured || givesCheck || isSoundSac)) {
+    bonus += 0.35;
+    isGambitOrHunt = true;
+    tagVi = 'Yandere Khô Máu';
+  }
+
+  if (confidence >= 8) {
+    bonus *= 0.65;
+  }
+
+  return {
+    bonus: Number(clamp(bonus, -0.95, 1.35).toFixed(3)),
+    isGambitOrHunt,
+    tagVi,
+  };
+}
+

@@ -301,21 +301,23 @@ test('humanMimicry v3.2: Fast-Path optimizes opening & forced moves with high mo
   assert.ok(forcedDec!.rawHumanSec <= 1.15);
 });
 
-test('pythonSuiteGenerator: generates all 4 local v3.2 files wired to Ballistic Inertia, Fast-Path Delay, Stockfish Universal, Maia3-23M & .ico icon', () => {
+test('pythonSuiteGenerator: generates all 4 local v4.1 files wired to Maia3-79M, Brain/Soul/Arm, Safety Locks, Stockfish Universal & .ico icon', () => {
   const files = generateUpgradedPythonSuite({});
   assert.equal(files.length, 4);
   assert.equal(files[0].filename, 'human_logic.py');
   assert.equal(files[1].filename, 'local_upgrade_bridge.py');
   assert.equal(files[2].filename, 'generate_phantom_icon.py');
   assert.equal(files[3].filename, 'build.bat');
-  assert.ok(files[0].code.includes('HumiliationStyleEngine'));
-  assert.ok(files[0].code.includes('FastOpening'));
-  assert.ok(files[0].code.includes('is_fast_reflex'));
+  assert.ok(files[0].code.includes('PERSONAL_OPENING_BOOK'));
+  assert.ok(files[0].code.includes('SoulEngine'));
+  assert.ok(files[0].code.includes('ArmCommand'));
+  assert.ok(files[0].code.includes('ebbinghaus_retention'));
   assert.ok(files[1].code.includes('stockfish-windows-x86-64-universal.exe'));
-  assert.ok(files[1].code.includes('UofTCSSLab__Maia3-23M'));
-  assert.ok(files[1].code.includes('find_chat_input_box'));
+  assert.ok(files[1].code.includes('UofTCSSLab__Maia3-79M'));
+  assert.ok(files[1].code.includes('PanicKillSwitchMonitor'));
+  assert.ok(files[1].code.includes('DEFAULT_AUTO_PLAY_ON_BOOT = False'));
+  assert.ok(files[1].code.includes('HUMAN_TOUCH_INTERRUPT_PX = 25.0'));
   assert.ok(files[1].code.includes('apply_phantom_app_icon'));
-  assert.ok(files[1].code.includes('install_ballistic_mouse_upgrade'));
   assert.ok(files[2].code.includes('generate_phantom_ico'));
   assert.ok(files[3].code.includes('--icon') && files[3].code.includes('phantom_chess.ico') && files[3].code.includes('--add-data'));
   assert.ok(files[3].code.includes('local_upgrade_bridge'));
@@ -492,11 +494,10 @@ test('humiliationEngine v3.4: enforces human-realistic chat frequency (budget <=
   assert.ok(shortCount / totalGenerated >= 0.25, `Expected natural micro-reaction share >=25%, got ${shortCount}/${totalGenerated}`);
 });
 
-test('openingRepertoire v3.5: compiles all lines legally and enforces White Vienna(primary)/Evans(secondary) + Black Dragon/Benko/Marshall + Fixed Counters', () => {
+test('openingRepertoire: compiles pruned 4-opening Cute Brutal Gambit Girl repertoire legally (no Jobava/Najdorf/Danish/Scotch/Englund)', () => {
   const compiled = getCompiledRepertoire();
-  assert.ok(compiled.size >= 150, `Expected rich deterministic repertoire >= 150 positions, got ${compiled.size}`);
+  assert.ok(compiled.size >= 45, `Expected compact focused repertoire >= 45 positions, got ${compiled.size}`);
 
-  // Helper to advance SAN moves and lookup repertoire
   const lookupAfter = (moves: string[]) => {
     const c = new Chess();
     for (const m of moves) {
@@ -506,104 +507,88 @@ test('openingRepertoire v3.5: compiles all lines legally and enforces White Vien
     return lookupRepertoire(c.fen());
   };
 
-  // White Move 1: 100% 1.e4
+  // White Move 1: ALWAYS 1.e4 (never 1.d4 Jobava!)
   const w1 = lookupAfter([]);
   assert.ok(w1 && w1.choices.length === 1 && w1.choices[0].uci === 'e2e4');
 
-  // White vs 1...e5: Vienna Gambit (2.Nc3 ~82%) primary, Evans Gambit (2.Nf3 ~18%) secondary
+  // 1. White vs 1...e5: ALWAYS King's Gambit 2.f4 (no Danish d4, no Scotch/Evans Nf3!)
   const wVsE5 = lookupAfter(['e4', 'e5']);
-  assert.ok(wVsE5);
-  const viennaChoice = wVsE5!.choices.find((ch) => ch.uci === 'b1c3');
-  const evansChoice = wVsE5!.choices.find((ch) => ch.uci === 'g1f3');
-  assert.ok(viennaChoice && evansChoice);
-  assert.ok(viennaChoice!.weight >= 0.75, `Vienna must be dominant, got ${viennaChoice!.weight}`);
-  assert.ok(evansChoice!.weight > 0 && evansChoice!.weight <= 0.25, `Evans must be secondary, got ${evansChoice!.weight}`);
+  assert.ok(wVsE5 && wVsE5.choices.length === 1 && wVsE5.choices[0].uci === 'f2f4');
 
-  // Vienna Gambit 3.f4!
-  const wViennaF4 = lookupAfter(['e4', 'e5', 'Nc3', 'Nf6']);
-  assert.ok(wViennaF4 && wViennaF4.choices[0].uci === 'f2f4');
+  // King's Gambit Muzio sacrifice 5.O-O
+  const wMuzio = lookupAfter(['e4', 'e5', 'f4', 'exf4', 'Nf3', 'g5', 'Bc4', 'g4']);
+  assert.ok(wMuzio && wMuzio.choices[0].uci === 'e1g1');
 
-  // Evans Gambit 4.b4!!
-  const wEvansB4 = lookupAfter(['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5']);
-  assert.ok(wEvansB4 && wEvansB4.choices[0].uci === 'b2b4');
+  // 2. White vs 1...c5: Smith-Morra Gambit 2.d4 cxd4 3.c3
+  const wVsC5 = lookupAfter(['e4', 'c5']);
+  assert.ok(wVsC5 && wVsC5.choices[0].uci === 'd2d4');
+  const wMorraC3 = lookupAfter(['e4', 'c5', 'd4', 'cxd4']);
+  assert.ok(wMorraC3 && wMorraC3.choices[0].uci === 'c2c3');
 
-  // Black vs 1.e4: only Sicilian Dragon (c5) & Marshall Attack (e5)
+  // Forced small sidelines vs Caro-Kann (Fantasy / Hillbilly) & French (3.Nc3)
+  const wVsCaro = lookupAfter(['e4', 'c6', 'd4', 'd5']);
+  assert.ok(wVsCaro && wVsCaro.choices[0].uci === 'f2f3');
+  const wVsCaroHill = lookupAfter(['e4', 'c6']);
+  assert.ok(wVsCaroHill && wVsCaroHill.choices.some((ch) => ch.uci === 'f1c4'));
+  const wVsFrench = lookupAfter(['e4', 'e6', 'd4', 'd5']);
+  assert.ok(wVsFrench && wVsFrench.choices[0].uci === 'b1c3');
+
+  // 3. Black vs 1.e4: Stafford Gambit (NO Sicilian Najdorf/Dragon!)
   const bVsE4 = lookupAfter(['e4']);
-  assert.ok(bVsE4);
-  const bE4Ucis = bVsE4!.choices.map((c) => c.uci).sort();
-  assert.deepEqual(bE4Ucis, ['c7c5', 'e7e5']);
+  assert.ok(bVsE4 && bVsE4.choices.length === 1 && bVsE4.choices[0].uci === 'e7e5');
+  const bStafford = lookupAfter(['e4', 'e5', 'Nf3', 'Nf6', 'Nxe5']);
+  assert.ok(bStafford && bStafford.choices[0].uci === 'b8c6');
+  // Smooth Rousseau (...f5) when knight doesn't block f-pawn; aggressive Nxe4 when White plays 3.Bc4 vs 2...Nf6
+  const bAfterBc4 = lookupAfter(['e4', 'e5', 'Nf3', 'Nf6', 'Bc4']);
+  assert.ok(bAfterBc4 && bAfterBc4.choices[0].uci === 'f6e4');
+  const bRousseauNc6 = lookupAfter(['e4', 'e5', 'Nf3', 'Nc6', 'Bc4']);
+  assert.ok(bRousseauNc6 && bRousseauNc6.choices[0].uci === 'f7f5');
 
-  // Sicilian Dragon 5...g6!
-  const bDragonG6 = lookupAfter(['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3']);
-  assert.ok(bDragonG6 && bDragonG6.choices[0].uci === 'g7g6');
+  // 4. Black vs 1.d4: Budapest Gambit (NO Englund 1...e5!) + Fajarowicz trap
+  const bVsD4 = lookupAfter(['d4']);
+  assert.ok(bVsD4 && bVsD4.choices.length === 1 && bVsD4.choices[0].uci === 'g8f6');
+  const bBudapest = lookupAfter(['d4', 'Nf6', 'c4']);
+  assert.ok(bBudapest && bBudapest.choices[0].uci === 'e7e5');
+  const bBudapestChoices = lookupAfter(['d4', 'Nf6', 'c4', 'e5', 'dxe5']);
+  assert.ok(bBudapestChoices);
+  assert.ok(bBudapestChoices!.choices.some((c) => c.uci === 'f6g4'), 'Must include Budapest mainline Ng4');
+  assert.ok(bBudapestChoices!.choices.some((c) => c.uci === 'f6e4'), 'Must include Fajarowicz trap Ne4');
 
-  // Marshall Attack 8...d5!!
-  const bMarshallD5 = lookupAfter(['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', 'Be7', 'Re1', 'b5', 'Bb3', 'O-O', 'c3']);
-  assert.ok(bMarshallD5 && bMarshallD5.choices[0].uci === 'd7d5');
-
-  // Benko Gambit 1.d4 Nf6 2.c4 c5 3.d5 b5!! 4.cxb5 a6!
-  const bBenkoB5 = lookupAfter(['d4', 'Nf6', 'c4', 'c5', 'd5']);
-  assert.ok(bBenkoB5 && bBenkoB5.choices[0].uci === 'b7b5');
-  const bBenkoA6 = lookupAfter(['d4', 'Nf6', 'c4', 'c5', 'd5', 'b5', 'cxb5']);
-  assert.ok(bBenkoA6 && bBenkoA6.choices[0].uci === 'a7a6');
-
-  // Deterministic Fixed Counters (not random!) when opponent deviates outside the 3 core openings
-  const bVsLondon = lookupAfter(['d4', 'Nf6', 'Bf4']);
-  assert.ok(bVsLondon && bVsLondon.isFixedCounter && bVsLondon.choices[0].uci === 'c7c5');
-  const bVsLondonQb6 = lookupAfter(['d4', 'Nf6', 'Bf4', 'c5', 'e3']);
-  assert.ok(bVsLondonQb6 && bVsLondonQb6.isFixedCounter && bVsLondonQb6.choices[0].uci === 'd8b6');
-  const bVsTrompowsky = lookupAfter(['d4', 'Nf6', 'Bg5']);
-  assert.ok(bVsTrompowsky && bVsTrompowsky.isFixedCounter && bVsTrompowsky.choices[0].uci === 'f6e4');
-  const bVsAlapin = lookupAfter(['e4', 'c5', 'c3']);
-  assert.ok(bVsAlapin && bVsAlapin.isFixedCounter && bVsAlapin.choices[0].uci === 'g8f6');
-  const bVsEnglish = lookupAfter(['c4']);
-  assert.ok(bVsEnglish && bVsEnglish.isFixedCounter && bVsEnglish.choices[0].uci === 'e7e5');
-  const bVsBird = lookupAfter(['f4']);
-  assert.ok(bVsBird && bVsBird.isFixedCounter && bVsBird.choices[0].uci === 'e7e5');
-
-  // Plain book export for Python sync is non-empty and matches compiled size
+  // Plain book export matches compiled size
   const plain = exportRepertoireAsPlainBook();
   assert.equal(Object.keys(plain).length, compiled.size);
 });
 
-test('humanMimicry & humiliationEngine v3.5: executes Vienna/Benko/Marshall moves in session, applies Manic Chaos scoring, and syncs Python suite', () => {
+test('humanMimicry & Python suite: plays King\'s/Budapest loyally, triggers salty pivot when losing + opening penalty, and syncs Python', () => {
   assert.equal(PERSONA_ARCHETYPES[0].id, 'berserker');
 
-  // 1. Across 25 seeded games vs 1...e5, White chooses Vienna (b1c3) majority & Evans (g1f3) secondary
-  let viennaCount = 0;
-  let evansCount = 0;
+  // 1. White vs 1...e5 loyally plays King's Gambit (f2f4)
   const afterE4E5 = new Chess();
   afterE4E5.move('e4');
   afterE4E5.move('e5');
   const analysisE4E5 = analyzePosition(afterE4E5.fen(), 2, 5);
-  for (let seed = 1; seed <= 25; seed++) {
-    const sess = new HumanMimicrySession('berserker', 2200, createSeededRng(seed * 31));
-    const dec = sess.chooseMove({
-      chess: new Chess(afterE4E5.fen()),
-      analysis: analysisE4E5,
-      intensity: 'humiliate',
-      oppLastClassification: null,
-      secsLeft: 290,
-      totalSecs: 300,
-      fastDemoScale: 1.0,
-    });
-    assert.ok(dec !== null);
-    assert.equal(dec!.isBookMove, true);
-    if (dec!.candidate.uci === 'b1c3') viennaCount++;
-    if (dec!.candidate.uci === 'g1f3') evansCount++;
-  }
-  assert.equal(viennaCount + evansCount, 25, 'White vs 1...e5 should stick strictly to Vienna/Evans repertoire');
-  assert.ok(viennaCount > evansCount, `Expected Vienna (${viennaCount}) > Evans (${evansCount})`);
-  assert.ok(evansCount >= 1, `Expected secondary Evans Gambit to appear at least once, got ${evansCount}`);
+  const sess = new HumanMimicrySession('berserker', 2200, createSeededRng(31));
+  const dec = sess.chooseMove({
+    chess: new Chess(afterE4E5.fen()),
+    analysis: analysisE4E5,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 290,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+  });
+  assert.ok(dec !== null);
+  assert.equal(dec!.isBookMove, true);
+  assert.equal(dec!.candidate.uci, 'f2f4');
 
-  // 2. Benko Gambit 3...b5!! is played even if shallow search ranks it slightly below quiet moves
-  const benkoPos = new Chess();
-  for (const mv of ['d4', 'Nf6', 'c4', 'c5', 'd5']) benkoPos.move(mv);
-  const benkoAn = analyzePosition(benkoPos.fen(), 2, 5);
+  // 2. Black vs 1.d4 Nf6 2.c4 loyally plays Budapest Gambit (e7e5)
+  const bPos = new Chess();
+  for (const mv of ['d4', 'Nf6', 'c4']) bPos.move(mv);
+  const bAn = analyzePosition(bPos.fen(), 2, 5);
   const bSess = new HumanMimicrySession('berserker', 2200, createSeededRng(17));
   const bDec = bSess.chooseMove({
-    chess: new Chess(benkoPos.fen()),
-    analysis: benkoAn,
+    chess: new Chess(bPos.fen()),
+    analysis: bAn,
     intensity: 'humiliate',
     oppLastClassification: null,
     secsLeft: 280,
@@ -611,15 +596,38 @@ test('humanMimicry & humiliationEngine v3.5: executes Vienna/Benko/Marshall move
     fastDemoScale: 1.0,
   });
   assert.ok(bDec !== null);
-  assert.equal(bDec!.candidate.uci, 'b7b5', `Expected Benko Gambit b7b5, got ${bDec!.candidate.uci}`);
-  assert.ok(bDec!.openingLineVi?.includes('Benko'));
+  assert.equal(bDec!.candidate.uci, 'e7e5', `Expected Budapest Gambit e7e5, got ${bDec!.candidate.uci}`);
+  assert.ok(bDec!.openingLineVi?.includes('Budapest'));
 
-  // 3. Manic Berserker style: penalizes boring queen-trade in equal sharp position and rewards flank/king-zone attack
+  // 3. Salty Pivot at move 3 when losing streak >= 2 AND mistake_memory penalizes opening move
+  const kgExf4 = new Chess();
+  for (const mv of ['e4', 'e5', 'f4', 'exf4']) kgExf4.move(mv);
+  const kgAn = analyzePosition(kgExf4.fen(), 2, 5);
+  const pivotSess = new HumanMimicrySession('berserker', 2200, createSeededRng(9));
+  const pDec = pivotSess.chooseMove({
+    chess: new Chess(kgExf4.fen()),
+    analysis: kgAn,
+    intensity: 'humiliate',
+    oppLastClassification: null,
+    secsLeft: 270,
+    totalSecs: 300,
+    fastDemoScale: 1.0,
+    saltyPivot: {
+      lossStreak: 2,
+      hasOpeningMemoryPenalty: true,
+      penalizedUci: 'g1f3',
+    },
+  });
+  assert.ok(pDec !== null);
+  assert.equal(pDec!.isSaltyPivot, true);
+  assert.equal(pDec!.candidate.uci, 'f1c4', `Expected Bishop pivot f1c4, got ${pDec!.candidate.uci}`);
+  assert.ok(pDec!.saltyPivotBark?.includes('đổi vị xíu thôi~'));
+
+  // 4. Manic Berserker style: penalizes boring queen-trade in equal sharp position and rewards flank/king-zone attack
   const sharpFen = 'r1b2rk1/pp2ppbp/2np1np1/q7/3NP3/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 10';
   const sharpChess = new Chess(sharpFen);
   const sharpAn = analyzePosition(sharpFen, 2, 6);
   const bestCand = sharpAn.candidates[0];
-  // Synthetic flank storm h2h4 vs quiet retreat g2g3 (evaluated equally)
   const h4Move = sharpChess.moves({ verbose: true }).find((m) => m.from === 'h2' && m.to === 'h4')!;
   const kb1Move = sharpChess.moves({ verbose: true }).find((m) => m.from === 'c1' && m.to === 'b1')!;
   assert.ok(h4Move && kb1Move);
@@ -642,13 +650,16 @@ test('humanMimicry & humiliationEngine v3.5: executes Vienna/Benko/Marshall move
   assert.equal(h4Score.manicActive, true);
   assert.ok(h4Score.chaosScore > kb1Score.chaosScore, `Expected flank storm h4 (${h4Score.chaosScore}) > passive Kb1 (${kb1Score.chaosScore})`);
 
-  // 4. Python suite v3.5 sync check
+  // 5. Python suite v4.1 pruned 4-opening sync check
   const files = generateUpgradedPythonSuite({});
-  assert.ok(files[0].code.includes('OPENING_REPERTOIRE_BOOK'));
-  assert.ok(files[0].code.includes('Berserker'));
-  assert.ok(files[0].code.includes('Thí quân điên cuồng!'));
-  assert.ok(files[0].code.includes('b7b5'), 'Python book must include Benko Gambit b7b5');
-  assert.ok(files[0].code.includes('b2b4'), 'Python book must include Evans Gambit b2b4');
+  assert.ok(files[0].code.includes('GAMBIT_BOOK'));
+  assert.ok(files[0].code.includes('GAMBIT_PIVOT_BOOK'));
+  assert.ok(files[0].code.includes('should_salty_pivot_opening'));
+  assert.ok(files[0].code.includes("King's Gambit · Muzio"), 'Python book must include King\'s Gambit Muzio');
+  assert.ok(files[0].code.includes('Smith-Morra Gambit'), 'Python book must include Smith-Morra Gambit');
+  assert.ok(files[0].code.includes('Stafford Gambit'), 'Python book must include Stafford Gambit');
+  assert.ok(files[0].code.includes('Budapest · Fajarowicz'), 'Python book must include Budapest Fajarowicz');
+  assert.ok(files[0].code.includes('đổi vị xíu thôi~'), 'Python bark bank must include salty pivot line');
 });
 
 test('Early-Game 20-Move Precision Shield v3.9: strictly blocks sloppy/hanging moves on moves <=20 while keeping opening gambits & post-20 variance intact', () => {
@@ -821,29 +832,30 @@ test('Early-Game 20-Move Precision Shield v3.9: strictly blocks sloppy/hanging m
   assert.ok(soundAggroScore.chaosScore > 0, `Expected sound aggressive move on move 18 to keep chaos bonus, got ${soundAggroScore.chaosScore}`);
 
   // 4. Opening repertoire gambits (<=12 moves) remain unblocked while shield is active
-  const viennaPos = new Chess();
-  for (const mv of ['e4', 'e5', 'Nc3', 'Nf6']) viennaPos.move(mv);
-  const viennaAn = analyzePosition(viennaPos.fen(), 2, 5);
+  const muzioPos = new Chess();
+  for (const mv of ['e4', 'e5', 'f4', 'exf4', 'Nf3', 'g5', 'Bc4', 'g4']) muzioPos.move(mv);
+  const muzioAn = analyzePosition(muzioPos.fen(), 2, 5);
   const vSess = new HumanMimicrySession('berserker', 2200, createSeededRng(7));
   const vDec = vSess.chooseMove({
-    chess: new Chess(viennaPos.fen()),
-    analysis: viennaAn,
+    chess: new Chess(muzioPos.fen()),
+    analysis: muzioAn,
     intensity: 'humiliate',
     oppLastClassification: null,
     secsLeft: 290,
     totalSecs: 300,
     fastDemoScale: 1.0,
+    tilt: 8.5,
   });
   assert.ok(vDec !== null);
-  assert.equal(vDec!.candidate.uci, 'f2f4');
+  assert.equal(vDec!.candidate.uci, 'e1g1');
   assert.equal(vDec!.isBookMove, true);
   assert.equal(vDec!.isEarlyShieldActive, true);
 
-  // 5. Synced Python suite v3.9 embeds EARLY_SHIELD_MAX_MOVE = 20 and Shield20
+  // 5. Synced Python suite v4.1 embeds Anti-Stockfish Maia Top-K & Accuracy Ceiling locks
   const files = generateUpgradedPythonSuite({});
-  assert.ok(files[0].code.includes('EARLY_SHIELD_MAX_MOVE = 20'));
-  assert.ok(files[0].code.includes('early_shield_active'));
-  assert.ok(files[0].code.includes('Shield20'));
+  assert.ok(files[0].code.includes('select_human_fix_move'));
+  assert.ok(files[0].code.includes('compute_accuracy_ceiling_temp_bump'));
+  assert.ok(files[0].code.includes('compute_attention_fatigue_cost'));
 });
 
 test('Bullet 1m Single-Move Safe Predictor v3.8: caps prediction strictly to 1 move, self-balances fast streaks against bot detection, replans cleanly on MISS, and syncs Python', () => {
@@ -957,11 +969,11 @@ test('Bullet 1m Single-Move Safe Predictor v3.8: caps prediction strictly to 1 m
   assert.equal(snapAfterMiss.misses, 1);
   assert.equal(snapAfterMiss.replans, 1);
 
-  // 3. Python suite v3.8 sync check
+  // 3. Python suite v4.1 sync check (Bullet/premove + Maia3-79M + Brain/Soul/Arm)
   const files = generateUpgradedPythonSuite({});
-  assert.ok(files[0].code.includes('BulletPredictionPlanner'), 'Python suite must embed BulletPredictionPlanner');
-  assert.ok(files[0].code.includes('depth = 1'), 'Python suite must cap prediction depth strictly to 1');
-  assert.ok(files[0].code.includes('v3.9'), 'Python suite must reflect v3.9');
+  assert.ok(files[0].code.includes('ArmCommand'), 'Python suite must embed ArmCommand');
+  assert.ok(files[0].code.includes('SoulEngine'), 'Python suite must embed SoulEngine');
+  assert.ok(files[0].code.includes('Maia3-79M'), 'Python suite must reflect Maia3-79M');
 });
 
 test('Tactical Precision Shields: 5-move shield on !! and 3-move shield on ! + unshielded blunder guardrails', () => {
@@ -1276,12 +1288,12 @@ test('Tactical Precision Shields: 5-move shield on !! and 3-move shield on ! + u
   }
   assert.ok(pickedInacc >= 1, `Expected occasional mild positional inaccuracy after move 20, got ${pickedInacc}/120`);
 
-  // 4. Synced Python suite includes 5-move !! and 3-move ! shields + blunder guardrails
+  // 4. Synced Python suite includes blunder guardrails & v4.1 Brain/Soul/Arm hooks
   const pyCode = generateUpgradedPythonSuite({})[0].code;
-  assert.ok(pyCode.includes('BRILLIANT_SHIELD_MOVES = 5'));
-  assert.ok(pyCode.includes('GREAT_SHIELD_MOVES = 3'));
   assert.ok(pyCode.includes('_leaves_piece_hanging'));
-  assert.ok(pyCode.includes('tactical_shield_active'));
+  assert.ok(pyCode.includes('select_worst_mistakes'));
+  assert.ok(pyCode.includes('handle_player_reaction'));
+  assert.ok(pyCode.includes('notify_game_finished'));
 });
 
 

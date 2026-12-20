@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-local_upgrade_bridge.py (v3.2) — Module nang cap tha thang vao canh chess_assistant.py
+local_upgrade_bridge.py (v4.1) — Module nang cap tha thang vao canh chess_assistant.py
 Tu dong nhan dien:
   - stockfish-windows-x86-64-universal.exe (Stockfish Universal local)
-  - UofTCSSLab__Maia3-23M (Maia-3 23M checkpoint offline)
-  - Dong co chuot Ballistic Inertia v3.2 (Quan tinh bac 2 + Fitts's Law + 1ms High-Res Timer)
-  - Motor-Budget Subtraction & Fast-Path Opening/Obvious Move Optimization
-  - Tu dong tim o Chat thong minh 4 tang (Browser HWND -> Windows UIA Edit/Document -> Tu mo Tab Chat -> OpenCV 3 vung + ghim toa do tuong doi)
-  - Go phim nguoi that voi Digraph rhythm + 12% loi chinh ta tu xoa Backspace + Chat 2 nhip
-  - Cử chi suy nghi gia lap (Candidate Hover #2 + Micro-Fidget + Blunder Double-Take Hover)
+  - UofTCSSLab__Maia3-79M / Maia3-23M (Maia-3 checkpoint offline)
+  - Dong co chuot Ballistic Inertia v4.1 (Quan tinh bac 2 + Fitts's Law + 1ms High-Res Timer)
+  - Tang Canh Tay (Arm): Post-Blunder Shock, Memory Double-Take, Tilted/Recapture Flick
+  - Khoa An Toan 4 Lop (4-Layer Safety Locks):
+      1. Auto-Click mac dinh OFF khi khoi dong
+      2. Global Panic Kill-Switch (ESC / F12 / goc tren-trai (0,0) < 10ms)
+      3. Human Touch Interrupt (lech > 25px lap tuc huy click & PAUSED)
+      4. Bounding Box ROI Guard + Vision Sanity Guard (lech > 4 o tu tat Auto)
+  - Tu dong tim o Chat thong minh 4 tang (giu tuong thich nguoc)
   - Tu dong tao & gan Icon Phantom Chess cho Windows Taskbar + Cua so PyQt6
 """
 
@@ -19,6 +22,7 @@ import math
 import time
 import ctypes
 import random
+import threading
 import subprocess
 from ctypes import wintypes
 import chess
@@ -26,6 +30,235 @@ import chess.engine
 from human_logic import HumanLogicEngine, HumanDecision
 
 BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+
+# ==============================================================================
+# [SAFETY LOCK 1..4] HANG SO & HAM KHOA AN TOAN 4 LOP (ZERO-LLM, < 0.1ms)
+# ==============================================================================
+# [SAFETY LOCK 1] Auto-Click LUON mac dinh OFF tren moi lan khoi dong app
+DEFAULT_AUTO_PLAY_ON_BOOT = False
+# [SAFETY LOCK 2] Global Panic Kill-Switch: goc tren-trai (0, 0) + ESC + F12
+FAILSAFE = True
+FAILSAFE_CORNER_PX = 4
+VK_ESCAPE = 0x1B
+VK_F12 = 0x7B
+# [SAFETY LOCK 3] Human Touch Interrupt: nguoi dung nhuc chich chuot > 25px
+HUMAN_TOUCH_INTERRUPT_PX = 25.0
+# [SAFETY LOCK 4] Bounding Box ROI Guard & Vision Sanity Guard (> 4 o lech)
+MAX_VISION_MISMATCH = 4
+
+
+def is_failsafe_corner(x: int, y: int, corner_px: int = FAILSAFE_CORNER_PX) -> bool:
+    """[SAFETY LOCK 2] Phat hien con tro bi quat vao goc tren-trai (0, 0)."""
+    return int(x) <= int(corner_px) and int(y) <= int(corner_px)
+
+
+def is_point_in_board_bbox(x: int, y: int, roi: dict | None, pad_px: int = 2) -> bool:
+    """[SAFETY LOCK 4A] Chan cung moi thao tac mouseDown/click ngoai khung 4 goc ban co."""
+    if not isinstance(roi, dict):
+        return False
+    w = int(roi.get("width", 0))
+    h = int(roi.get("height", 0))
+    if w < 100 or h < 100:
+        return False
+    left = int(roi.get("left", 0)) - int(pad_px)
+    top = int(roi.get("top", 0)) - int(pad_px)
+    right = int(roi.get("left", 0)) + w + int(pad_px)
+    bottom = int(roi.get("top", 0)) + h + int(pad_px)
+    return left <= int(x) <= right and top <= int(y) <= bottom
+
+
+def detect_human_touch_drift(
+    actual_xy: tuple[int, int],
+    expected_xy: tuple[int, int],
+    threshold_px: float = HUMAN_TOUCH_INTERRUPT_PX,
+) -> bool:
+    """[SAFETY LOCK 3] Phat hien nguoi dung giat/cham chuot lech khoi quy dao > 25px."""
+    return math.hypot(actual_xy[0] - expected_xy[0], actual_xy[1] - expected_xy[1]) > float(threshold_px)
+
+
+def _normalize_vision_cell(val) -> str:
+    if val is None:
+        return "."
+    s = str(val).strip()
+    if not s or s in (".", " ", "0", "empty", "EMPTY", "None"):
+        return "."
+    return s[0]
+
+
+def verify_vision_sanity(
+    obs_state,
+    board_state,
+    max_mismatch: int = MAX_VISION_MISMATCH,
+) -> tuple[bool, int, str]:
+    """
+    [SAFETY LOCK 4B] So sanh trang thai camera (64 o / dict / list / board / FEN)
+    voi trang thai ban co noi bo ngay truoc khi click.
+    Neu ban co bi che khuat hoac sai lech > max_mismatch (4 o) -> TU DONG TAT AUTO.
+    """
+    if obs_state is None or board_state is None:
+        return False, 64, "vision_missing_or_obscured"
+
+    def _to_cells(state) -> list[str] | None:
+        if isinstance(state, str):
+            # Ho tro FEN hoac chuoi 64 ky tu ASCII
+            raw = state.strip()
+            if "/" in raw:
+                fen_board = raw.split(" ", 1)[0]
+                rows = fen_board.split("/")
+                if len(rows) != 8:
+                    return None
+                cells = []
+                for r in rows:
+                    for ch in r:
+                        if ch.isdigit():
+                            cells.extend(["."] * int(ch))
+                        else:
+                            cells.append(ch)
+                return cells if len(cells) == 64 else None
+            cleaned = [ch for ch in raw if ch not in ("\n", "\r", " ", "|", "-")]
+            if len(cleaned) == 64:
+                return [_normalize_vision_cell(c) for c in cleaned]
+            return None
+        if hasattr(state, "board_fen") and callable(state.board_fen):
+            return _to_cells(state.board_fen())
+        if isinstance(state, dict):
+            if "board_obscured" in state and state["board_obscured"]:
+                return None
+            # Dict theo index 0..63 (chess square) hoac (rank, file)
+            if len(state) >= 60:
+                out = ["."] * 64
+                for k, v in state.items():
+                    if isinstance(k, int) and 0 <= k < 64:
+                        r = 7 - (k // 8)
+                        c = k % 8
+                        out[r * 8 + c] = _normalize_vision_cell(v)
+                return out
+            return None
+        if isinstance(state, (list, tuple)):
+            if len(state) == 64:
+                return [_normalize_vision_cell(c) for c in state]
+            if len(state) == 8 and all(isinstance(row, (list, tuple, str)) and len(row) == 8 for row in state):
+                out = []
+                for row in state:
+                    out.extend(_normalize_vision_cell(c) for c in row)
+                return out
+        return None
+
+    obs_cells = _to_cells(obs_state)
+    brd_cells = _to_cells(board_state)
+    if obs_cells is None or brd_cells is None:
+        return False, 64, "vision_obscured_or_invalid"
+
+    mismatch = sum(1 for a, b in zip(obs_cells, brd_cells) if a != b)
+    if mismatch > int(max_mismatch):
+        return False, mismatch, f"vision_mismatch_{mismatch}_squares"
+    return True, mismatch, "ok"
+
+
+class PanicKillSwitchMonitor:
+    """
+    [SAFETY LOCK 2] Luong lang nghe phim khan cap DOC LAP (ESC / F12 / goc (0,0)).
+    Quet moi 5ms, ngat click trong < 10ms va bat Event panic_event + goi callback.
+    """
+
+    def __init__(
+        self,
+        on_panic=None,
+        poll_interval_s: float = 0.005,
+        key_probe=None,
+        cursor_probe=None,
+    ):
+        self.on_panic = on_panic
+        self.poll_interval_s = max(0.002, min(0.025, float(poll_interval_s)))
+        self._key_probe = key_probe
+        self._cursor_probe = cursor_probe
+        self.panic_event = threading.Event()
+        self.last_reason = ""
+        self.last_trip_ts = 0.0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._was_esc = False
+        self._was_f12 = False
+        self._was_corner = False
+
+    def _default_key_down(self, vk: int) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            return False
+
+    def _default_cursor_xy(self) -> tuple[int, int] | None:
+        if os.name != "nt":
+            return None
+        try:
+            pt = wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                return (int(pt.x), int(pt.y))
+        except Exception:
+            return None
+        return None
+
+    def trigger(self, reason: str):
+        self.last_reason = str(reason)
+        self.last_trip_ts = time.perf_counter()
+        self.panic_event.set()
+        if callable(self.on_panic):
+            try:
+                self.on_panic(self.last_reason)
+            except Exception:
+                pass
+
+    def clear_panic(self):
+        self.panic_event.clear()
+        self.last_reason = ""
+
+    def poll_once(self) -> str | None:
+        kfn = self._key_probe or self._default_key_down
+        cfn = self._cursor_probe or self._default_cursor_xy
+        esc_now = bool(kfn(VK_ESCAPE))
+        f12_now = bool(kfn(VK_F12))
+        xy = cfn()
+        corner_now = bool(FAILSAFE and xy is not None and is_failsafe_corner(xy[0], xy[1]))
+
+        reason = None
+        if esc_now and not self._was_esc:
+            reason = "panic_hotkey_ESC"
+        elif f12_now and not self._was_f12:
+            reason = "panic_hotkey_F12"
+        elif corner_now and not self._was_corner:
+            reason = "panic_failsafe_corner_0_0"
+
+        self._was_esc = esc_now
+        self._was_f12 = f12_now
+        self._was_corner = corner_now
+
+        if reason:
+            self.trigger(reason)
+        return reason
+
+    def _run_loop(self):
+        while not self._stop_event.is_set():
+            self.poll_once()
+            self._stop_event.wait(self.poll_interval_s)
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="PanicKillSwitchMonitor",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.15)
+        self._thread = None
 
 
 class _KB_MOUSEINPUT(ctypes.Structure):
@@ -650,13 +883,172 @@ def execute_blunder_double_take_hover(auto_player_cls, move: chess.Move, roi: di
         auto_player_cls._mouse_lock.release()
 
 
+def execute_memory_double_take_hover(
+    auto_player_cls,
+    bad_move: chess.Move | str,
+    roi: dict,
+    flipped: bool,
+    pause_sec_range: tuple[float, float] = (0.70, 1.10),
+    abort_check=None,
+    on_safety_trip=None,
+) -> bool:
+    """
+    Tang Canh Tay (Arm) — Memory Double-Take:
+    Re chuot ve phia nuoc xau cu da tung dinh bay (bad_move),
+    khang lai 0.7..1.1 giay nhu thoang giat minh nho ra cai bay, sau do moi vong sang human_fix_move.
+    """
+    if not bad_move or not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        return False
+    if isinstance(bad_move, str):
+        try:
+            bad_move = chess.Move.from_uci(bad_move)
+        except Exception:
+            return False
+    if not auto_player_cls._mouse_lock.acquire(blocking=False):
+        return False
+    try:
+        if abort_check and abort_check():
+            return False
+        tx, ty = auto_player_cls.square_to_screen_xy(bad_move.from_square, roi, flipped, jitter=0.14)
+        # [SAFETY LOCK 4A] Dam bao toa do nam trong khung 4 goc ban co
+        if not is_point_in_board_bbox(tx, ty, roi):
+            if callable(on_safety_trip):
+                on_safety_trip("bbox_guard_blocked_hover")
+            return False
+        cx, cy = auto_player_cls.get_cursor_pos()
+        if FAILSAFE and is_failsafe_corner(cx, cy):
+            if callable(on_safety_trip):
+                on_safety_trip("panic_failsafe_corner_0_0")
+            return False
+        d = math.hypot(tx - cx, ty - cy)
+        dur = (
+            auto_player_cls.estimate_fitts_duration(d, urgency=1.08)
+            if hasattr(auto_player_cls, "estimate_fitts_duration")
+            else random.uniform(0.16, 0.28)
+        )
+        ok = auto_player_cls.smooth_move_to(tx, ty, dur, abort_check, carry_inertia=True, allow_overshoot=False)
+        if not ok:
+            return False
+        pause_s = random.uniform(float(pause_sec_range[0]), float(pause_sec_range[1]))
+        t_end = time.perf_counter() + pause_s
+        while time.perf_counter() < t_end:
+            if abort_check and abort_check():
+                return False
+            time.sleep(0.025)
+        return True
+    finally:
+        auto_player_cls._mouse_lock.release()
+
+
+def execute_arm_command(
+    auto_player_cls,
+    arm_cmd,
+    roi: dict,
+    flipped: bool,
+    abort_check=None,
+    vision_check_fn=None,
+    on_safety_trip=None,
+) -> tuple[bool, str]:
+    """
+    Thuc thi goi lenh chuan hoa tu tang Nao/Tinh Cach:
+      {move, tempted_bad_move, pre_delay_sec, cursor_style, bark_text}
+    Tuan thu 4 Lop Khoa An Toan:
+      - FailSafe (0,0) & abort_check
+      - Human Touch Interrupt > 25px
+      - Bounding Box ban co (khong click ngoai ROI)
+      - Vision Sanity Guard (lech > 4 o hoac bi che -> tu tat Auto)
+    Sau khi tha chuot: nha lock sach se, TUYET DOI khong giang lai chuot neu nguoi dung cuop quyen.
+    """
+    if hasattr(arm_cmd, "to_dict") and callable(arm_cmd.to_dict):
+        payload = arm_cmd.to_dict()
+    elif isinstance(arm_cmd, dict):
+        payload = arm_cmd
+    else:
+        return False, "invalid_arm_command"
+
+    move_raw = payload.get("move", "")
+    tempted_raw = payload.get("tempted_bad_move", "") or ""
+    cursor_style = str(payload.get("cursor_style", "normal") or "normal")
+    pre_delay_sec = max(0.0, float(payload.get("pre_delay_sec", 0.0) or 0.0))
+
+    if not move_raw:
+        return False, "empty_move"
+    try:
+        mv = chess.Move.from_uci(str(move_raw))
+    except Exception:
+        return False, "invalid_move_uci"
+
+    # [SAFETY LOCK 2] Kiem tra abort & failsafe truoc khi ngu
+    if abort_check and abort_check():
+        return False, "aborted_before_delay"
+    if cursor_style == "tilted_flick" or cursor_style == "recapture_snap":
+        pre_delay_sec = min(pre_delay_sec, 0.50)
+
+    # Sleep co ngat nhanh < 15ms (Post-Blunder Shock 2.5-3.5s hoac delay binh thuong)
+    if pre_delay_sec > 0.0:
+        t_end = time.perf_counter() + pre_delay_sec
+        while time.perf_counter() < t_end:
+            if abort_check and abort_check():
+                return False, "aborted_during_delay"
+            time.sleep(min(0.015, max(0.002, t_end - time.perf_counter())))
+
+    # Memory Double-Take: luot qua nuoc xau cu va khang lai 0.7..1.1s
+    if cursor_style == "memory_double_take" and tempted_raw:
+        execute_memory_double_take_hover(
+            auto_player_cls=auto_player_cls,
+            bad_move=tempted_raw,
+            roi=roi,
+            flipped=flipped,
+            pause_sec_range=(0.70, 1.10),
+            abort_check=abort_check,
+            on_safety_trip=on_safety_trip,
+        )
+        if abort_check and abort_check():
+            return False, "aborted_after_double_take"
+
+    # [SAFETY LOCK 4B] Vision Sanity Guard NGAY TRUOC KHI CLICK
+    if callable(vision_check_fn):
+        ok_vis, mismatch, vis_reason = vision_check_fn()
+        if not ok_vis:
+            if callable(on_safety_trip):
+                on_safety_trip(f"vision_guard:{vis_reason}")
+            return False, f"vision_guard_blocked:{vis_reason}:{mismatch}"
+
+    # [SAFETY LOCK 4A] Bounding Box Guard cho ca o di va o den
+    if not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        if callable(on_safety_trip):
+            on_safety_trip("bbox_guard_missing_roi")
+        return False, "bbox_guard_missing_roi"
+    x1, y1 = auto_player_cls.square_to_screen_xy(mv.from_square, roi, flipped, jitter=0.06)
+    x2, y2 = auto_player_cls.square_to_screen_xy(mv.to_square, roi, flipped, jitter=0.06)
+    if not (is_point_in_board_bbox(x1, y1, roi) and is_point_in_board_bbox(x2, y2, roi)):
+        if callable(on_safety_trip):
+            on_safety_trip("bbox_guard_out_of_board")
+        return False, "bbox_guard_out_of_board"
+
+    urgency = 1.68 if cursor_style in ("tilted_flick", "recapture_snap") else 1.22
+    if hasattr(auto_player_cls, "execute_human_move"):
+        ok_mv = bool(
+            auto_player_cls.execute_human_move(
+                mv,
+                roi,
+                flipped,
+                urgency=urgency,
+                abort_check=abort_check,
+            )
+        )
+        return ok_mv, ("executed" if ok_mv else "move_interrupted")
+    return False, "missing_execute_human_move"
+
+
 def install_ballistic_mouse_upgrade(auto_player_cls):
     """
-    Nang cap HumanAutoPlayer cua cac ban chess_assistant.py cu len Ballistic Inertia v3.2:
+    Nang cap HumanAutoPlayer cua cac ban chess_assistant.py len Ballistic Inertia v4.1:
     - 1ms High-Res timer (winmm.timeBeginPeriod(1)) chong loi Windows 15.6ms
     - Fitts's Law + 2nd-Order Spring-Damper inertia + Velocity carry-over
+    - Khoa an toan: FailSafe (0,0), Human Touch Interrupt > 25px, Bounding Box ROI Guard
     """
-    if hasattr(auto_player_cls, "estimate_move_motor_sec"):
+    if hasattr(auto_player_cls, "_v41_safety_installed"):
         return
 
     auto_player_cls._vel_x = 0.0
@@ -769,6 +1161,12 @@ def install_ballistic_mouse_upgrade(auto_player_cls):
         if os.name != "nt":
             return False
         sx, sy = cls.get_cursor_pos()
+        # [SAFETY LOCK 2] FailSafe goc tren-trai (0, 0)
+        if FAILSAFE and is_failsafe_corner(sx, sy):
+            cb = getattr(cls, "_on_safety_trip", None)
+            if callable(cb):
+                cb("panic_failsafe_corner_0_0")
+            return False
         dist = math.hypot(tx - sx, ty - sy)
         if dist < 3.0:
             cls.set_cursor_pos(tx, ty)
@@ -789,9 +1187,18 @@ def install_ballistic_mouse_upgrade(auto_player_cls):
             for idx, (ix, iy) in enumerate(pts):
                 if abort_check and abort_check():
                     return False
-                if (idx & 3) == 0:
+                # [SAFETY LOCK 2 & 3] Kiem tra goc (0,0) va Human Touch Interrupt > 25px
+                if (idx & 1) == 0 or idx == len(pts) - 1:
                     cx, cy = cls.get_cursor_pos()
-                    if math.hypot(cx - last_exp[0], cy - last_exp[1]) > 145:
+                    if FAILSAFE and is_failsafe_corner(cx, cy):
+                        cb = getattr(cls, "_on_safety_trip", None)
+                        if callable(cb):
+                            cb("panic_failsafe_corner_0_0")
+                        return False
+                    if detect_human_touch_drift((cx, cy), last_exp, HUMAN_TOUCH_INTERRUPT_PX):
+                        cb = getattr(cls, "_on_safety_trip", None)
+                        if callable(cb):
+                            cb("human_touch_interrupt_25px")
                         return False
                 if (ix, iy) != last_exp:
                     cls.set_cursor_pos(ix, iy)
@@ -812,6 +1219,12 @@ def install_ballistic_mouse_upgrade(auto_player_cls):
         try:
             x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=0.07)
             x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.07)
+            # [SAFETY LOCK 4A] Chan cung ngoai Bounding Box ban co
+            if not (is_point_in_board_bbox(x1, y1, roi) and is_point_in_board_bbox(x2, y2, roi)):
+                cb = getattr(cls, "_on_safety_trip", None)
+                if callable(cb):
+                    cb("bbox_guard_premove_out_of_board")
+                return False
             cx, cy = cls.get_cursor_pos()
             d1 = cls.estimate_fitts_duration(math.hypot(x1 - cx, y1 - cy), urgency=1.78, is_drag=False)
             if not cls.smooth_move_to(x1, y1, d1, abort_check, carry_inertia=True, allow_overshoot=False):
@@ -836,6 +1249,7 @@ def install_ballistic_mouse_upgrade(auto_player_cls):
     auto_player_cls._generate_windmouse_path = _gen_ballistic
     auto_player_cls.smooth_move_to = smooth_move_v32
     auto_player_cls.execute_premove = execute_premove_v33
+    auto_player_cls._v41_safety_installed = True
 
 
 def ensure_phantom_icon_path() -> str:
@@ -861,7 +1275,7 @@ def apply_phantom_app_icon(qt_app, *windows):
     """Gan AppUserModelID cua Windows + QIcon Phantom Chess cho Taskbar va moi cua so PyQt6."""
     if os.name == "nt":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhantomChess.Assistant.v3")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PhantomChess.Assistant.v41")
         except Exception:
             pass
     try:

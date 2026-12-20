@@ -25,7 +25,7 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
     () =>
       generateUpgradedPythonSuite({
         stockfishName: 'stockfish-windows-x86-64-universal.exe',
-        maiaModelDir: 'UofTCSSLab__Maia3-23M',
+        maiaModelDir: 'UofTCSSLab__Maia3-79M',
         defaultHumiliation: humiliationLevel,
         defaultElo,
       }),
@@ -72,7 +72,7 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
       className="fixed inset-0 z-50 bg-[#07090D]/85 flex items-center justify-center p-4 sm:p-6"
       role="dialog"
       aria-modal="true"
-      aria-label="Xuất mã Python Local cho Stockfish Universal và Maia3-23M"
+      aria-label="Xuất mã Python Local v4.1 cho Stockfish Universal và Maia3-79M"
       data-testid="local-export-modal"
     >
       <div className="w-full max-w-5xl max-h-[90vh] rounded-2xl bg-[#131720] border border-[#EDEAE4]/14 shadow-2xl flex flex-col overflow-hidden">
@@ -82,10 +82,10 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
             <Terminal className="w-5 h-5 text-[#C89B54] shrink-0" />
             <div className="min-w-0">
               <h2 className="font-display text-xl font-bold text-[#F6F2EA] truncate">
-                Bộ Mã Nâng Cấp Local v3.8 (Bullet 1p 1 Nước · Chống Đọc Nhầm Quân · Khiên ≤15)
+                Bộ Mã Nâng Cấp Local v4.1 (Brain · Soul · Arm · Khóa An Toàn 4 Lớp)
               </h2>
               <p className="text-xs text-[#A39E93] mt-0.5 truncate">
-                Cấu hình sẵn cho stockfish-windows-x86-64-universal.exe · UofTCSSLab__Maia3-23M · Chế độ {humiliationLevel.toUpperCase()}
+                Cấu hình sẵn cho stockfish-windows-x86-64-universal.exe · UofTCSSLab__Maia3-79M · Chế độ {humiliationLevel.toUpperCase()}
               </p>
             </div>
           </div>
@@ -100,15 +100,15 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
         </div>
 
         {/* .EXE Icon Fix Banner + Direct .ICO Download */}
-        <div className="px-6 py-2.5 border-b border-[#EDEAE4]/8 bg-[#18140F] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="px-6 py-2.5 border-b border-[#EDEAE4]/8 bg-[#18140F] flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <PhantomCrestSvg className="w-7 h-7 shrink-0" />
             <div className="text-xs text-[#E6D6B8] leading-snug">
-              <strong className="text-[#F6D693]">Vì sao build .EXE trước chưa có icon?</strong> PyInstaller cần cờ{' '}
-              <code className="font-mono-num text-[#FDE68A]">--icon &quot;phantom_chess.ico&quot;</code>,{' '}
-              <code className="font-mono-num text-[#FDE68A]">--add-data</code> và Windows{' '}
-              <code className="font-mono-num text-[#FDE68A]">AppUserModelID</code> +{' '}
-              <code className="font-mono-num text-[#FDE68A]">setWindowIcon()</code>. Bản v3.1 đã nhúng đủ cả 3!
+              <strong className="text-[#F6D693]">Vì sao build .EXE giữ nguyên siêu nhẹ?</strong>{' '}
+              <code className="font-mono-num text-[#FDE68A]">build.bat v4.1</code> loại trừ{' '}
+              <code className="font-mono-num text-[#FDE68A]">torch / maia3</code>, tự kiểm tra{' '}
+              <code className="font-mono-num text-[#FDE68A]">UofTCSSLab__Maia3-79M</code> và nhúng đủ{' '}
+              <code className="font-mono-num text-[#FDE68A]">phantom_chess.ico</code> + <code className="font-mono-num text-[#FDE68A]">AppUserModelID</code>!
             </div>
           </div>
           <a

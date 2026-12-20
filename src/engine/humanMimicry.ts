@@ -20,7 +20,15 @@ import {
   generateHumiliationTaunt,
   scoreHumiliationMove,
 } from './humiliationEngine';
-import { RepertoireCategory, lookupRepertoire } from './openingRepertoire';
+import {
+  RepertoireCategory,
+  lookupRepertoire,
+  lookupSaltyPivot,
+} from './openingRepertoire';
+import {
+  GAMBIT_BOOK_SUMMARY,
+  shouldSaltyPivotOpening,
+} from './brainSoulArm';
 
 export interface HumanPersona {
   id: string;
@@ -65,6 +73,8 @@ export interface CognitiveDecision {
   isBookMove: boolean;
   openingLineVi: string | null;
   openingCategory: RepertoireCategory | null;
+  isSaltyPivot?: boolean;
+  saltyPivotBark?: string;
   isPredatorMode: boolean;
   isManicMode: boolean;
   isEarlyShieldActive: boolean;
@@ -103,8 +113,8 @@ export const PERSONA_ARCHETYPES = [
   {
     id: 'shark',
     name: 'Hải Đăng',
-    handle: 'hdang_vienna',
-    archetypeVi: 'Sát thủ Vienna & Evans',
+    handle: 'hdang_gambit',
+    archetypeVi: "Sát thủ King's & Morra",
     baseSpeed: 0.82,
     baseTemp: 0.06,
     attackBias: 0.40,
@@ -536,6 +546,13 @@ export class HumanMimicrySession {
     oppThinkSec?: number;
     chatLang?: ChatLanguage;
     fastDemoScale?: number;
+    tilt?: number;
+    saltyPivot?: {
+      lossStreak: number;
+      hasOpeningMemoryPenalty: boolean;
+      penalizedUci?: string;
+      fatigue?: number;
+    };
   }): CognitiveDecision | null {
     const {
       chess,
@@ -547,6 +564,8 @@ export class HumanMimicrySession {
       oppThinkSec,
       chatLang = 'vi',
       fastDemoScale = 0.52,
+      tilt = 0,
+      saltyPivot,
     } = params;
 
     const cands = analysis.candidates;
@@ -569,14 +588,26 @@ export class HumanMimicrySession {
 
     this.updateEmotion(best.myEval, mvNum, oppBlundered);
 
-    // 1. Deterministic Repertoire Book Check
-    // White: Vienna Gambit (primary ~82%) + Evans Gambit (secondary ~18%) + Fixed Non-Random Counters
-    // Black: Sicilian Dragon + Benko Gambit + Marshall Attack + Fixed Non-Random Counters
-    const repEntry = lookupRepertoire(chess.fen());
+    // 1. Deterministic 4-Opening Cute Brutal Gambit Girl Repertoire
+    // White (always 1.e4): King's Gambit (Muzio khi Yandere) + Smith-Morra (+ Caro-Kann/French sidelines)
+    // Black: Stafford Gambit (né → Rousseau ...f5) + Budapest Gambit (+ Fajarowicz)
+    const pivotCandidate =
+      saltyPivot &&
+      shouldSaltyPivotOpening({
+        moveNumber: mvNum,
+        lossStreak: saltyPivot.lossStreak,
+        hasOpeningMemoryPenalty: saltyPivot.hasOpeningMemoryPenalty,
+        fatigue: saltyPivot.fatigue ?? 0,
+      })
+        ? lookupSaltyPivot(chess.fen())
+        : null;
+    const repEntry = pivotCandidate || lookupRepertoire(chess.fen());
     let chosen: EngineCandidate | null = null;
     let isBookMove = false;
     let openingLineVi: string | null = null;
     let openingCategory: RepertoireCategory | null = null;
+    let isSaltyPivot = false;
+    let saltyPivotBark: string | undefined;
     let isPredatorMode = false;
     let isManicMode = false;
     let disrespectLabel: string | null = null;
@@ -587,11 +618,19 @@ export class HumanMimicrySession {
       const validBook: { cand: EngineCandidate; w: number; lineNameVi: string; category: RepertoireCategory }[] = [];
 
       for (const ch of repEntry.choices) {
+        if (pivotCandidate && saltyPivot?.penalizedUci && ch.uci === saltyPivot.penalizedUci) {
+          continue;
+        }
+        let w = ch.weight;
+        if (tilt >= 7 && ch.lineNameVi.includes('Muzio')) {
+          w *= 2.4;
+        }
         let cand = cands.find((c) => c.uci === ch.uci) || null;
         if (cand) {
-          // Generous gambit tolerance (up to 1.05 pawns) so Vienna f4, Evans b4, Benko b5, Marshall d5, Muzio O-O, Fried Liver Nxf7 always fire!
-          if (best.myEval - cand.myEval <= 1.05) {
-            validBook.push({ cand, w: ch.weight, lineNameVi: ch.lineNameVi, category: ch.category });
+          // Generous gambit tolerance (up to 1.2 pawns; Muzio knight sac allowed even deeper so 5.O-O! always fires under shallow 2-ply search)
+          const isExplicitSac = ch.lineNameVi.includes('Muzio') && (cand.myMate === null || cand.myMate > 0);
+          if (isExplicitSac || best.myEval - cand.myEval <= 1.2) {
+            validBook.push({ cand, w, lineNameVi: ch.lineNameVi, category: ch.category });
           }
         } else {
           // Even if shallow MultiPV(5) didn't rank a gambit sacrifice in top-5, construct it directly from legal moves!
@@ -611,7 +650,7 @@ export class HumanMimicrySession {
               seeGain: legalMatch.captured ? computeSEE(chess, legalMatch) : 0,
               leavesHanging: leavesPieceHanging(chess, legalMatch),
             };
-            validBook.push({ cand: synthCand, w: ch.weight, lineNameVi: ch.lineNameVi, category: ch.category });
+            validBook.push({ cand: synthCand, w, lineNameVi: ch.lineNameVi, category: ch.category });
           }
         }
       }
@@ -631,12 +670,16 @@ export class HumanMimicrySession {
         isBookMove = true;
         openingLineVi = pickedItem.lineNameVi;
         openingCategory = pickedItem.category;
+        isSaltyPivot = openingCategory === 'SALTY_PIVOT';
+        if (isSaltyPivot) {
+          saltyPivotBark = GAMBIT_BOOK_SUMMARY.saltyPivotBark;
+        }
         isManicMode =
-          openingCategory === 'VIENNA_GAMBIT' ||
-          openingCategory === 'EVANS_GAMBIT' ||
-          openingCategory === 'BENKO_GAMBIT' ||
-          openingCategory === 'MARSHALL_ATTACK' ||
-          openingCategory === 'SICILIAN_DRAGON';
+          openingCategory === 'KINGS_GAMBIT' ||
+          openingCategory === 'SMITH_MORRA_GAMBIT' ||
+          openingCategory === 'STAFFORD_GAMBIT' ||
+          openingCategory === 'ROUSSEAU_GAMBIT' ||
+          openingCategory === 'BUDAPEST_GAMBIT';
       }
     }
 
@@ -950,6 +993,8 @@ export class HumanMimicrySession {
       isBookMove,
       openingLineVi,
       openingCategory,
+      isSaltyPivot,
+      saltyPivotBark,
       isPredatorMode,
       isManicMode,
       isEarlyShieldActive,

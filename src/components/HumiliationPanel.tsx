@@ -3,11 +3,12 @@ import { MoveClassification, PositionAnalysis } from '../engine/chessCore';
 import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
 import { BulletTelemetrySnapshot } from '../engine/bulletPredictor';
-import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap } from 'lucide-react';
+import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap, Cloud, Send } from 'lucide-react';
 
 export interface ChatEntry {
   id: string;
-  sender: 'bot' | 'system';
+  sender: 'bot' | 'system' | 'user';
+  senderLabel?: string;
   text: string;
   moveNum: number;
   severity: 'smirk' | 'bite' | 'brutal' | 'info';
@@ -59,6 +60,14 @@ interface HumiliationPanelProps {
   onToggleHints: () => void;
   timeControlMins?: number;
   bulletTelemetry?: BulletTelemetrySnapshot | null;
+  cuteMoodLabel?: string;
+  cuteMoodTone?: 'sweet' | 'hunt' | 'oops' | 'yandere';
+  isAutopilot?: boolean;
+  aiChatEnabled?: boolean;
+  cloudShiroConfigured?: boolean;
+  onToggleAiChat?: () => void;
+  onSendShiroChat?: (message: string) => void;
+  streamingThought?: string | null;
 }
 
 export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
@@ -83,8 +92,25 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
   onToggleHints,
   timeControlMins = 5,
   bulletTelemetry,
+  cuteMoodLabel,
+  cuteMoodTone = 'sweet',
+  isAutopilot = false,
+  aiChatEnabled = true,
+  cloudShiroConfigured = false,
+  onToggleAiChat,
+  onSendShiroChat,
+  streamingThought = null,
 }) => {
   const [activeTab, setActiveTab] = useState<'humiliate' | 'analysis' | 'mimicry'>('humiliate');
+  const [chatDraft, setChatDraft] = useState<string>('');
+
+  const submitChatDraft = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = chatDraft.trim();
+    if (!cleaned || !onSendShiroChat) return;
+    setChatDraft('');
+    onSendShiroChat(cleaned);
+  };
 
   const movePairs: { num: number; white?: MoveRecord; black?: MoveRecord }[] = [];
   for (const rec of moveHistory) {
@@ -212,9 +238,28 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
               ))}
             </div>
 
-            {/* Live Predator / Emotion / Opening readout */}
+            {/* Live Cute Anime Mood / Predator / Opening readout */}
             <div className="text-xs text-[#A39E93] flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="text-[#EDEAE4] font-medium">{emotion.moodLabelVi}</span>
+              <span
+                data-testid="arena-cute-mood-badge"
+                className={`font-semibold ${
+                  cuteMoodTone === 'yandere'
+                    ? 'text-[#FCA5A5]'
+                    : cuteMoodTone === 'hunt'
+                      ? 'text-[#FDE68A]'
+                      : cuteMoodTone === 'oops'
+                        ? 'text-[#93C5FD]'
+                        : 'text-[#FBCFE8]'
+                }`}
+              >
+                {cuteMoodLabel || emotion.moodLabelVi}
+              </span>
+              {isAutopilot && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-[#F9A8D4] font-medium">Autopilot</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>Hưng phấn {Math.round(emotion.smugness)}%</span>
               {activeOpeningLine && (
@@ -316,26 +361,58 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             )}
 
             {chatMessages.map((msg) => (
-              <div key={msg.id} className="flex flex-col gap-1">
-                <div className="flex items-center justify-between text-[11px] text-[#7D786F]">
-                  <span className={msg.sender === 'bot' ? 'text-[#E6C384] font-semibold' : 'text-[#A39E93]'}>
-                    {msg.sender === 'bot' ? `${persona.name} (@${persona.handle})` : 'Phân tích đòn trừng phạt'}
+              <div key={msg.id} className={`flex flex-col gap-1 ${msg.sender === 'user' ? 'items-end' : ''}`}>
+                <div
+                  className={`flex items-center gap-2 text-[11px] text-[#7D786F] ${
+                    msg.sender === 'user' ? 'justify-end' : 'justify-between w-full'
+                  }`}
+                >
+                  <span
+                    className={
+                      msg.sender === 'bot'
+                        ? msg.senderLabel
+                          ? 'text-[#F9A8D4] font-semibold'
+                          : 'text-[#E6C384] font-semibold'
+                        : msg.sender === 'user'
+                          ? 'text-[#F9A8D4] font-semibold'
+                          : 'text-[#A39E93]'
+                    }
+                  >
+                    {msg.sender === 'bot'
+                      ? msg.senderLabel || `${persona.name} (@${persona.handle})`
+                      : msg.sender === 'user'
+                        ? 'Anh'
+                        : 'Phân tích đòn trừng phạt'}
                   </span>
                   <span className="font-mono-num">Nước {msg.moveNum}</span>
                 </div>
                 <div
                   className={`rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border ${
-                    msg.sender === 'system'
-                      ? 'bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5] text-xs'
-                      : msg.severity === 'brutal'
-                        ? 'bg-[#221216] border-[#DC2626]/45 text-[#FEF2F2]'
-                        : 'bg-[#191E2A] border-[#EDEAE4]/10 text-[#EDEAE4]'
+                    msg.sender === 'user'
+                      ? 'bg-[#2A1727] border-[#F472B6]/45 text-[#FCE7F3] max-w-[88%]'
+                      : msg.sender === 'system'
+                        ? 'bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5] text-xs'
+                        : msg.severity === 'brutal'
+                          ? 'bg-[#221216] border-[#DC2626]/45 text-[#FEF2F2]'
+                          : 'bg-[#191E2A] border-[#EDEAE4]/10 text-[#EDEAE4]'
                   }`}
                 >
                   {msg.text}
                 </div>
               </div>
             ))}
+
+            {streamingThought !== null && streamingThought.length > 0 && (
+              <div className="flex flex-col gap-1" data-testid="shiro-streaming-thought">
+                <div className="flex items-center justify-between text-[11px] text-[#67E8F9]">
+                  <span className="font-semibold">Kurogane Shiro đang lẩm bẩm...</span>
+                  <span className="font-mono-num text-[10px]">Talk-Then-Move</span>
+                </div>
+                <div className="rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border bg-[#0E1E2B] border-[#38BDF8]/50 text-[#E0F2FE]">
+                  {streamingThought}▍
+                </div>
+              </div>
+            )}
 
             {isBotTypingChat && (
               <div className="text-xs text-[#C89B54] flex items-center gap-2 py-1">
@@ -345,8 +422,55 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             )}
           </div>
 
+          {/* 2-Way Chat Input with Shiro + AI Chat Toggle */}
+          {onSendShiroChat && (
+            <form
+              onSubmit={submitChatDraft}
+              className="px-3 py-2 border-t border-[#EDEAE4]/8 bg-[#0C1018] flex items-center gap-1.5"
+              data-testid="arena-shiro-chat-form"
+            >
+              <input
+                type="text"
+                data-testid="shiro-chat-input"
+                value={chatDraft}
+                onChange={(e) => setChatDraft(e.target.value)}
+                placeholder="Nhắn cho Shiro..."
+                maxLength={240}
+                className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#131823] border border-[#EDEAE4]/12 text-xs text-[#EDEAE4] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70"
+              />
+              <button
+                type="submit"
+                data-testid="shiro-chat-send-btn"
+                className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg bg-[#BE185D] hover:bg-[#DB2777] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-3 h-3" />
+                <span>Gửi</span>
+              </button>
+              {onToggleAiChat && (
+                <button
+                  type="button"
+                  data-testid="ai-chat-toggle-btn"
+                  onClick={onToggleAiChat}
+                  title={
+                    cloudShiroConfigured
+                      ? 'Bật/Tắt cloud Qwen4-35B-A3B (NVIDIA NIM)'
+                      : 'Chưa cấu hình NVIDIA_API_KEY trên server — đang dùng Offline v4.1'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                    aiChatEnabled
+                      ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
+                      : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
+                  }`}
+                >
+                  <Cloud className="w-3 h-3" />
+                  <span>{aiChatEnabled ? 'AI ON' : 'AI OFF'}</span>
+                </button>
+              )}
+            </form>
+          )}
+
           {/* Compact Live Move Strip at bottom of Tab 1 */}
-          <div className="px-4 py-2.5 border-t border-[#EDEAE4]/8 bg-[#0F1219] flex items-center justify-between text-xs">
+          <div className="px-4 py-2 border-t border-[#EDEAE4]/8 bg-[#0F1219] flex items-center justify-between text-xs">
             <span className="text-[#A39E93] truncate">
               {isBotThinking ? thinkingLabel : lastDecisionMeta ? lastDecisionMeta.pacingTagVi : 'Sẵn sàng đối đầu'}
             </span>

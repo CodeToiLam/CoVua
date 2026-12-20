@@ -10,6 +10,14 @@ import {
   CursorPoint,
   formatAdaptiveDashboardText,
 } from '../engine/sigmaDriftCursor';
+import {
+  BrainSoulPersistedState,
+  ebbinghausRetention,
+  formatMotifLabelVi,
+  formatPhaseLabelVi,
+  getCuteMoodDisplay,
+  PlayerReactionAction,
+} from '../engine/brainSoulArm';
 import { BoardArrow, ChessBoardView } from './ChessBoardView';
 import { ChatEntry, MoveRecord } from './HumiliationPanel';
 import {
@@ -17,6 +25,7 @@ import {
   Bot,
   Brain,
   Check,
+  Cloud,
   Copy,
   Crosshair,
   FileText,
@@ -28,6 +37,8 @@ import {
   RefreshCw,
   ScanSearch,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Unlock,
   Zap,
@@ -99,6 +110,16 @@ interface GlassOverlayWorkspaceProps {
   onRefreshMemory: () => void;
   onClearMemory: () => void;
   bulletTelemetry?: BulletTelemetrySnapshot | null;
+  brainSoulState: BrainSoulPersistedState;
+  onPlayerReaction: (action: PlayerReactionAction) => void;
+  onRefreshBrainSoul: () => void;
+  onClearBrainSoul: () => void;
+  safetyAlert: string;
+  aiChatEnabled: boolean;
+  cloudShiroConfigured: boolean;
+  onToggleAiChat: () => void;
+  onSendShiroChat: (message: string) => void;
+  streamingThought: string | null;
 }
 
 export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
@@ -150,6 +171,16 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   onRefreshMemory,
   onClearMemory,
   bulletTelemetry,
+  brainSoulState,
+  onPlayerReaction,
+  onRefreshBrainSoul,
+  onClearBrainSoul,
+  safetyAlert,
+  aiChatEnabled,
+  cloudShiroConfigured,
+  onToggleAiChat,
+  onSendShiroChat,
+  streamingThought,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const [drawerTab, setDrawerTab] = useState<'live' | 'pgn' | 'memory'>('live');
@@ -158,7 +189,16 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   const [showSnapGrid, setShowSnapGrid] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<'pgn' | 'fen' | null>(null);
   const [frozenLogs, setFrozenLogs] = useState<string[] | null>(null);
+  const [shiroDraft, setShiroDraft] = useState<string>('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  const handleShiroSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = shiroDraft.trim();
+    if (!cleaned) return;
+    setShiroDraft('');
+    onSendShiroChat(cleaned);
+  };
 
   const displayedLogs = logPaused && frozenLogs ? frozenLogs : overlayLogs;
 
@@ -227,17 +267,20 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   const botTaunts = useMemo(() => chatMessages.filter((m) => m.sender === 'bot'), [chatMessages]);
   const latestBotTaunt = botTaunts[botTaunts.length - 1];
   const topCand = analysis?.candidates[0] || null;
-  const statusHeadline = autoClickVisual.active
-    ? autoClickVisual.statusText
-    : liveTypingState
-      ? `Đang gõ vào ô chat (${liveTypingState.wpm} WPM): "${liveTypingState.text}"`
-      : isBotThinking
-        ? `${persona.name}: ${thinkingLabel}`
-        : latestBotTaunt && moveHistory.length > 0 && moveHistory[moveHistory.length - 1].color !== playerColor
-          ? `${persona.name}: "${latestBotTaunt.text}"`
-          : topCand
-            ? `Gợi ý #1: ${topCand.san}${topCand.motifs[0] ? ` · ${topCand.motifs[0].labelVi}` : ''} (PV: ${topCand.pv.slice(0, 3).join(' ')})`
-            : 'Bấm [Tìm ô chat] → [Sync] hoặc bật [Auto] để tự đi quân.';
+  const statusHeadline =
+    streamingThought !== null && streamingThought.length > 0
+      ? `Shiro: "${streamingThought}▍"`
+      : autoClickVisual.active
+        ? autoClickVisual.statusText
+        : liveTypingState
+          ? `Đang gõ (${liveTypingState.wpm} WPM): "${liveTypingState.text}"`
+          : isBotThinking
+            ? `${persona.name}: ${thinkingLabel}`
+            : latestBotTaunt
+              ? `${latestBotTaunt.senderLabel || persona.name}: "${latestBotTaunt.text}"`
+              : topCand
+                ? `Gợi ý #1: ${topCand.san}${topCand.motifs[0] ? ` · ${topCand.motifs[0].labelVi}` : ''} (PV: ${topCand.pv.slice(0, 3).join(' ')})`
+                : 'Bấm [Tìm ô chat] → [Sync] hoặc bật [Auto] để tự đi quân.';
 
   const overlaySvg = (
     <>
@@ -466,6 +509,108 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               {evalFormatted} | {clockText}
             </div>
           </div>
+          {/* Tầng 2.2: 3 Nút Tương Tác Nhanh (Cute Brutal Gambit Girl) + Trạng Thái Khóa An Toàn 4 Lớp */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5" data-testid="soul-reaction-bar">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                data-testid="react-pat-btn"
+                onClick={() => onPlayerReaction('pat')}
+                title="Xoa đầu khen bé (giảm Cay cú, tăng mạnh Tự tin → dễ vào Autopilot chủ quan~)"
+                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/45 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap transition-colors"
+              >
+                <span aria-hidden="true">🍬</span>
+                <span>Xoa đầu khen</span>
+              </button>
+              <button
+                type="button"
+                data-testid="react-tease-btn"
+                onClick={() => onPlayerReaction('tease')}
+                title="Chọc quê bé (+2.0 Cay cú, +0.5 nếu bé đi hớ → hóa Yandere khô máu~)"
+                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/45 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap transition-colors"
+              >
+                <span aria-hidden="true">😜</span>
+                <span>Chọc quê bé</span>
+              </button>
+              <button
+                type="button"
+                data-testid="react-draw-btn"
+                onClick={() => onPlayerReaction('offer_draw')}
+                title="Xin bé tha (Hòa): ưu thế/Yandere từ chối phũ phàng; mệt/lép miễn cưỡng tha"
+                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#1C1F2B] hover:bg-[#172826] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap transition-colors"
+              >
+                <span aria-hidden="true">🏳️</span>
+                <span>Xin bé tha (Hòa)</span>
+              </button>
+            </div>
+
+            <div
+              data-testid="safety-lock-indicator"
+              className={`inline-flex items-center gap-1 px-2 h-6 rounded-md border font-mono-num text-[10px] font-bold whitespace-nowrap ${
+                safetyAlert
+                  ? 'bg-[#45230A] border-[#FBBF24] text-[#FEF3C7]'
+                  : 'bg-[#0C1D1B] border-[#10B981]/40 text-[#6EE7B7]'
+              }`}
+              title="Khóa An Toàn 4 Lớp: Auto OFF mặc định · ESC/F12/(0,0) · Drift >25px · ROI & Vision Guard"
+            >
+              {safetyAlert ? <ShieldAlert className="w-3 h-3 text-[#FBBF24]" /> : <ShieldCheck className="w-3 h-3 text-[#34D399]" />}
+              <span>{safetyAlert || 'ESC · F12 · (0,0)'}</span>
+            </div>
+          </div>
+
+          {/* Tầng 2.3: Chat 2 Chiều với Kurogane Shiro + Toggle [☁️ AI Chat: ON/OFF] */}
+          <form
+            onSubmit={handleShiroSubmit}
+            className="flex items-center gap-1.5 pt-0.5"
+            data-testid="overlay-shiro-chat-form"
+          >
+            <input
+              type="text"
+              data-testid="shiro-chat-input"
+              value={shiroDraft}
+              onChange={(e) => setShiroDraft(e.target.value)}
+              placeholder="Nhắn cho Shiro... (Talk-Then-Move · Enter gửi)"
+              maxLength={240}
+              className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-[#080C14] border border-[#EDEAE4]/14 text-[11px] text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70"
+            />
+            <button
+              type="submit"
+              data-testid="shiro-chat-send-btn"
+              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md bg-[#BE185D] hover:bg-[#DB2777] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <Send className="w-3 h-3" />
+              <span>Gửi</span>
+            </button>
+            <button
+              type="button"
+              data-testid="ai-chat-toggle-btn"
+              onClick={onToggleAiChat}
+              title={
+                cloudShiroConfigured
+                  ? 'Bật/Tắt cloud Qwen4-35B-A3B qua NVIDIA NIM'
+                  : 'Chưa gắn NVIDIA_API_KEY trên server — tự dùng Offline v4.1'
+              }
+              className={`inline-flex items-center gap-1 px-2 h-7 rounded-md border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                aiChatEnabled
+                  ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
+                  : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
+              }`}
+            >
+              <Cloud className="w-3 h-3" />
+              <span>{aiChatEnabled ? 'AI Chat: ON' : 'AI Chat: OFF'}</span>
+            </button>
+          </form>
+
+          {streamingThought !== null && streamingThought.length > 0 && (
+            <div
+              data-testid="shiro-streaming-thought"
+              className="rounded-md bg-[#0D1F2D] border border-[#38BDF8]/45 px-2.5 py-1 text-[11px] text-[#E0F2FE] truncate"
+            >
+              <span className="text-[#67E8F9] font-semibold">Shiro: </span>
+              {streamingThought}▍
+            </div>
+          )}
+
           {/* Tầng 2.5: Live Bullet 1p Predictive Multi-Premove Strip (only when 1p Bullet active) */}
           {timeControlMins <= 1 && bulletTelemetry && (
             <div
@@ -537,10 +682,10 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               <>
                 <span className="text-[#E6C384] font-semibold">📖 {activeOpeningLine}</span>
                 <span className="mx-1.5 opacity-50">·</span>
-                <span>{delayFactors.length > 0 ? delayFactors.join(' + ') : 'Bullet v3.8'}</span>
+                <span>{delayFactors.length > 0 ? delayFactors.join(' + ') : 'Maia3-79M · v4.1'}</span>
               </>
             ) : (
-              <>Phantom v3.8 · {delayFactors.length > 0 ? delayFactors.join(' + ') : 'Khiên ≤15 · Bullet 1p · Điên cuồng'}</>
+              <>Phantom v4.1 · {delayFactors.length > 0 ? delayFactors.join(' + ') : 'Maia3-79M · Brain-Soul-Arm'}</>
             )}
           </span>
           <span className="font-mono-num text-[#C89B54] shrink-0">
@@ -658,7 +803,12 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               {/* Metrics Strip */}
               <div className="rounded-lg bg-[#0B1220] border border-[#38BDF8]/25 px-3 py-1.5 font-mono-num text-[11px] text-[#7DD3FC] leading-relaxed shrink-0">
                 <div>
-                  Turing: <strong className="text-[#6EE7B7]">{audit.overallScore}%</strong> · Tâm lý: {emotion.moodLabelVi}
+                  Turing: <strong className="text-[#6EE7B7]">{audit.overallScore}%</strong> ·{' '}
+                  <span className="text-[#FBCFE8]" data-testid="overlay-cute-mood-label">
+                    {getCuteMoodDisplay(brainSoulState.soul, {
+                      isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
+                    }).labelVi}
+                  </span>
                 </div>
                 <div className="text-[#CBD5E1] truncate">
                   Delay: {delayFactors.length > 0 ? delayFactors.join(' · ') : 'Ex-Gauss + OutOfBookCliff + WakeUp'}
@@ -727,7 +877,10 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                   <div className="space-y-1 max-h-14 overflow-y-auto text-[11px]" data-testid="overlay-chat-feed">
                     {botTaunts.slice(-2).map((m) => (
                       <div key={m.id} className="text-[#FDE2E2] truncate">
-                        <span className="text-[#C89B54] font-semibold">{persona.handle}:</span> {m.text}
+                        <span className={`font-semibold ${m.senderLabel ? 'text-[#F9A8D4]' : 'text-[#C89B54]'}`}>
+                          {m.senderLabel ? 'shiro' : persona.handle}:
+                        </span>{' '}
+                        {m.text}
                       </div>
                     ))}
                   </div>
@@ -817,29 +970,144 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </div>
           )}
 
-          {/* TAB 3: BỘ NHỚ TỰ HỌC */}
+          {/* TAB 3: BỘ NHỚ TỰ HỌC v4.1 (Bẫy & Bài học + 3 Thanh Tâm Lý) */}
           {drawerTab === 'memory' && (
-            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onRefreshMemory}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1A2233] hover:bg-[#253047] border border-[#EDEAE4]/15 text-xs font-semibold text-[#E2E8F0] cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Làm mới</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onClearMemory}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#451319] hover:bg-[#5E1A22] border border-[#F87171]/50 text-xs font-semibold text-[#FECACA] cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Dọn bộ nhớ</span>
-                </button>
+            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-y-auto" data-testid="memory-tab-panel">
+              <div className="flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRefreshMemory();
+                      onRefreshBrainSoul();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1A2233] hover:bg-[#253047] border border-[#EDEAE4]/15 text-xs font-semibold text-[#E2E8F0] cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Làm mới</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearMemory();
+                      onClearBrainSoul();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#451319] hover:bg-[#5E1A22] border border-[#F87171]/50 text-xs font-semibold text-[#FECACA] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Dọn bộ nhớ</span>
+                  </button>
+                </div>
+                <span className="font-mono-num text-[10px] text-[#94A3B8]">
+                  Ván #{brainSoulState.currentGameId} · LRU {brainSoulState.mistakes.length}/500
+                </span>
               </div>
 
-              <pre className="flex-1 min-h-0 rounded-lg bg-[#070A12] border border-[#10B981]/25 p-3 overflow-auto font-mono-num text-[11px] text-[#A7F3D0] leading-relaxed whitespace-pre-wrap">
+              {/* 3 Thanh Tâm Lý Liên Ván (Cute Brutal Gambit Girl) */}
+              <div className="rounded-lg bg-[#0B1220] border border-[#F472B6]/25 p-2.5 space-y-2 shrink-0" data-testid="soul-mood-bars">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-[#FBCFE8]">
+                  <span data-testid="memory-cute-mood-badge">
+                    {getCuteMoodDisplay(brainSoulState.soul, {
+                      isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
+                    }).labelVi}
+                  </span>
+                  <span className="font-mono-num text-[10px] text-[#C89B54] shrink-0">
+                    Chuỗi: {brainSoulState.soul.winStreak >= 0 ? `+${brainSoulState.soul.winStreak}W` : `${Math.abs(brainSoulState.soul.winStreak)}L`}
+                  </span>
+                </div>
+                <div className="text-[10px] leading-snug text-[#94A3B8] border-t border-white/5 pt-1.5" data-testid="memory-repertoire-summary">
+                  <span className="text-[#E6C384] font-semibold">Tủ 4 thế:</span> Trắng 1.e4 (King&apos;s · Morra) · Đen (Stafford/Rousseau · Budapest/Fajarowicz)
+                </div>
+
+                {[
+                  { key: 'tilt', label: '🔪 Cay cú / Yandere', val: brainSoulState.soul.tilt, bar: 'bg-[#EF4444]' },
+                  { key: 'confidence', label: '🍬 Tự tin / Autopilot', val: brainSoulState.soul.confidence, bar: 'bg-[#EC4899]' },
+                  { key: 'fatigue', label: '🥺 Mệt mỏi', val: brainSoulState.soul.fatigue, bar: 'bg-[#F59E0B]' },
+                ].map((item) => (
+                  <div key={item.key} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="text-[#CBD5E1] font-medium">{item.label}</span>
+                      <span className="font-mono-num text-[#F8FAFC] font-bold">{item.val.toFixed(1)} / 10</span>
+                    </div>
+                    <div className="h-2 rounded bg-[#151D2C] overflow-hidden">
+                      <div
+                        className={`h-full rounded transition-all duration-300 ${item.bar}`}
+                        style={{ width: `${Math.max(2, Math.min(100, item.val * 10))}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                {brainSoulState.lastReactionNote && (
+                  <div className="text-[10px] text-[#94A3B8] pt-0.5 truncate">{brainSoulState.lastReactionNote}</div>
+                )}
+              </div>
+
+              {/* Bẫy & Bài học đã nhớ (Ebbinghaus forgetting curve) */}
+              <div className="rounded-lg bg-[#090E18] border border-[#10B981]/25 p-2.5 space-y-2 shrink-0" data-testid="remembered-traps-list">
+                <div className="flex items-center justify-between text-[11px] font-bold text-[#6EE7B7]">
+                  <span>🧠 Bẫy &amp; Bài học đã nhớ</span>
+                  <span className="font-mono-num text-[10px] text-[#94A3B8]">Ebbinghaus</span>
+                </div>
+
+                {brainSoulState.mistakes.length === 0 ? (
+                  <div className="text-[11px] text-[#64748B] py-1">
+                    Chưa có bẫy EP ≥ 0.08 — tự lưu tối đa 1–2 lỗi đắt nhất mỗi ván.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {brainSoulState.mistakes.slice(0, 6).map((m) => {
+                      const ret = ebbinghausRetention(brainSoulState.currentGameId - m.lastSeenGameId, m.stability);
+                      const retPct = Math.round(ret * 100);
+                      return (
+                        <div key={m.fenKey} className="rounded-md bg-[#0E1523] border border-[#EDEAE4]/10 p-2 space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-semibold text-[#F6F2EA] truncate">
+                              {formatMotifLabelVi(m.motifTag)}
+                            </span>
+                            <span className="font-mono-num text-[10px] text-[#C89B54] shrink-0">
+                              {formatPhaseLabelVi(m.phase)} · EP -{m.epLoss.toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between text-[10.5px] font-mono-num">
+                            <span className="text-[#FCA5A5]">
+                              {m.badMove} <span className="text-[#64748B]">→</span>{' '}
+                              <span className="text-[#6EE7B7] font-bold">{m.humanFixMove}</span>
+                            </span>
+                            <span className="text-[#7DD3FC]">
+                              Nhớ {retPct}% · x{m.hitCount}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded bg-[#1A2233] overflow-hidden">
+                            <div
+                              className="h-full rounded bg-[#38BDF8] transition-all duration-300"
+                              style={{ width: `${Math.max(4, retPct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Thống kê sai lầm theo giai đoạn (phase_feedback) */}
+              <div className="grid grid-cols-2 gap-1.5 shrink-0">
+                {(['opening', 'middlegame', 'endgame', 'time_trouble'] as const).map((ph) => {
+                  const pf = brainSoulState.phaseFeedback[ph];
+                  const rate = pf.plays > 0 ? Math.round((pf.mistakes / pf.plays) * 100) : 0;
+                  return (
+                    <div key={ph} className="rounded-md bg-[#0B1220] border border-[#EDEAE4]/10 px-2 py-1.5">
+                      <div className="text-[10px] text-[#94A3B8]">{formatPhaseLabelVi(ph)}</div>
+                      <div className="font-mono-num text-[11px] font-bold text-[#E2E8F0]">
+                        {pf.mistakes}/{pf.plays} ({rate}%)
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <pre className="rounded-lg bg-[#070A12] border border-[#10B981]/20 p-2.5 font-mono-num text-[10px] text-[#A7F3D0] leading-relaxed whitespace-pre-wrap shrink-0">
                 {memoryDashboardText}
               </pre>
             </div>

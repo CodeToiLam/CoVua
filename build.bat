@@ -1,16 +1,16 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title Dong Goi Chess Assistant v3.1 (Phantom Icon + Humiliate + Maia3-23M + Stockfish Universal)
+title Dong Goi Chess Assistant v4.1 (Brain-Soul-Arm + 4-Layer Safety + Maia3-79M + Stockfish Universal)
 
 cd /d "%~dp0"
 
 echo ======================================================================
-echo   DONG GOI CHESS ASSISTANT v3.1 (PHANTOM ICON + HUMAN DELAY + CHAT)
+echo   DONG GOI CHESS ASSISTANT v4.1 (MAIA3-79M + BRAIN/SOUL/ARM + SAFETY)
 echo ======================================================================
 echo.
 
-:: 1. Kiem tra Stockfish Universal & Maia3-23M tren local
+:: 1. Kiem tra Stockfish Universal & Maia3-79M tren local
 if exist "stockfish-windows-x86-64-universal.exe" (
     echo [OK] Da tim thay Stockfish: stockfish-windows-x86-64-universal.exe
 ) else (
@@ -52,7 +52,7 @@ if not exist "chess_assistant.py" (
 )
 
 if not exist "human_logic.py" (
-    echo [LOI] Khong tim thay human_logic.py v3.1!
+    echo [LOI] Khong tim thay human_logic.py v4.1!
     pause
     exit /b 1
 )
@@ -82,7 +82,7 @@ if %errorlevel% neq 0 (
 taskkill /F /IM "ChessAssistant.exe" >nul 2>nul
 
 echo.
-echo [DONG GOI] Dang bien dich ChessAssistant.exe (Kem icon Phantom Chess + human_logic v3.1 + Auto-Chat)...
+echo [DONG GOI] Dang bien dich ChessAssistant.exe (v4.1 + Brain-Soul-Arm + 4-Layer Safety Locks)...
 %PY_CMD% -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -104,6 +104,7 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (Kem icon Phantom Chess + huma
     --hidden-import "numpy" ^
     --hidden-import "human_logic" ^
     --hidden-import "local_upgrade_bridge" ^
+    --hidden-import "shiro_nim_client" ^
     --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
     --exclude-module "torch" ^
@@ -128,7 +129,7 @@ if exist "build_tmp" rmdir /s /q "build_tmp"
 ie4uinit.exe -show >nul 2>nul
 echo.
 echo ======================================================================
-echo   [THANH CONG] Da tao ChessAssistant.exe (v3.1 + Phantom Chess Icon!)
+echo   [THANH CONG] Da tao ChessAssistant.exe (v4.1 + Maia3-79M + Safety Locks!)
 echo   Meo: Neu Windows chua doi icon ngay, hay F5 hoac copy exe ra thu muc khac
 echo ======================================================================
 set /p RUN_NOW="Chay thu ChessAssistant.exe ngay bay gio? (Y/N): "

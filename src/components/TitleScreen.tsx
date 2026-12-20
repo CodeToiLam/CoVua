@@ -136,7 +136,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
             {/* Clean unboxed board caption */}
             <div className="mt-3 px-1 flex items-center justify-between text-xs text-[#A39E93]">
-              <span>Phong cách Cuồng sát · Vienna / Evans Gambit</span>
+              <span>Tủ Gambit cố định · King&apos;s / Smith-Morra</span>
               <span className="font-mono-num text-[#C89B54]">Thí quân · Săn Vua</span>
             </div>
           </div>
@@ -151,7 +151,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 Phantom Chess
               </h1>
               <p className="mt-1.5 text-sm text-[#A39E93]">
-                Bot giả lập kỳ thủ thật · Lối đánh Điên cuồng · Vienna / Evans &amp; Dragon / Benko / Marshall
+                Bot giả lập kỳ thủ thật · King&apos;s / Smith-Morra &amp; Stafford / Budapest Gambit
               </p>
             </div>
           </div>

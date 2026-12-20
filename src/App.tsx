@@ -16,6 +16,28 @@ import {
 } from './engine/humiliationEngine';
 import { EARLY_PRECISION_SHIELD_MAX_MOVE, HumanMimicrySession, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
 import { BulletPredictionEngine, BulletTelemetrySnapshot } from './engine/bulletPredictor';
+import {
+  applyPlayerReaction,
+  BrainSoulPersistedState,
+  clearBrainSoulState,
+  ebbinghausRetention,
+  finalizeGameBrainSoul,
+  getCuteMoodDisplay,
+  loadBrainSoulState,
+  normalizeFenKey,
+  PlayerReactionAction,
+  saveBrainSoulState,
+} from './engine/brainSoulArm';
+import {
+  buildOfflineShiroReply,
+  computePostStreamWaitMs,
+  describeMoveNaturalVi,
+  SHIRO_HARD_TIMEOUT_MS,
+  ShiroClientQuotaGuard,
+  ShiroHistoryTurn,
+  shouldInvokeShiroLlm,
+  streamShiroThought,
+} from './engine/shiroTalkEngine';
 import { TitleScreen, WorkspaceMode } from './components/TitleScreen';
 import { BoardArrow, ChessBoardView } from './components/ChessBoardView';
 import { ChatEntry, HumiliationPanel, MoveRecord } from './components/HumiliationPanel';
@@ -105,9 +127,44 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess v3.9 sẵn sàng (Bullet 1p Dự đoán chuẩn 1 nước · Chống thí quân ảo · Khiên ≤20 nước & Khiên !!/!).',
+    '[SYSTEM] Phantom Chess v4.1 sẵn sàng (Maia3-79M · Brain-Soul-Arm · Khóa An Toàn 4 Lớp · Auto OFF mặc định).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
+  const [brainSoulState, setBrainSoulState] = useState<BrainSoulPersistedState>(() => loadBrainSoulState());
+  const [safetyAlert, setSafetyAlert] = useState<string>('');
+  const [aiChatEnabled, setAiChatEnabled] = useState<boolean>(true);
+  const [cloudShiroConfigured, setCloudShiroConfigured] = useState<boolean>(false);
+  const [streamingThought, setStreamingThought] = useState<string | null>(null);
+  const aiChatEnabledRef = useRef<boolean>(true);
+  const cloudShiroConfiguredRef = useRef<boolean>(false);
+  const shiroQuotaRef = useRef<ShiroClientQuotaGuard>(new ShiroClientQuotaGuard());
+  const pendingUserChatRef = useRef<string>('');
+  const brainSoulRef = useRef<BrainSoulPersistedState>(brainSoulState);
+  useEffect(() => {
+    brainSoulRef.current = brainSoulState;
+  }, [brainSoulState]);
+  useEffect(() => {
+    aiChatEnabledRef.current = aiChatEnabled;
+  }, [aiChatEnabled]);
+  useEffect(() => {
+    cloudShiroConfiguredRef.current = cloudShiroConfigured;
+  }, [cloudShiroConfigured]);
+  useEffect(() => {
+    let active = true;
+    fetch('/api/shiro-status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { configured?: boolean } | null) => {
+        if (active && data && typeof data.configured === 'boolean') {
+          setCloudShiroConfigured(data.configured);
+        }
+      })
+      .catch(() => {
+        // Silent fallback to offline mode
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [selectedArchetype, setSelectedArchetype] = useState<string>('berserker');
   const [humiliationLevel, setHumiliationLevel] = useState<HumiliationLevel>('humiliate');
@@ -151,6 +208,10 @@ export default function App() {
   const [analysis, setAnalysis] = useState<PositionAnalysis | null>(null);
   const [moveHistory, setMoveHistory] = useState<MoveRecord[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatEntry[]>([]);
+  const chatMessagesRef = useRef<ChatEntry[]>([]);
+  useEffect(() => {
+    chatMessagesRef.current = chatMessages;
+  }, [chatMessages]);
   const [crueltyMeter, setCrueltyMeter] = useState<number>(24);
   const [isBotThinking, setIsBotThinking] = useState<boolean>(false);
   const [isBotTypingChat, setIsBotTypingChat] = useState<boolean>(false);
@@ -439,7 +500,24 @@ export default function App() {
         pMoves.slice(0, 5).map((m) => ({ uci: m.uci, evalMy: 0.25 }))
       );
       setAdaptiveMemory(updatedMem);
-      appendOverlayLog(`[MEMORY] Đã ghi nhận ván đấu (${resStr} · Acc ${Math.round(myAcc)}%) vào Bộ nhớ tự học.`);
+      // [BRAIN & SOUL v4.1] Ghi nhận 1–2 lỗi đắt nhất + quán tính tâm lý liên ván
+      const outcome: 'win' | 'draw' | 'loss' = resStr === '1/2-1/2' ? 'draw' : playerWon ? 'loss' : 'win';
+      const worstCandidates = bMoves
+        .filter((m) => m.classification.accuracy < 82)
+        .map((m) => ({
+          fenKey: normalizeFenKey(chess.fen()),
+          phase: (m.moveNumber <= 10 ? 'opening' : m.moveNumber <= 28 ? 'middlegame' : 'endgame') as 'opening' | 'middlegame' | 'endgame',
+          badMove: m.uci,
+          humanFixMove: m.uci,
+          motifTag: m.classification.accuracy < 55 ? 'piece_hang' : 'tactical_blunder',
+          epLoss: Number(Math.max(0.08, (100 - m.classification.accuracy) / 260).toFixed(3)),
+        }));
+      const nextBS = finalizeGameBrainSoul(brainSoulRef.current, outcome, oppAcc, worstCandidates);
+      saveBrainSoulState(nextBS);
+      setBrainSoulState(nextBS);
+      appendOverlayLog(
+        `[MEMORY] Đã ghi nhận ván đấu (${resStr} · Acc ${Math.round(myAcc)}%) · Cay cú ${nextBS.soul.tilt.toFixed(1)} · Mệt mỏi ${nextBS.soul.fatigue.toFixed(1)}.`
+      );
       return true;
     },
     [appendOverlayLog]
@@ -604,6 +682,14 @@ export default function App() {
         if (turnTokenRef.current !== token) return;
         setAnalysis(posAnalysis);
 
+        const curBs = brainSoulRef.current;
+        const opFenKey = normalizeFenKey(currentFen);
+        const opMistake = curBs.mistakes.find(
+          (m) =>
+            m.fenKey === opFenKey &&
+            m.phase === 'opening' &&
+            ebbinghausRetention(Math.max(0, curBs.currentGameId - m.lastSeenGameId), m.stability) >= 0.35
+        );
         const decision = mimicryRef.current.chooseMove({
           chess: simChess,
           analysis: posAnalysis,
@@ -614,12 +700,34 @@ export default function App() {
           oppThinkSec,
           chatLang: chatLangRef.current,
           fastDemoScale: isBullet1m ? 0.30 : 0.45,
+          tilt: curBs.soul.tilt,
+          saltyPivot: {
+            lossStreak: Math.max(0, -curBs.soul.winStreak),
+            hasOpeningMemoryPenalty: Boolean(opMistake),
+            penalizedUci: opMistake?.badMove,
+            fatigue: curBs.soul.fatigue,
+          },
         });
 
         if (!decision) {
           setIsBotThinking(false);
           checkTerminalState(chessRef.current, pColor);
           return;
+        }
+
+        if (decision.isSaltyPivot && decision.saltyPivotBark) {
+          const pBark = decision.saltyPivotBark;
+          appendOverlayLog(`[SOUL] Đổi vị khai cuộc (rén nhẹ): "${pBark}"`);
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: `pivot-${Date.now()}`,
+              sender: 'bot',
+              text: pBark,
+              moveNum: simChess.moveNumber(),
+              severity: 'smirk',
+            },
+          ]);
         }
 
         const waitMs = isBullet1m
@@ -633,8 +741,8 @@ export default function App() {
         );
         setSessionTick((t) => t + 1);
 
-        // Wait human-like cognitive duration (including Blunder Double-Take disbelief pause)
-        scheduleTimer(() => {
+        // Talk-Then-Move: Step 1 locked `decision` above; Step 2 streams Shiro's thought (max 3.5s); Step 3 executes move
+        const commitBotMove = () => {
           if (turnTokenRef.current !== token) return;
           if (gameStateRef.current !== 'playing') {
             setIsBotThinking(false);
@@ -797,7 +905,121 @@ export default function App() {
           if (!checkTerminalState(liveChess, pColor)) {
             runAsyncAnalysis(newFen, token);
           }
-        }, waitMs);
+        };
+
+        const pendingMsg = pendingUserChatRef.current;
+        if (pendingMsg) pendingUserChatRef.current = '';
+        const isPeakTurn = Boolean(
+          decision.isBlunderDoubleTake ||
+          decision.isPredatorMode ||
+          decision.isSaltyPivot ||
+          decision.taunt ||
+          decision.candidate.motifs.length > 0
+        );
+        const invokeCheck = shouldInvokeShiroLlm({
+          aiChatEnabled: aiChatEnabledRef.current,
+          cloudConfigured: cloudShiroConfiguredRef.current,
+          secsLeft: botSecsRef.current,
+          plannedDelayMs: waitMs,
+          isRecaptureOrPremove: decision.isFastReflex,
+          isUserChat: Boolean(pendingMsg),
+          isPeakEvent: isPeakTurn,
+          quotaGuard: shiroQuotaRef.current,
+        });
+
+        if (invokeCheck.ok) {
+          const mvStartMs = Date.now();
+          const bsNow = brainSoulRef.current;
+          const moodInfo = getCuteMoodDisplay(bsNow.soul, {
+            isGambitHunt: Boolean(decision.isManicMode || decision.openingLineVi?.toLowerCase().includes('gambit')),
+            isAfterBlunder: Boolean(decision.isBlunderDoubleTake),
+          });
+          const mvDesc = describeMoveNaturalVi({
+            san: decision.candidate.san,
+            uci: decision.candidate.uci,
+            isCapture: Boolean(decision.candidate.move.captured),
+            isCheck: decision.candidate.san.includes('+') || decision.candidate.san.includes('#'),
+            isCastling: decision.candidate.san === 'O-O' || decision.candidate.san === 'O-O-O',
+            isGambitSac: decision.candidate.motifs.some((m) => m.type === 'SACRIFICE'),
+            openingLabel: decision.openingLineVi,
+          });
+          const fallbackTxt =
+            decision.taunt?.text ||
+            buildOfflineShiroReply({
+              userMessage: pendingMsg,
+              tilt: bsNow.soul.tilt,
+              confidence: bsNow.soul.confidence,
+              fatigue: bsNow.soul.fatigue,
+              isMoveContext: true,
+              isGambitSac: decision.candidate.motifs.some((m) => m.type === 'SACRIFICE'),
+            });
+          shiroQuotaRef.current.record();
+          setThinkingLabel('Shiro đang lẩm bẩm suy nghĩ...');
+          setStreamingThought('');
+          const recentHistory: ShiroHistoryTurn[] = chatMessagesRef.current
+            .filter((m) => m.sender === 'user' || m.sender === 'bot')
+            .slice(-6)
+            .map((m) => ({
+              role: m.sender === 'user' ? 'user' : 'assistant',
+              content: m.text.slice(0, 180),
+            }));
+          void streamShiroThought({
+            context: {
+              moodLabel: moodInfo.labelVi,
+              tilt: bsNow.soul.tilt,
+              confidence: bsNow.soul.confidence,
+              fatigue: bsNow.soul.fatigue,
+              evalText: `${decision.candidate.evalWhite >= 0 ? '+' : ''}${decision.candidate.evalWhite.toFixed(2)}`,
+              eventDesc: decision.isBlunderDoubleTake
+                ? 'Anh vừa đi hớ cực đau'
+                : decision.isSaltyPivot
+                  ? 'Em đổi vị khai cuộc vì bài cũ bị thuộc'
+                  : decision.openingLineVi
+                    ? `Đang chơi bài tủ ${decision.openingLineVi}`
+                    : 'Đang săn Vua',
+              decidedMoveDesc: mvDesc,
+              userMessage: pendingMsg || undefined,
+              recentHistory,
+            },
+            offlineFallbackText: fallbackTxt,
+            timeoutMs: SHIRO_HARD_TIMEOUT_MS,
+            onDelta: (_delta, fullSoFar) => {
+              if (turnTokenRef.current === token) {
+                setStreamingThought(fullSoFar);
+              }
+            },
+          }).then((res) => {
+            if (turnTokenRef.current !== token) return;
+            setStreamingThought(null);
+            if (res.text) {
+              setChatMessages((prev) => [
+                ...prev,
+                {
+                  id: `shiro-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  sender: 'bot',
+                  senderLabel: 'Kurogane Shiro',
+                  text: res.text,
+                  moveNum: simChess.moveNumber(),
+                  severity: res.usedLlm ? 'smirk' : 'info',
+                },
+              ]);
+              appendOverlayLog(
+                res.usedLlm
+                  ? `[AI-CHAT] Qwen4 (${res.elapsedMs}ms): "${res.text}"`
+                  : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
+              );
+            }
+            const remainingNaturalMs = computePostStreamWaitMs(waitMs, Date.now() - mvStartMs);
+            if (remainingNaturalMs > 0) {
+              scheduleTimer(commitBotMove, remainingNaturalMs);
+            } else {
+              commitBotMove();
+            }
+          });
+        } else {
+          // Wait human-like cognitive duration (including Blunder Double-Take disbelief pause)
+          scheduleTimer(commitBotMove, waitMs);
+        }
       }, 40);
     },
     [animateAndSendTaunt, appendOverlayLog, checkTerminalState, refreshBulletTelemetry, runAsyncAnalysis, scheduleTimer]
@@ -1535,10 +1757,21 @@ export default function App() {
       }
 
       if (gameState === 'playing') {
+        // [SAFETY LOCK 2] Global Panic Kill-Switch: ESC hoặc F12 lập tức ngắt Auto-Click (<10ms)
+        if (e.key === 'F12' || (e.key === 'Escape' && autoClickEnabledRef.current)) {
+          e.preventDefault();
+          cancelAutoClickAnim();
+          setAutoClickEnabled(false);
+          const tag = e.key === 'F12' ? 'PAUSED (F12)' : 'PAUSED (ESC)';
+          setSafetyAlert(tag);
+          appendOverlayLog(`[SAFETY-LOCK] ⚠️ Phím khẩn cấp ${e.key} -> Ngắt Auto-Click ngay lập tức (${tag})!`);
+          return;
+        }
         if (e.altKey && e.key === '1') {
           e.preventDefault();
           setAutoClickEnabled((prev) => {
             const next = !prev;
+            if (next) setSafetyAlert('');
             appendOverlayLog(`[AUTOCLICK] Phím tắt Alt+1: ${next ? 'BẬT' : 'TẮT'} tự động đi quân SigmaDrift.`);
             return next;
           });
@@ -1577,7 +1810,160 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appendOverlayLog, gameState, handleLocateChatBox, handleQuickTaunt, handleResume, handleToggleMute, localExportOpen, startNewGame]);
+  }, [appendOverlayLog, cancelAutoClickAnim, gameState, handleLocateChatBox, handleQuickTaunt, handleResume, handleToggleMute, localExportOpen, startNewGame]);
+
+  const handlePlayerReaction = useCallback(
+    (action: PlayerReactionAction) => {
+      const myEval = playerColorRef.current === 'w' ? -(analysis?.evalWhite ?? 0) : (analysis?.evalWhite ?? 0);
+      const res = applyPlayerReaction(brainSoulRef.current, action, {
+        myEval,
+        secsLeft: botSecsRef.current,
+      });
+      brainSoulRef.current = res.nextState;
+      saveBrainSoulState(res.nextState);
+      setBrainSoulState(res.nextState);
+      appendOverlayLog(`[SOUL] ${res.noteVi}${res.barkText ? ` | "${res.barkText}"` : ''}`);
+
+      if (res.barkText) {
+        setLiveTypingState({ text: res.barkText, isTypo: false, wpm: 76 });
+        scheduleTimer(() => setLiveTypingState(null), Math.round(res.typingSec * 1000) + 500);
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `soul-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: 'bot',
+            senderLabel: 'Kurogane Shiro',
+            text: res.barkText,
+            moveNum: Math.ceil(chessRef.current.history().length / 2) || 1,
+            severity: action === 'tease' ? (res.isYandere ? 'brutal' : 'bite') : action === 'pat' ? 'info' : 'smirk',
+          },
+        ]);
+      }
+
+      if (res.acceptedDraw && gameStateRef.current === 'playing') {
+        clearPendingTimers();
+        setIsBotThinking(false);
+        setGameOverInfo({
+          titleVi: 'Hòa cờ (Bé tha cho anh~)',
+          subtitleVi: 'Em hơi mệt hoặc lép xíu rồi ㅠㅠ nên miễn cưỡng gật đầu tha cho anh ván này đó ♡',
+        });
+        setGameState('gameover');
+      }
+    },
+    [analysis?.evalWhite, appendOverlayLog, clearPendingTimers, scheduleTimer]
+  );
+
+  const handleToggleAiChat = useCallback(() => {
+    setAiChatEnabled((prev) => {
+      const next = !prev;
+      appendOverlayLog(
+        `[AI-CHAT] ${next ? 'BẬT chế độ thoại Shiro (Qwen4 Cloud / Offline fallback).' : 'TẮT AI Chat → dùng thoại Offline v4.1.'}`
+      );
+      return next;
+    });
+  }, [appendOverlayLog]);
+
+  const handleSendShiroChat = useCallback(
+    (rawMsg: string) => {
+      const msg = rawMsg.trim().slice(0, 240);
+      if (!msg) return;
+      const moveNum = Math.ceil(chessRef.current.history().length / 2) || 1;
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `you-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          sender: 'user',
+          text: msg,
+          moveNum,
+          severity: 'info',
+        },
+      ]);
+      pendingUserChatRef.current = msg;
+      appendOverlayLog(`[YOU] "${msg}"`);
+
+      const bsNow = brainSoulRef.current;
+      const offlineFallback = buildOfflineShiroReply({
+        userMessage: msg,
+        tilt: bsNow.soul.tilt,
+        confidence: bsNow.soul.confidence,
+        fatigue: bsNow.soul.fatigue,
+      });
+
+      const check = shouldInvokeShiroLlm({
+        aiChatEnabled: aiChatEnabledRef.current,
+        cloudConfigured: cloudShiroConfiguredRef.current,
+        secsLeft: botSecsRef.current,
+        isUserChat: true,
+        quotaGuard: shiroQuotaRef.current,
+      });
+
+      if (!check.ok) {
+        setStreamingThought(null);
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `shiro-off-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: 'bot',
+            senderLabel: 'Kurogane Shiro',
+            text: offlineFallback,
+            moveNum,
+            severity: 'smirk',
+          },
+        ]);
+        appendOverlayLog(`[AI-CHAT] Offline reply (${check.reason}): "${offlineFallback}"`);
+        return;
+      }
+
+      shiroQuotaRef.current.record();
+      const moodInfo = getCuteMoodDisplay(bsNow.soul, {
+        isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
+      });
+      setStreamingThought('');
+      const recentHistory: ShiroHistoryTurn[] = chatMessagesRef.current
+        .filter((m) => m.sender === 'user' || m.sender === 'bot')
+        .slice(-6)
+        .map((m) => ({
+          role: m.sender === 'user' ? 'user' : 'assistant',
+          content: m.text.slice(0, 180),
+        }));
+      void streamShiroThought({
+        context: {
+          moodLabel: moodInfo.labelVi,
+          tilt: bsNow.soul.tilt,
+          confidence: bsNow.soul.confidence,
+          fatigue: bsNow.soul.fatigue,
+          evalText: analysis ? `${analysis.evalWhite >= 0 ? '+' : ''}${analysis.evalWhite.toFixed(2)}` : undefined,
+          eventDesc: 'Anh vừa chủ động trò chuyện với em trong lúc chơi cờ',
+          userMessage: msg,
+          recentHistory,
+        },
+        offlineFallbackText: offlineFallback,
+        timeoutMs: SHIRO_HARD_TIMEOUT_MS,
+        onDelta: (_d, fullSoFar) => setStreamingThought(fullSoFar),
+      }).then((res) => {
+        setStreamingThought(null);
+        if (res.text) {
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: `shiro-chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              sender: 'bot',
+              senderLabel: 'Kurogane Shiro',
+              text: res.text,
+              moveNum,
+              severity: res.usedLlm ? 'smirk' : 'info',
+            },
+          ]);
+          appendOverlayLog(
+            res.usedLlm
+              ? `[AI-CHAT] Qwen4 (${res.elapsedMs}ms): "${res.text}"`
+              : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
+          );
+        }
+      });
+    },
+    [activeOpeningLine, analysis, appendOverlayLog]
+  );
 
   // Derived UI data
   const turn = useMemo(() => new Chess(fen).turn(), [fen]);
@@ -1872,6 +2258,7 @@ export default function App() {
                 setAutoClickEnabled((prev) => {
                   const next = !prev;
                   if (!next) cancelAutoClickAnim();
+                  else setSafetyAlert('');
                   appendOverlayLog(
                     `[AUTOCLICK] ${next ? 'BẬT tự động đi quân SigmaDrift (WindMouse).' : 'TẮT tự động đi quân.'}`
                   );
@@ -1911,6 +2298,25 @@ export default function App() {
                 appendOverlayLog('[MEMORY] Đã dọn sạch dữ liệu Bộ nhớ tự học!');
               }}
               bulletTelemetry={bulletTelemetry}
+              brainSoulState={brainSoulState}
+              onPlayerReaction={handlePlayerReaction}
+              onRefreshBrainSoul={() => {
+                const loaded = loadBrainSoulState();
+                brainSoulRef.current = loaded;
+                setBrainSoulState(loaded);
+              }}
+              onClearBrainSoul={() => {
+                const cleared = clearBrainSoulState();
+                brainSoulRef.current = cleared;
+                setBrainSoulState(cleared);
+                appendOverlayLog('[SOUL] Đã dọn sạch bảng bẫy & đặt lại tâm lý về mặc định.');
+              }}
+              safetyAlert={safetyAlert}
+              aiChatEnabled={aiChatEnabled}
+              cloudShiroConfigured={cloudShiroConfigured}
+              onToggleAiChat={handleToggleAiChat}
+              onSendShiroChat={handleSendShiroChat}
+              streamingThought={streamingThought}
             />
           ) : (
             /* Main Tournament Arena (Mode 2) */
@@ -1931,8 +2337,13 @@ export default function App() {
                           <span className="font-mono-num text-xs text-[#6EE7B7]">+{botMatAdv}</span>
                         )}
                       </div>
-                      <div className="text-xs text-[#A39E93] truncate">
-                        {isBotThinking ? thinkingLabel : emotion.moodLabelVi}
+                      <div className="text-xs text-[#FBCFE8] truncate">
+                        {isBotThinking
+                          ? thinkingLabel
+                          : getCuteMoodDisplay(brainSoulState.soul, {
+                              isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                              isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+                            }).labelVi}
                       </div>
                     </div>
                   </div>
@@ -2018,6 +2429,24 @@ export default function App() {
                 onToggleHints={() => setShowHints((s) => !s)}
                 timeControlMins={timeControlMins}
                 bulletTelemetry={bulletTelemetry}
+                cuteMoodLabel={
+                  getCuteMoodDisplay(brainSoulState.soul, {
+                    isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                    isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+                  }).labelVi
+                }
+                cuteMoodTone={
+                  getCuteMoodDisplay(brainSoulState.soul, {
+                    isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                    isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+                  }).tone
+                }
+                isAutopilot={getCuteMoodDisplay(brainSoulState.soul).isAutopilot}
+                aiChatEnabled={aiChatEnabled}
+                cloudShiroConfigured={cloudShiroConfigured}
+                onToggleAiChat={handleToggleAiChat}
+                onSendShiroChat={handleSendShiroChat}
+                streamingThought={streamingThought}
               />
             </main>
           )}
