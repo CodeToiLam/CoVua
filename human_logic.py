@@ -63,10 +63,15 @@ def _soft_bound(val: float, lo: float, hi: float) -> float:
 class BotPersona:
     name: str
     label_vi: str
+    archetype_key: str
     speed_factor: float
     temp_offset: float
     attack_bias: float
     solid_bias: float
+    trade_bias: float
+    piece_pref: float          # >0 thich Ma (outpost/phuc tap), <0 thich Tuong (cap Tuong/duong cheo)
+    flank_storm_bias: float    # >0 thich day tot canh (g/h hoac a/b) tan cong
+    complexity_seeking: float  # >0 thich giu the co phuc tap, tranh hoa nhat
     resign_threshold: float
     peak_move: float
     peak_width: float
@@ -74,33 +79,49 @@ class BotPersona:
     tank_prob: float
     ar_momentum: float
     fatigue_rate: float
+    form_elo_offset: float = 0.0
+    mood_label: str = "Bình tĩnh"
 
 
+# 5 tinh cach ro rang, khac biet thuc su ve cach chon nuoc, doi quan, tempo & sai so:
+# (key, name, label_vi, speed, temp_off, atk, solid, trade, piece_pref, flank, complex, resign)
 _PERSONAL_ARCHETYPES = (
-    ("PersonalSharp",  "Personal · Chiến thuật",    0.92, +0.02, +0.26, -0.05, 0.026),
-    ("PersonalFlow",   "Personal · Linh hoạt",      0.98, +0.00, +0.18, +0.04, 0.028),
-    ("PersonalSteady", "Personal · Điềm tĩnh",      1.04, -0.02, +0.14, +0.10, 0.030),
-    ("PersonalBlitz",  "Personal · Phản xạ nhanh",  0.86, +0.03, +0.28, -0.06, 0.025),
+    ("attacker",  "PersonalAttacker",  "Sát thủ · Tấn công",   0.86, +0.08, +0.62, -0.22, -0.32, +0.10, +0.42, +0.34, 0.022),
+    ("tactician", "PersonalTactician", "Chiến thuật · Gài bẫy", 0.94, +0.04, +0.36, -0.05, -0.18, +0.34, +0.18, +0.42, 0.025),
+    ("solid",     "PersonalSolid",     "Điềm tĩnh · Vững",      1.08, -0.04, -0.18, +0.46, +0.26, -0.28, -0.12, -0.20, 0.032),
+    ("intuition", "PersonalIntuition", "Trực giác · Tự do",     0.90, +0.15, +0.24, -0.10, -0.10, +0.05, +0.22, +0.28, 0.024),
+    ("flow",      "PersonalFlow",      "Linh hoạt · Tự nhiên",  0.98, +0.02, +0.20, +0.06, -0.06, +0.00, +0.12, +0.14, 0.027),
 )
 
 
 @dataclass
 class PersonalStyleProfile:
-    """Ho so phong cach ca nhan (hoc tu file PGN hoac cau hinh can bang mac dinh)."""
-    name: str = "Personal (Evans/Jobava · Najdorf/Benko)"
+    """Ho so phong cach ca nhan (hoc tu memory.db + file PGN, co the tinh chinh bang preset)."""
+    name: str = "Personal (Tự học + Evans/Jobava · Najdorf/Benko)"
     player_name: str = ""
     source_games: int = 0
     source_moves: int = 0
-    aggression: float = 0.24
-    sacrifice_affinity: float = 0.18
-    trade_equal: float = -0.14
-    trade_ahead: float = 0.24
-    castling_urgency: float = 0.18
-    attack_tempo_mult: float = 0.84
-    defense_tempo_mult: float = 1.22
+    pgn_games: int = 0
+    db_games: int = 0
+    aggression: float = 0.28
+    sacrifice_affinity: float = 0.22
+    trade_equal: float = -0.20
+    trade_ahead: float = 0.28
+    castling_urgency: float = 0.20
+    flank_pawn_rate: float = 0.14
+    piece_pref: float = 0.04          # >0 nghieng Ma, <0 nghieng Tuong
+    complexity_seeking: float = 0.18
+    attack_tempo_mult: float = 0.82
+    defense_tempo_mult: float = 1.24
     speed_factor: float = 1.00
-    avg_ep_tolerance: float = 0.058
+    avg_ep_tolerance: float = 0.098
+    avg_accuracy: float = 84.5
+    win_rate: float = 0.50
+    recent_form: float = 0.0          # [-1.0..+1.0] tu chuoi thang/thua gan day
+    style_mode: str = "auto"          # auto | attacker | tactician | solid | intuition
+    style_strength: float = 1.00      # 0.30..1.50
     pgn_book: dict[str, list[tuple[str, float]]] = field(default_factory=dict)
+    db_book: dict[str, list[tuple[str, float, float]]] = field(default_factory=dict)  # fen -> [(uci, plays, wr)]
 
 
 def _build_personal_repertoire_book() -> dict[str, list[tuple[str, float]]]:
@@ -266,19 +287,24 @@ class PersonalPGNProfiler:
     _cached_profile: PersonalStyleProfile | None = None
 
     @staticmethod
+    def _read_config() -> dict:
+        base_d = os.path.dirname(os.path.abspath(sys.argv[0]))
+        for root_d in (base_d, os.getcwd()):
+            cfg_p = os.path.join(root_d, "chess_overlay_config.json")
+            if os.path.isfile(cfg_p):
+                try:
+                    with open(cfg_p, "r", encoding="utf-8") as f:
+                        return json.load(f) or {}
+                except Exception:
+                    pass
+        return {}
+
+    @staticmethod
     def _find_pgn_and_target() -> tuple[str, str]:
         base_d = os.path.dirname(os.path.abspath(sys.argv[0]))
-        cfg_p = os.path.join(base_d, "chess_overlay_config.json")
-        custom_pgn = ""
-        target_player = ""
-        if os.path.isfile(cfg_p):
-            try:
-                with open(cfg_p, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                custom_pgn = str(cfg.get("personal_pgn_path", "") or "").strip()
-                target_player = str(cfg.get("personal_player_name", "") or "").strip()
-            except Exception:
-                pass
+        cfg = PersonalPGNProfiler._read_config()
+        custom_pgn = str(cfg.get("personal_pgn_path", "") or "").strip()
+        target_player = str(cfg.get("personal_player_name", "") or "").strip()
         if custom_pgn and os.path.isfile(custom_pgn):
             return custom_pgn, target_player
 
@@ -298,23 +324,129 @@ class PersonalPGNProfiler:
         return "", target_player
 
     @classmethod
-    def get_profile(cls, force_reload: bool = False) -> PersonalStyleProfile:
-        pgn_path, target_name = cls._find_pgn_and_target()
-        if not pgn_path or not os.path.isfile(pgn_path):
-            return PersonalStyleProfile()
-
+    def get_profile(cls, force_reload: bool = False, db_stats: dict | None = None) -> PersonalStyleProfile:
+        cfg = cls._read_config()
+        style_mode = str(cfg.get("personal_style_mode", "auto") or "auto").strip().lower()
+        if style_mode not in ("auto", "attacker", "tactician", "solid", "intuition", "flow"):
+            style_mode = "auto"
         try:
-            mtime = os.path.getmtime(pgn_path)
+            style_strength = _clamp(float(cfg.get("personal_style_strength", 1.0)), 0.30, 1.50)
         except Exception:
-            mtime = 0.0
-        sig = (pgn_path, mtime, target_name.lower())
-        if (not force_reload) and cls._cached_sig == sig and cls._cached_profile is not None:
-            return cls._cached_profile
+            style_strength = 1.0
 
-        profile = cls._parse_pgn_file(pgn_path, target_name)
-        cls._cached_sig = sig
-        cls._cached_profile = profile
-        return profile
+        pgn_path, target_name = cls._find_pgn_and_target()
+        if pgn_path and os.path.isfile(pgn_path):
+            try:
+                mtime = os.path.getmtime(pgn_path)
+            except Exception:
+                mtime = 0.0
+            sig = (pgn_path, mtime, target_name.lower())
+            if (not force_reload) and cls._cached_sig == sig and cls._cached_profile is not None:
+                base_prof = cls._cached_profile
+            else:
+                base_prof = cls._parse_pgn_file(pgn_path, target_name)
+                cls._cached_sig = sig
+                cls._cached_profile = base_prof
+        else:
+            base_prof = PersonalStyleProfile()
+
+        merged = PersonalStyleProfile(
+            name=base_prof.name,
+            player_name=base_prof.player_name,
+            source_games=base_prof.pgn_games or base_prof.source_games,
+            source_moves=base_prof.source_moves,
+            pgn_games=base_prof.pgn_games or base_prof.source_games,
+            db_games=0,
+            aggression=base_prof.aggression,
+            sacrifice_affinity=base_prof.sacrifice_affinity,
+            trade_equal=base_prof.trade_equal,
+            trade_ahead=base_prof.trade_ahead,
+            castling_urgency=base_prof.castling_urgency,
+            flank_pawn_rate=base_prof.flank_pawn_rate,
+            piece_pref=base_prof.piece_pref,
+            complexity_seeking=base_prof.complexity_seeking,
+            attack_tempo_mult=base_prof.attack_tempo_mult,
+            defense_tempo_mult=base_prof.defense_tempo_mult,
+            speed_factor=base_prof.speed_factor,
+            avg_ep_tolerance=base_prof.avg_ep_tolerance,
+            avg_accuracy=base_prof.avg_accuracy,
+            win_rate=base_prof.win_rate,
+            recent_form=0.0,
+            style_mode=style_mode,
+            style_strength=style_strength,
+            pgn_book=dict(base_prof.pgn_book) if base_prof.pgn_book else {},
+            db_book={},
+        )
+
+        # Tron du lieu TU HOC thuc te tu memory.db (neu co) de bot tien hoa sau moi van dau!
+        if db_stats and isinstance(db_stats, dict):
+            db_g = int(db_stats.get("games_learned", 0) or 0)
+            db_m = int(db_stats.get("moves_learned", 0) or 0)
+            total_db_g = int(db_stats.get("total_db_games", db_g) or db_g)
+            merged.db_games = total_db_g
+            merged.win_rate = float(db_stats.get("win_rate", merged.win_rate))
+            merged.recent_form = _clamp(float(db_stats.get("recent_form", 0.0)), -1.0, 1.0)
+            if db_stats.get("db_book"):
+                merged.db_book = dict(db_stats["db_book"])
+            if db_g > 0 and db_m >= 10:
+                pgn_w = min(0.55, merged.pgn_games / max(1.0, merged.pgn_games + db_g)) if merged.pgn_games > 0 else 0.0
+                db_w = min(0.85, (db_g / (db_g + 4.0))) * (1.0 - pgn_w)
+                def _blend(base_v: float, key: str, lo: float, hi: float) -> float:
+                    if key not in db_stats or db_stats[key] is None:
+                        return base_v
+                    return _clamp(base_v * (1.0 - db_w) + float(db_stats[key]) * db_w, lo, hi)
+                merged.aggression = _blend(merged.aggression, "aggression", -0.45, 0.78)
+                merged.sacrifice_affinity = _blend(merged.sacrifice_affinity, "sacrifice_affinity", -0.25, 0.65)
+                merged.trade_equal = _blend(merged.trade_equal, "trade_equal", -0.45, 0.45)
+                merged.trade_ahead = _blend(merged.trade_ahead, "trade_ahead", -0.10, 0.55)
+                merged.castling_urgency = _blend(merged.castling_urgency, "castling_urgency", 0.02, 0.42)
+                merged.flank_pawn_rate = _blend(merged.flank_pawn_rate, "flank_pawn_rate", 0.02, 0.40)
+                merged.piece_pref = _blend(merged.piece_pref, "piece_pref", -0.45, 0.45)
+                merged.complexity_seeking = _blend(merged.complexity_seeking, "complexity_seeking", -0.35, 0.55)
+                merged.attack_tempo_mult = _blend(merged.attack_tempo_mult, "attack_tempo_mult", 0.70, 1.05)
+                merged.defense_tempo_mult = _blend(merged.defense_tempo_mult, "defense_tempo_mult", 1.05, 1.42)
+                merged.avg_accuracy = _blend(merged.avg_accuracy, "avg_accuracy", 58.0, 96.0)
+                merged.source_games = merged.pgn_games + db_g
+                merged.source_moves = merged.source_moves + db_m
+                if merged.pgn_games > 0:
+                    merged.name = f"{base_prof.name} + Tự học ({total_db_g} ván)"
+                else:
+                    merged.name = f"Tự học từ DB ({total_db_g} ván)"
+            elif total_db_g > 0:
+                merged.name = f"Khởi đầu từ DB ({total_db_g} ván)"
+
+        # Ap dung Style Preset ro rang neu nguoi dung chon tinh cach co dinh
+        if style_mode == "attacker":
+            merged.aggression = _clamp(max(merged.aggression, 0.56), 0.45, 0.80)
+            merged.sacrifice_affinity = _clamp(max(merged.sacrifice_affinity, 0.42), 0.30, 0.65)
+            merged.trade_equal = min(merged.trade_equal, -0.32)
+            merged.flank_pawn_rate = max(merged.flank_pawn_rate, 0.24)
+            merged.attack_tempo_mult = min(merged.attack_tempo_mult, 0.76)
+            merged.avg_ep_tolerance = 0.115
+        elif style_mode == "tactician":
+            merged.aggression = _clamp(max(merged.aggression, 0.38), 0.28, 0.65)
+            merged.sacrifice_affinity = _clamp(max(merged.sacrifice_affinity, 0.36), 0.25, 0.60)
+            merged.complexity_seeking = max(merged.complexity_seeking, 0.40)
+            merged.piece_pref = max(merged.piece_pref, 0.22)
+            merged.trade_equal = min(merged.trade_equal, -0.22)
+            merged.avg_ep_tolerance = 0.102
+        elif style_mode == "solid":
+            merged.aggression = _clamp(min(merged.aggression, -0.10), -0.35, 0.05)
+            merged.sacrifice_affinity = _clamp(min(merged.sacrifice_affinity, -0.10), -0.25, 0.05)
+            merged.trade_equal = max(merged.trade_equal, 0.20)
+            merged.trade_ahead = max(merged.trade_ahead, 0.38)
+            merged.piece_pref = min(merged.piece_pref, -0.20)
+            merged.complexity_seeking = min(merged.complexity_seeking, -0.15)
+            merged.attack_tempo_mult = max(merged.attack_tempo_mult, 0.94)
+            merged.avg_ep_tolerance = 0.082
+        elif style_mode == "intuition":
+            merged.avg_ep_tolerance = 0.132
+            merged.complexity_seeking = max(merged.complexity_seeking, 0.26)
+        else:
+            # Tu hoc (auto): ep tolerance thuc te nhu nguoi choi that thay vi 0.058 kieu bot!
+            merged.avg_ep_tolerance = _clamp(0.125 - (merged.avg_accuracy - 75.0) * 0.0018, 0.082, 0.138)
+
+        return merged
 
     @staticmethod
     def _parse_pgn_file(pgn_path: str, target_name: str = "", max_games: int = 250) -> PersonalStyleProfile:
@@ -352,13 +484,19 @@ class PersonalPGNProfiler:
         capture_moves = 0
         sac_candidates = 0
         castle_moves = 0
+        flank_pawn_moves = 0
+        knight_moves = 0
+        bishop_moves = 0
         q_trade_opps = 0
         q_trade_taken = 0
         used_games = 0
+        wins = 0
+        draws = 0
 
         for g in games_raw:
             w_n = str(g.headers.get("White", "") or "").strip().lower()
             b_n = str(g.headers.get("Black", "") or "").strip().lower()
+            res_s = str(g.headers.get("Result", "") or "").strip()
             track_sides = set()
             if t_low:
                 if t_low in w_n:
@@ -371,17 +509,24 @@ class PersonalPGNProfiler:
                 track_sides = {chess.WHITE, chess.BLACK}
 
             used_games += 1
+            if len(track_sides) == 1:
+                sd = next(iter(track_sides))
+                if (sd == chess.WHITE and res_s == "1-0") or (sd == chess.BLACK and res_s == "0-1"):
+                    wins += 1
+                elif res_s == "1/2-1/2":
+                    draws += 1
             b = g.board()
             for ply_i, mv in enumerate(g.mainline_moves()):
                 if mv not in b.legal_moves:
                     break
                 if b.turn in track_sides:
                     total_moves += 1
-                    if ply_i < 20:
+                    if ply_i < 24:
                         fk = b.board_fen() + (" w" if b.turn == chess.WHITE else " b")
                         open_counts.setdefault(fk, Counter())[mv.uci()] += 1
 
                     r1, r2 = chess.square_rank(mv.from_square), chess.square_rank(mv.to_square)
+                    f2 = chess.square_file(mv.to_square)
                     adv = (r2 - r1) if b.turn == chess.WHITE else (r1 - r2)
                     if adv > 0:
                         forward_moves += 1
@@ -391,6 +536,16 @@ class PersonalPGNProfiler:
                         capture_moves += 1
                     if b.is_castling(mv):
                         castle_moves += 1
+
+                    mp_m = b.piece_at(mv.from_square)
+                    vp_m = b.piece_at(mv.to_square)
+                    if mp_m:
+                        if mp_m.piece_type == chess.KNIGHT:
+                            knight_moves += 1
+                        elif mp_m.piece_type == chess.BISHOP:
+                            bishop_moves += 1
+                        elif mp_m.piece_type == chess.PAWN and adv > 0 and f2 in (0, 1, 6, 7) and b.fullmove_number >= 4:
+                            flank_pawn_moves += 1
 
                     # Theo doi ty le doi Hau khi co co hoi doi Hau
                     q_caps = [
@@ -405,8 +560,6 @@ class PersonalPGNProfiler:
                             q_trade_taken += 1
 
                     # Phat hien nuoc thi quan / gambit (di quan gia tri cao vao o bi quan nho hon kiem soat)
-                    mp_m = b.piece_at(mv.from_square)
-                    vp_m = b.piece_at(mv.to_square)
                     if mp_m and mp_m.piece_type != chess.KING:
                         mv_v = PIECE_VALUES.get(mp_m.piece_type, 100)
                         vc_v = PIECE_VALUES.get(vp_m.piece_type, 0) if vp_m else 0
@@ -421,13 +574,18 @@ class PersonalPGNProfiler:
         chk_rate = check_moves / total_moves
         cap_rate = capture_moves / total_moves
         sac_rate = sac_candidates / total_moves
-        q_trade_rate = (q_trade_taken / q_trade_opps) if q_trade_opps >= 3 else 0.42
+        flank_rate = flank_pawn_moves / total_moves
+        minor_tot = max(1, knight_moves + bishop_moves)
+        piece_pref = _clamp((knight_moves - bishop_moves) / minor_tot * 1.4, -0.45, 0.45)
+        q_trade_rate = (q_trade_taken / q_trade_opps) if q_trade_opps >= 3 else 0.40
 
-        aggression = _clamp((fwd_rate - 0.42) * 1.4 + (chk_rate - 0.06) * 2.2 + (cap_rate - 0.18) * 0.7 + 0.14, -0.35, 0.55)
-        sac_aff = _clamp((sac_rate - 0.025) * 4.5 + 0.12, -0.20, 0.45)
-        trade_eq = _clamp((q_trade_rate - 0.48) * 0.85, -0.35, 0.35)
-        atk_tempo = _clamp(0.92 - aggression * 0.25, 0.74, 0.96)
-        def_tempo = _clamp(1.16 + aggression * 0.15, 1.10, 1.35)
+        aggression = _clamp((fwd_rate - 0.41) * 1.8 + (chk_rate - 0.055) * 2.8 + (cap_rate - 0.18) * 0.9 + (flank_rate - 0.08) * 1.4 + 0.16, -0.40, 0.72)
+        sac_aff = _clamp((sac_rate - 0.022) * 5.2 + 0.14, -0.22, 0.58)
+        trade_eq = _clamp((q_trade_rate - 0.48) * 1.15, -0.45, 0.45)
+        complexity_seek = _clamp(-trade_eq * 0.55 + aggression * 0.35 + sac_aff * 0.25, -0.35, 0.55)
+        atk_tempo = _clamp(0.92 - aggression * 0.28, 0.72, 0.98)
+        def_tempo = _clamp(1.16 + aggression * 0.18, 1.08, 1.38)
+        wr = (wins + 0.5 * draws) / max(1, used_games) if t_low else 0.50
 
         pgn_book: dict[str, list[tuple[str, float]]] = {}
         for fk, cnt in open_counts.items():
@@ -441,15 +599,21 @@ class PersonalPGNProfiler:
             player_name=target_name,
             source_games=used_games,
             source_moves=total_moves,
+            pgn_games=used_games,
+            db_games=0,
             aggression=aggression,
             sacrifice_affinity=sac_aff,
             trade_equal=trade_eq,
-            trade_ahead=0.24,
-            castling_urgency=_clamp((castle_moves / max(1, used_games)) * 0.20, 0.08, 0.28),
+            trade_ahead=0.28,
+            castling_urgency=_clamp((castle_moves / max(1, used_games)) * 0.24, 0.05, 0.36),
+            flank_pawn_rate=flank_rate,
+            piece_pref=piece_pref,
+            complexity_seeking=complexity_seek,
             attack_tempo_mult=atk_tempo,
             defense_tempo_mult=def_tempo,
             speed_factor=1.0,
-            avg_ep_tolerance=0.058,
+            avg_ep_tolerance=0.098,
+            win_rate=wr,
             pgn_book=pgn_book,
         )
 
@@ -657,17 +821,24 @@ class HumanDecision:
     mouse_urgency: float = 1.15
     is_attacking_flow: bool = False
     is_blunder_double_take: bool = False
+    plan_label: str = ""
 
 
 class HumanLogicEngine:
     """
-    Personal Chess Mind (v4.0): Maia3-79M + Personal PGN/Style Profile + Evans/Jobava & Najdorf/Benko + HumanTime.
+    Personal Chess Mind (v5.0):
+      - Hoc that tu ca memory.db (van da danh) lan file .pgn (tu dong tron & cap nhat).
+      - Tinh cach ro rang, khong bien mat giua cac van (Auto / Attacker / Tactician / Solid / Intuition).
+      - Đanh nhu nguoi that: Smooth Human Error Curve, Plan Momentum, Mood/Form/Tilt/Fatigue,
+        Anti-Engine-Weirdness, Opening Anti-Spam Balance.
     """
 
-    def __init__(self, seed: int = None, mode_level: str = "personal", **kwargs):
+    def __init__(self, seed: int = None, mode_level: str = "personal", db_stats_provider=None, **kwargs):
         self._rng = random.Random(seed)
         self.mode_level = mode_level
-        self.style_profile = PersonalPGNProfiler.get_profile()
+        self._db_stats_provider = db_stats_provider
+        self._last_db_stats: dict | None = None
+        self.style_profile = self._load_merged_profile(force=False)
         self.persona = self._sample_continuous_persona()
         self._prev_think_s = self._rng.uniform(0.8, 1.5)
         self._prev_my_score = 0.50
@@ -677,41 +848,99 @@ class HumanLogicEngine:
         self._was_in_opening_flow = True
         self._did_out_of_book_pause = False
         self._opp_tempo_ema = 2.8
-        self._confidence = 50.0
-        self._tilt = 0.0
+        self._confidence = 50.0 + self.style_profile.recent_form * 14.0
+        self._tilt = max(0.0, -self.style_profile.recent_form * 18.0)
         self._top1_streak = 0
+        self._recent_ep_losses: list[float] = []
+        self._current_plan_sector = ""   # KINGSIDE | QUEENSIDE | CENTER | DEFENSE | ""
+        self._plan_ttl = 0
+        self._last_moved_pt = 0
         self._total_moves = 0
 
-    def reload_personal_profile(self, force: bool = True) -> PersonalStyleProfile:
-        self.style_profile = PersonalPGNProfiler.get_profile(force_reload=force)
+    def set_db_stats_provider(self, provider):
+        self._db_stats_provider = provider
+        self.reload_personal_profile(force=True)
+
+    def _load_merged_profile(self, force: bool = False) -> PersonalStyleProfile:
+        db_stats = None
+        if callable(self._db_stats_provider):
+            try:
+                db_stats = self._db_stats_provider()
+                self._last_db_stats = db_stats
+            except Exception:
+                db_stats = self._last_db_stats
+        return PersonalPGNProfiler.get_profile(force_reload=force, db_stats=db_stats)
+
+    def reload_personal_profile(self, force: bool = True, refresh_persona: bool = True) -> PersonalStyleProfile:
+        self.style_profile = self._load_merged_profile(force=force)
+        if refresh_persona:
+            self.persona = self._sample_continuous_persona()
         return self.style_profile
 
     def _sample_continuous_persona(self, persona_name: str = None) -> BotPersona:
-        if persona_name:
-            found = [a for a in _PERSONAL_ARCHETYPES if a[0].lower() == persona_name.lower()]
-            arch = found[0] if found else _PERSONAL_ARCHETYPES[0]
+        prof = self.style_profile
+        mode_k = (persona_name or prof.style_mode or "auto").strip().lower()
+        found = [a for a in _PERSONAL_ARCHETYPES if a[0] == mode_k or a[1].lower() == mode_k]
+        if found:
+            arch = found[0]
+        elif mode_k == "auto":
+            # Suy ra tinh cach gan nhat voi DNA DA HOC cua nguoi choi (khong tung xuc xac ngau nhien nua!)
+            if prof.aggression >= 0.42 or prof.sacrifice_affinity >= 0.34:
+                arch = _PERSONAL_ARCHETYPES[0]  # attacker
+            elif prof.complexity_seeking >= 0.28 and prof.piece_pref >= 0.08:
+                arch = _PERSONAL_ARCHETYPES[1]  # tactician
+            elif prof.aggression <= 0.02 and prof.trade_equal >= 0.05:
+                arch = _PERSONAL_ARCHETYPES[2]  # solid
+            elif prof.avg_accuracy < 80.0:
+                arch = _PERSONAL_ARCHETYPES[3]  # intuition
+            else:
+                arch = _PERSONAL_ARCHETYPES[4]  # flow
         else:
-            arch = self._rng.choices(_PERSONAL_ARCHETYPES, weights=[0.35, 0.30, 0.18, 0.17], k=1)[0]
-        name, lbl, b_spd, b_tmp, b_atk, b_sol, b_res = arch
-        spd = _soft_bound(b_spd * self.style_profile.speed_factor * self._rng.lognormvariate(0.0, 0.13), 0.72, 1.35)
+            arch = _PERSONAL_ARCHETYPES[4]
+
+        a_key, name, lbl, b_spd, b_tmp, b_atk, b_sol, b_trd, b_pcp, b_flk, b_cpx, b_res = arch
+        st = prof.style_strength
+        # Phong do (form) tu nhien giua cac van (co chuoi thang/thua tu DB)
+        form_noise = self._rng.gauss(prof.recent_form * 28.0, 38.0)
+        form_elo = _clamp(form_noise, -110.0, 85.0)
+        if form_elo >= 35.0:
+            mood_lbl = "Vào form"
+        elif form_elo <= -45.0:
+            mood_lbl = "Hơi mệt"
+        elif prof.recent_form <= -0.45:
+            mood_lbl = "Cay cú"
+        else:
+            mood_lbl = "Bình tĩnh"
+
+        spd = _soft_bound(b_spd * prof.speed_factor * self._rng.lognormvariate(0.0, 0.11), 0.70, 1.35)
+        # Tron 60% archetype + 40% DNA hoc duoc khi auto, nguoc lai 78% archetype + 22% DNA
+        w_dna = 0.45 if mode_k == "auto" else 0.22
+        w_arc = 1.0 - w_dna
         return BotPersona(
             name=name,
             label_vi=lbl,
+            archetype_key=a_key,
             speed_factor=spd,
-            temp_offset=_clamp(b_tmp + self._rng.gauss(0.0, 0.03), -0.07, 0.12),
-            attack_bias=_clamp(b_atk + self.style_profile.aggression * 0.4 + self._rng.gauss(0.0, 0.03), -0.10, 0.55),
-            solid_bias=_clamp(b_sol + self._rng.gauss(0.0, 0.03), -0.20, 0.20),
-            resign_threshold=_clamp(b_res + self._rng.gauss(0.0, 0.006), 0.015, 0.055),
+            temp_offset=_clamp(b_tmp + self._rng.gauss(0.0, 0.03) + (-0.04 if mood_lbl == "Vào form" else (0.06 if mood_lbl == "Hơi mệt" else 0.0)), -0.08, 0.24),
+            attack_bias=_clamp((b_atk * w_arc + prof.aggression * w_dna) * st + self._rng.gauss(0.0, 0.03), -0.35, 0.90),
+            solid_bias=_clamp((b_sol * w_arc - prof.aggression * 0.35 * w_dna) * st + self._rng.gauss(0.0, 0.03), -0.35, 0.70),
+            trade_bias=_clamp((b_trd * w_arc + prof.trade_equal * w_dna) * st, -0.55, 0.55),
+            piece_pref=_clamp((b_pcp * w_arc + prof.piece_pref * w_dna) * st, -0.55, 0.55),
+            flank_storm_bias=_clamp((b_flk * w_arc + (prof.flank_pawn_rate - 0.10) * 1.8 * w_dna) * st, -0.35, 0.65),
+            complexity_seeking=_clamp((b_cpx * w_arc + prof.complexity_seeking * w_dna) * st, -0.45, 0.70),
+            resign_threshold=_clamp(b_res + self._rng.gauss(0.0, 0.005), 0.015, 0.055),
             peak_move=self._rng.uniform(11.5, 20.5),
             peak_width=self._rng.uniform(11.0, 17.5),
             sigma_s2=self._rng.uniform(0.38, 0.58),
             tank_prob=self._rng.uniform(0.14, 0.30),
-            ar_momentum=self._rng.uniform(0.06, 0.16),
-            fatigue_rate=self._rng.uniform(0.0005, 0.0035),
+            ar_momentum=self._rng.uniform(0.07, 0.17),
+            fatigue_rate=self._rng.uniform(0.0012, 0.0042),
+            form_elo_offset=form_elo,
+            mood_label=mood_lbl,
         )
 
     def reset_for_new_game(self, persona_name: str = None):
-        self.style_profile = PersonalPGNProfiler.get_profile()
+        self.style_profile = self._load_merged_profile(force=False)
         self.persona = self._sample_continuous_persona(persona_name)
         self._prev_think_s = self._rng.uniform(0.75, 1.45)
         self._prev_my_score = 0.50
@@ -721,9 +950,13 @@ class HumanLogicEngine:
         self._was_in_opening_flow = True
         self._did_out_of_book_pause = False
         self._opp_tempo_ema = 2.8
-        self._confidence = 50.0
-        self._tilt = 0.0
+        self._confidence = 50.0 + self.style_profile.recent_form * 14.0
+        self._tilt = max(0.0, -self.style_profile.recent_form * 18.0)
         self._top1_streak = 0
+        self._recent_ep_losses = []
+        self._current_plan_sector = ""
+        self._plan_ttl = 0
+        self._last_moved_pt = 0
         self._total_moves = 0
 
     def register_tactical_shield(self, sym: str, pos_key: str = ""):
@@ -774,6 +1007,34 @@ class HumanLogicEngine:
             extra += self._rng.uniform(0.12, 0.32)
         return extra
 
+    @staticmethod
+    def _classify_move_sector(board: chess.Board, move: chess.Move) -> str:
+        """Phan loai y do / canh ban co cua nuoc di de tao mach ke hoach (Plan Momentum)."""
+        us = board.turn
+        f2 = chess.square_file(move.to_square)
+        r2 = chess.square_rank(move.to_square)
+        ek_sq = board.king(not us)
+        if board.is_check():
+            return "DEFENSE"
+        if ek_sq is not None:
+            ek_f = chess.square_file(ek_sq)
+            if abs(f2 - ek_f) <= 2 and ((us == chess.WHITE and r2 >= 4) or (us == chess.BLACK and r2 <= 3)):
+                return "KINGSIDE" if ek_f >= 4 else "QUEENSIDE"
+        if f2 >= 5:
+            return "KINGSIDE"
+        if f2 <= 2:
+            return "QUEENSIDE"
+        return "CENTER"
+
+    @staticmethod
+    def _plan_label_vi(sector: str) -> str:
+        return {
+            "KINGSIDE": "Đánh cánh Vua",
+            "QUEENSIDE": "Đánh cánh Hậu",
+            "CENTER": "Kiểm soát trung tâm",
+            "DEFENSE": "Củng cố phòng thủ",
+        }.get(sector, "")
+
     def _score_personal_style_delta(
         self,
         board: chess.Board,
@@ -782,68 +1043,149 @@ class HumanLogicEngine:
         my_ev: float,
         ep_loss: float,
         is_sound_sac: bool,
-    ) -> tuple[float, bool, str]:
+    ) -> tuple[float, bool, str, str]:
         """
-        Tinh logit bias gioi han KL ([-0.38, +0.38], kieu DPO/Maia4All) theo PersonalStyleProfile:
-          - Khi ho bao/tan cong: uu tien nhe nuoc tien quan ap sat Vua dich, chieu, nhap thanh som, thi quan vung.
-          - Khi can bang: tranh doi Hau nham chan neu trade_equal < 0; nhung khi dang thang ro (>= +2.0) thi doi quan cho gon!
-        Tra ve (delta_logit, is_attacking_move, style_tag).
+        Tinh logit bias theo ĐÚNG tính cách nhân vật (self.persona) + DNA tự học (self.style_profile)
+        + mach ke hoach (Plan Momentum) + trang thai cam xuc (Confidence/Tilt).
+        Gioi han KL rong hon [-1.15, +1.15] de tinh cach THUC SU doi duoc nuoc di!
+        Tra ve (delta_logit, is_attacking_move, style_tag, sector).
         """
         prof = self.style_profile
+        pers = self.persona
         us, them = board.turn, not board.turn
         mover = board.piece_at(move.from_square)
         victim = board.piece_at(move.to_square)
         if not mover:
-            return 0.0, False, ""
+            return 0.0, False, "", ""
 
         delta = 0.0
         is_atk = False
-        tag = ""
+        tags: list[str] = []
+        sector = self._classify_move_sector(board, move)
 
         f1, r1 = chess.square_file(move.from_square), chess.square_rank(move.from_square)
         f2, r2 = chess.square_file(move.to_square), chess.square_rank(move.to_square)
         adv = (r2 - r1) if us == chess.WHITE else (r1 - r2)
+        in_check = board.is_check()
 
         b_next = board.copy(stack=False)
         b_next.push(move)
 
-        if board.is_castling(move):
-            delta += prof.castling_urgency
-        if b_next.is_check() and ep_loss <= 0.045:
-            delta += 0.14 + 0.18 * max(0.0, prof.aggression)
-            is_atk = True
-        if is_sound_sac:
-            delta += 0.22 + 0.30 * max(0.0, prof.sacrifice_affinity)
-            is_atk = True
-            tag = "Thí quân chủ động"
+        # Cam xuc trong van anh huong truc tiep den phong cach:
+        conf_boost = _clamp((self._confidence - 50.0) / 50.0, -0.5, 1.0)
+        tilt_push = _clamp((self._tilt - 20.0) / 60.0, 0.0, 1.0)
+        eff_atk = pers.attack_bias + 0.14 * conf_boost + 0.18 * tilt_push
+        eff_sol = pers.solid_bias - 0.16 * tilt_push
 
+        # 1. Nhap thanh / An toan Vua (Solid uu tien som; Attacker linh hoat nhap thanh doi ben hoac tan cong ngay)
+        if board.is_castling(move):
+            is_q_castle = (f2 == 2)
+            c_bonus = prof.castling_urgency * (0.8 + 0.7 * max(0.0, eff_sol))
+            if is_q_castle and eff_atk >= 0.35:
+                c_bonus += 0.24
+                tags.append("Nhập thành dài tấn công")
+                is_atk = True
+            delta += c_bonus
+
+        # 2. Chieu Vua / Gay ap luc
+        if b_next.is_check() and ep_loss <= 0.11:
+            delta += 0.18 + 0.34 * max(-0.2, eff_atk)
+            is_atk = True
+            if eff_atk >= 0.42:
+                tags.append("Gây áp lực chiếu")
+
+        # 3. Thi quan chu dong (Sound Sac + gan dung phong cach Attacker/Tactician)
+        if is_sound_sac:
+            sac_b = 0.28 + 0.45 * max(0.0, prof.sacrifice_affinity) + 0.22 * max(0.0, eff_atk)
+            if eff_sol >= 0.30:
+                sac_b *= 0.45
+            delta += sac_b
+            is_atk = True
+            tags.append("Thí quân chủ động")
+
+        # 4. Ap sat vung Vua dich (Ringing / King Hunt)
         ek_sq = b_next.king(them)
-        if ek_sq is not None and mover.piece_type != chess.KING and ep_loss <= 0.05:
+        if ek_sq is not None and mover.piece_type != chess.KING and ep_loss <= 0.11:
             ek_f, ek_r = chess.square_file(ek_sq), chess.square_rank(ek_sq)
             d_before = max(abs(f1 - ek_f), abs(r1 - ek_r))
             d_after = max(abs(f2 - ek_f), abs(r2 - ek_r))
             if d_after <= 2 and d_after < d_before:
-                delta += 0.18 * max(0.0, prof.aggression)
+                delta += 0.24 * max(-0.15, eff_atk)
+                is_atk = True
+                if eff_atk >= 0.40 and not tags:
+                    tags.append("Áp sát Vua")
+            elif d_after <= 3 and d_after < d_before and eff_atk >= 0.35:
+                delta += 0.12 * eff_atk
                 is_atk = True
 
-        if mover.piece_type == chess.PAWN and adv > 0 and f2 in (1, 5, 6, 7) and board.fullmove_number >= 4 and ep_loss <= 0.045:
-            delta += 0.10 * max(0.0, prof.aggression)
-            if (r2 >= 4 and us == chess.WHITE) or (r2 <= 3 and us == chess.BLACK):
+        # 5. Day tot canh (Pawn Storm / Flank Attack)
+        if mover.piece_type == chess.PAWN and adv > 0 and f2 in (0, 1, 6, 7) and board.fullmove_number >= 5 and ep_loss <= 0.10:
+            flank_b = 0.22 * pers.flank_storm_bias + 0.14 * max(0.0, eff_atk)
+            delta += flank_b
+            if flank_b >= 0.14 and ((r2 >= 3 and us == chess.WHITE) or (r2 <= 4 and us == chess.BLACK)):
                 is_atk = True
+                if not tags and pers.flank_storm_bias >= 0.22:
+                    tags.append("Bão tốt cánh")
 
-        # Xu ly doi Hau / doi quan theo trang thai van co
+        # 6. Trung tam & Phat trien quan (Solid uu tien kiem soat an toan)
+        if board.fullmove_number <= 14 and mover.piece_type in (chess.KNIGHT, chess.BISHOP) and adv > 0:
+            if eff_sol > 0.15:
+                delta += 0.16 * eff_sol
+        if mover.piece_type == chess.PAWN and f2 in (3, 4) and r2 in (3, 4) and eff_sol > 0.15 and ep_loss <= 0.08:
+            delta += 0.12 * eff_sol
+
+        # 7. Thien huong dung quan: Ma vs Tuong (Piece Preference!)
+        if mover.piece_type == chess.KNIGHT and not victim:
+            delta += 0.22 * pers.piece_pref
+            if pers.piece_pref >= 0.18 and ((us == chess.WHITE and r2 in (4, 5)) or (us == chess.BLACK and r2 in (2, 3))) and f2 in (2, 3, 4, 5):
+                delta += 0.14 * pers.piece_pref
+                if not tags:
+                    tags.append("Outpost Mã")
+        elif mover.piece_type == chess.BISHOP and not victim:
+            delta += -0.22 * pers.piece_pref
+
+        # 8. Xu ly doi Hau / doi quan (Complexity Seeking vs Solid Simplification!)
         if mover.piece_type == chess.QUEEN and victim and victim.piece_type == chess.QUEEN:
-            if best_sf_ev >= 2.0 and ep_loss <= 0.035:
-                delta += prof.trade_ahead
-            elif -1.2 <= best_sf_ev <= 1.4:
-                delta += prof.trade_equal
-        elif victim and mover.piece_type == victim.piece_type and best_sf_ev >= 2.4 and ep_loss <= 0.035:
-            delta += prof.trade_ahead * 0.65
+            if best_sf_ev >= 1.8 and ep_loss <= 0.07:
+                delta += max(0.18, prof.trade_ahead + 0.18 * max(0.0, eff_sol))
+                if not tags:
+                    tags.append("Đơn giản hóa thắng")
+            elif -1.3 <= best_sf_ev <= 1.3:
+                delta += pers.trade_bias * 1.15 - 0.18 * pers.complexity_seeking
+                if pers.trade_bias <= -0.18 and not tags:
+                    tags.append("Tránh đổi Hậu")
+        elif victim and mover.piece_type == victim.piece_type:
+            if best_sf_ev >= 2.2 and ep_loss <= 0.07:
+                delta += prof.trade_ahead * 0.72
+            elif -1.2 <= best_sf_ev <= 1.2:
+                delta += (pers.trade_bias - 0.12 * pers.complexity_seeking) * 0.55
 
-        if adv < 0 and (not victim) and (not b_next.is_check()) and (not board.is_check()) and prof.aggression > 0.15:
-            delta -= 0.08 * prof.aggression
+        # 9. Lui quan thu dong vs Tien quan chu dong
+        if adv < 0 and (not victim) and (not b_next.is_check()) and (not in_check):
+            if eff_atk > 0.25:
+                delta -= 0.18 * eff_atk
+            elif eff_sol > 0.20:
+                delta += 0.12 * eff_sol
 
-        return _clamp(delta, -0.38, 0.38), is_atk, tag
+        # 10. Mach ke hoach (Plan Momentum): duy tri y do 2-4 nuoc lien tiep nhu nguoi that!
+        if self._plan_ttl > 0 and self._current_plan_sector and (not in_check) and board.fullmove_number >= 7:
+            if sector == self._current_plan_sector:
+                delta += 0.24
+                if not tags:
+                    tags.append(self._plan_label_vi(sector))
+            elif sector == "CENTER" and self._current_plan_sector in ("KINGSIDE", "QUEENSIDE"):
+                delta += 0.06
+            else:
+                delta -= 0.08
+            if mover.piece_type == self._last_moved_pt and mover.piece_type not in (chess.KING, chess.PAWN):
+                delta += 0.08
+
+        # 11. Giu phuc tap / tranh hoa som neu Complexity Seeking > 0
+        if victim and -0.8 <= best_sf_ev <= 0.8 and pers.complexity_seeking >= 0.22:
+            if mover.piece_type != victim.piece_type:
+                delta += 0.06 * pers.complexity_seeking
+
+        return _clamp(delta, -1.15, 1.15), is_atk, (tags[0] if tags else ""), sector
 
     @staticmethod
     def _compute_board_complexity(
@@ -1198,7 +1540,7 @@ class HumanLogicEngine:
         else:
             self._tilt *= 0.85
 
-        emo_lbl = "Tự tin" if self._confidence >= 68 else ("Căng thẳng" if self._tilt >= 45 else "Điềm tĩnh")
+        emo_lbl = "Tự tin" if self._confidence >= 68 else ("Căng thẳng" if self._tilt >= 45 else self.persona.mood_label)
         if len(legal) == 1:
             s, pl, st, dbl, brk, fast_ref, m_urg = self._estimate_cognitive_pacing(
                 board, legal[0], 0.0, 1.0, secs_left, match_total_secs, inc_secs,
@@ -1208,6 +1550,7 @@ class HumanLogicEngine:
                 legal[0], 1.0, 0.0, s, f"{self.persona.label_vi} • {pl}", st,
                 self.persona.label_vi, emotion_label=emo_lbl, delay_breakdown=brk,
                 is_fast_reflex=fast_ref, mouse_urgency=m_urg,
+                plan_label=self._plan_label_vi(self._current_plan_sector),
             )
 
         if not maia_logits:
@@ -1232,23 +1575,31 @@ class HumanLogicEngine:
         legal_map = {m.uci(): m for m in legal}
 
         # 1. Khai cuoc Personal (<= nuoc 10): PGN ca nhan -> Polyglot .bin -> Bo doi Evans/Jobava & Najdorf/Benko
-        #    Tu can bang: chi theo sach ~78% va luon nhan he so win-rate tu memory.db (22% con lai de Maia3 tu bien hoa!)
+        #    Tron bo nho tu hoc (db_book) + CHONG SPAM 1 khai cuoc (can bang e4 vs d4, khong spam 24 vs 2!)
         if board.fullmove_number <= 10 and not opp_blundered and not board.is_check():
             src_entries: list[tuple[str, float]] = []
             src_tag = ""
-            src_adherence = 0.78
+            src_adherence = 0.72 if prof.style_mode == "intuition" else 0.78
             if prof.pgn_book and b_key in prof.pgn_book:
-                src_entries = prof.pgn_book[b_key]
+                src_entries = list(prof.pgn_book[b_key])
                 src_tag = "PGN Cá nhân"
-                src_adherence = 0.84
+                src_adherence = 0.80
             elif (poly_e := lookup_polyglot_book_moves(board)):
-                src_entries = poly_e
+                src_entries = list(poly_e)
                 src_tag = "Sách .bin"
-                src_adherence = 0.85
+                src_adherence = 0.80
             elif b_key in PERSONAL_OPENING_BOOK:
-                src_entries = PERSONAL_OPENING_BOOK[b_key]
+                src_entries = list(PERSONAL_OPENING_BOOK[b_key])
                 src_tag = "Tủ Personal"
-                src_adherence = 0.80 if board.fullmove_number <= 6 else 0.74
+                src_adherence = 0.76 if board.fullmove_number <= 6 else 0.68
+            elif prof.db_book and b_key in prof.db_book:
+                src_entries = [(u, max(1.0, pl)) for u, pl, _wr in prof.db_book[b_key] if pl >= 2]
+                src_tag = "Quen tay DB"
+                src_adherence = 0.66
+
+            # Thong ke tan suat da choi tai the co nay de Chong Spam
+            db_play_map = {u: (float(pl), float(wr)) for u, pl, wr in prof.db_book.get(b_key, [])} if prof.db_book else {}
+            tot_db_plays = sum(v[0] for v in db_play_map.values())
 
             if src_entries and self._rng.random() < src_adherence:
                 valid_bk = []
@@ -1258,10 +1609,19 @@ class HumanLogicEngine:
                         continue
                     if u_b in sf_eval_map:
                         ev_b, mate_b = sf_eval_map[u_b]
-                        if (mate_b is not None and mate_b < 0) or (_expected_points(ev_b, mate_b) < ep_best_sf - 0.085):
+                        if (mate_b is not None and mate_b < 0) or (_expected_points(ev_b, mate_b) < ep_best_sf - 0.115):
                             continue
                     mem_mult = float(opening_weight_fn(b_key, u_b)) if opening_weight_fn else 1.0
-                    valid_bk.append((mv_b, max(0.05, float(w_b) * mem_mult)))
+                    # Anti-Spam diversity: neu 1 nuoc chiem >65% so van va co >= 6 van -> giam nhe de doi gio (tranh dao nguoc qua manh!)
+                    anti_spam = 1.0
+                    if tot_db_plays >= 6 and len(src_entries) >= 2:
+                        u_plays = db_play_map.get(u_b, (0.0, 0.5))[0]
+                        share = u_plays / max(1.0, tot_db_plays)
+                        if share > 0.65:
+                            anti_spam = _clamp(1.0 - (share - 0.60) * 1.15, 0.56, 1.0)
+                        elif share < 0.25:
+                            anti_spam = 1.22
+                    valid_bk.append((mv_b, max(0.05, float(w_b) * mem_mult * anti_spam)))
                 if valid_bk:
                     w_tot = sum(w for _, w in valid_bk) or 1.0
                     chosen_move = self._rng.choices([m for m, _ in valid_bk], weights=[w / w_tot for _, w in valid_bk], k=1)[0]
@@ -1291,42 +1651,85 @@ class HumanLogicEngine:
                         is_fast_reflex=fast_ref,
                         mouse_urgency=m_urg,
                         is_blunder_double_take=is_dbl,
+                        plan_label="",
                     )
 
-        # Soft book set (neu bo qua nhanh o tren, van giu uu tien nhe cho nhanh tu trong logits)
+        # Soft book set (neu bo qua nhanh o tren, van giu uu tien nhe cho nhanh tu + memory.db trong logits)
         rep_entries = PERSONAL_OPENING_BOOK.get(b_key, []) if board.fullmove_number <= 10 else []
         rep_weight_map = {u: float(w) for u, w in rep_entries}
         book_set = set(book_ucis or []) | set(rep_weight_map.keys())
+        db_map_here = {u: (float(pl), float(wr)) for u, pl, wr in prof.db_book.get(b_key, [])} if (prof.db_book and board.fullmove_number <= 12) else {}
 
-        allow_soft_inacc = (
-            (not opp_blundered)
-            and (not board.is_check())
-            and (best_sf_ev > -1.80)
-            and (self._rng.random() < 0.22)
-        )
-        ep_tol = prof.avg_ep_tolerance
-        human_ep_cap = 0.032 if opp_blundered else (min(0.105, ep_tol + 0.038) if allow_soft_inacc else ep_tol)
-        if secs_left < 15.0:
-            human_ep_cap = max(human_ep_cap, 0.095)
+        # Tinh truoc phan phoi Maia tho (p_raw_map) de biet nuoc nao LA NGUOI, nuoc nao LA MAY MOC!
+        raw_pairs = [(m, float(maia_logits[m.uci()])) for m in legal if m.uci() in maia_logits]
+        if not raw_pairs:
+            return None
+        p_raw_all = self._softmax_np(np.asarray([x[1] for x in raw_pairs], dtype=np.float64))
+        p_raw_map = {raw_pairs[i][0].uci(): float(p_raw_all[i]) for i in range(len(raw_pairs))}
+        raw_entropy = float(-np.sum(p_raw_all * np.log(np.clip(p_raw_all, 1e-9, 1.0))))
+        raw_top1_p = float(np.max(p_raw_all))
 
+        # 2. Smooth Human Error Curve (thay the buc tuong cung ep_loss<=0.058 gay 97-100% accuracy kieu bot!)
+        elo_norm = _clamp((elo + self.persona.form_elo_offset - 1200.0) / 1400.0, 0.15, 1.10)
+        fatigue_f = _clamp((board.fullmove_number - 28) * self.persona.fatigue_rate * 4.5, 0.0, 0.45)
+        tilt_f = _clamp(self._tilt / 100.0, 0.0, 0.85)
+        recent_avg_ep = (sum(self._recent_ep_losses) / len(self._recent_ep_losses)) if self._recent_ep_losses else 0.04
+        too_robotic = (len(self._recent_ep_losses) >= 5 and recent_avg_ep < 0.018)
+
+        # Giam sat do kho: neu vi tri don gian / doi thu treo quan / bi chieu -> danh sac hon, it lo dang hon
+        base_ep_tol = prof.avg_ep_tolerance * (1.22 - 0.36 * elo_norm)
+        if opp_blundered:
+            # Van co ~88% co hoi trung phat sac; nhung 12% khong nhan ra het mui may thi sai so nhe hon!
+            human_ep_cap = 0.055 if (self._rng.random() < 0.88) else 0.115
+        elif board.is_check():
+            human_ep_cap = _clamp(base_ep_tol * 0.82, 0.055, 0.110)
+        else:
+            comp_bonus = _clamp((raw_entropy - 1.0) * 0.025, 0.0, 0.045)
+            slip_roll = self._rng.random()
+            # ~10-18% co hoi xuat hien nuoc ?! / ? tu nhien cua con nguoi trong trung/tan cuoc phuc tap
+            slip_p = 0.12 + 0.10 * tilt_f + 0.08 * fatigue_f + (0.08 if too_robotic else 0.0)
+            if slip_roll < slip_p and board.fullmove_number >= 7 and best_sf_ev > -3.5:
+                human_ep_cap = _clamp(base_ep_tol + 0.075 + comp_bonus, 0.125, 0.215)
+            else:
+                human_ep_cap = _clamp(base_ep_tol + comp_bonus + 0.032 * tilt_f + 0.026 * fatigue_f, 0.080, 0.175)
+
+        if secs_left < 20.0:
+            human_ep_cap = max(human_ep_cap, 0.145)
+        if secs_left < 8.0:
+            human_ep_cap = max(human_ep_cap, 0.220)
+
+        allow_soft_inacc = (human_ep_cap >= 0.115)
         moves_list, raw_vec, adj_vec, meta_list = [], [], [], []
+        is_mate_threat = (best_sf_mate is not None and abs(best_sf_mate) <= 3)
 
-        for m in legal:
+        for m, rl in raw_pairs:
             u = m.uci()
-            if u not in maia_logits:
-                continue
-            rl = float(maia_logits[u])
             al = rl
+            p_h = p_raw_map.get(u, 0.0)
 
-            if u in book_set and board.fullmove_number <= 10 and not opp_blundered:
-                al += 0.45 + 0.35 * rep_weight_map.get(u, 0.4)
+            # Uu tien nhe cho sach + du lieu tu hoc memory.db o khai cuoc (ca ngoai nhanh book!)
+            if board.fullmove_number <= 12 and not opp_blundered:
+                if u in book_set:
+                    al += 0.42 + 0.30 * rep_weight_map.get(u, 0.4)
+                if u in db_map_here:
+                    _pl, _wr = db_map_here[u]
+                    if _pl >= 2:
+                        al += _clamp((_wr - 0.50) * 0.90, -0.35, 0.45)
+                if opening_weight_fn and u in book_set:
+                    try:
+                        _mm = float(opening_weight_fn(b_key, u))
+                        al += _clamp((_mm - 1.0) * 0.65, -0.30, 0.35)
+                    except Exception:
+                        pass
 
             is_sf_verified = (not has_sf_map) or (u in sf_eval_map)
             is_primary_sf = has_sf_map and (u in primary_set)
             if u in sf_eval_map:
                 my_ev, my_mate = sf_eval_map[u]
             elif has_sf_map:
-                my_ev = min(worst_sf_ev - 0.25, best_sf_ev - 0.85)
+                # Khong "giet chet" nuoc Maia chi vi nam ngoai Top-5 SF!
+                # Neu Maia rat tin (p_h cao) va khong treo quan -> chi tru nhe do chua chac chan!
+                my_ev = best_sf_ev - _clamp(0.62 - p_h * 0.95, 0.22, 0.72)
                 my_mate = None
             else:
                 my_ev, my_mate = (best_sf_ev, None)
@@ -1339,44 +1742,70 @@ class HumanLogicEngine:
             victim_p = board.piece_at(m.to_square)
             v_val_m = PIECE_VALUES.get(victim_p.piece_type, 100) if victim_p else 0
             is_q_sac_m = bool(mover_p and mover_p.piece_type == chess.QUEEN and v_val_m < 500)
-            sac_cap_m = 0.08 if (best_sf_ev >= 2.5 or is_q_sac_m) else 0.20
+            sac_cap_m = 0.14 if (best_sf_ev >= 2.5 or is_q_sac_m) else 0.28
             is_sound_sac = (
                 has_sf_map
                 and is_sf_verified
                 and is_primary_sf
                 and leaves_h
-                and (my_ev >= 0.0 or (my_mate is not None and my_mate > 0))
+                and (my_ev >= -0.4 or (my_mate is not None and my_mate > 0))
                 and (cp_loss <= sac_cap_m or (my_mate is not None and my_mate > 0))
                 and _is_true_sacrifice(board, m)
             )
 
-            style_delta, is_atk_mv, st_tag = self._score_personal_style_delta(
+            style_delta, is_atk_mv, st_tag, sector = self._score_personal_style_delta(
                 board, m, best_sf_ev, my_ev, ep_loss, is_sound_sac
             )
             al += style_delta
 
+            # Anti-Engine-Weirdness: tru nhe nuoc di kieu may moc ma Maia cuc ky khong thich (p_h < 2.5%)
+            if (
+                has_sf_map
+                and p_h < 0.025
+                and not is_mate_threat
+                and not board.is_check()
+                and not board.is_capture(m)
+                and not board.gives_check(m)
+                and not board.is_castling(m)
+                and (my_mate is None or my_mate <= 0)
+            ):
+                al -= 0.42
+
+            # Smooth EP Penalty (thay vi hard cliff giet sach nuoc di nguoi!)
             if not is_sf_verified:
-                al -= (11.0 if leaves_h else 1.8)
+                if leaves_h:
+                    al -= 9.5
+                else:
+                    al -= (1.15 - min(0.75, p_h * 2.2))
             else:
-                pen_mult = 9.5 if opp_blundered else (3.2 if allow_soft_inacc else 4.8)
+                if opp_blundered:
+                    pen_mult = 6.5
+                elif prof.style_mode == "intuition":
+                    pen_mult = 2.05
+                elif prof.style_mode == "solid":
+                    pen_mult = 3.65
+                else:
+                    pen_mult = 2.65 if allow_soft_inacc else 3.40
                 al -= ep_loss * pen_mult
                 if ep_loss > human_ep_cap and (my_mate is None or my_mate <= 0):
-                    al -= 5.0 + (ep_loss - human_ep_cap) * 18.0
+                    # Giam muot thay vi xoa so hoan toan
+                    al -= 2.25 + (ep_loss - human_ep_cap) * 11.0
 
             if leaves_h and not is_sound_sac:
-                al -= 10.0
+                # Chi cho phep bo sot nuoc treo nho khi cuc ky can gio (<7s), con lai tranh
+                al -= (4.8 if secs_left < 7.0 else 9.5)
 
             if my_mate is not None and my_mate > 0:
-                al += 4.5 / max(1, my_mate)
+                al += 4.2 / max(1, my_mate)
             elif my_mate is not None and my_mate < 0:
-                al -= 10.5
+                al -= 9.8
 
             moves_list.append(m)
             raw_vec.append(rl)
             adj_vec.append(al)
             meta_list.append((
                 is_atk_mv, st_tag, cp_loss, my_ev, my_mate,
-                is_sf_verified, leaves_h, is_sound_sac, ep_loss
+                is_sf_verified, leaves_h, is_sound_sac, ep_loss, sector
             ))
 
         if not moves_list:
@@ -1386,15 +1815,17 @@ class HumanLogicEngine:
         entropy = float(-np.sum(p_raw * np.log(np.clip(p_raw, 1e-9, 1.0))))
         top1_prob = float(np.max(p_raw))
 
+        # Nhiet do co tinh cach, cam xuc, met moi & chong chuoi hoan hao may moc!
+        temp_bump = (0.14 if too_robotic else 0.0) + 0.14 * tilt_f + 0.10 * fatigue_f
         if opp_blundered:
-            eff_temp = 0.56
-            eff_top_p = 0.78
+            eff_temp = _clamp(0.72 + self.persona.temp_offset * 0.45, 0.58, 0.92)
+            eff_top_p = 0.85
         elif board.fullmove_number <= 6:
-            eff_temp = _clamp(0.96 + self.persona.temp_offset * 0.4, 0.85, 1.10)
-            eff_top_p = 0.95
+            eff_temp = _clamp(1.06 + self.persona.temp_offset * 0.65, 0.90, 1.28)
+            eff_top_p = 0.96
         else:
-            eff_temp = _clamp(0.82 + self.persona.temp_offset * 0.5, 0.68, 0.96)
-            eff_top_p = max(top_p, 0.92)
+            eff_temp = _clamp(0.96 + self.persona.temp_offset * 0.80 + temp_bump, 0.78, 1.38)
+            eff_top_p = 0.95
 
         p_adj = self._softmax_np(np.asarray(adj_vec, dtype=np.float64) / eff_temp)
 
@@ -1410,12 +1841,13 @@ class HumanLogicEngine:
         best_has_neg_mate = (meta_list[best_idx][4] is not None and meta_list[best_idx][4] < 0)
 
         if has_sf_map:
+            # Giu luoi an toan chong treo quan/bi chieu het, NHUNG mo rong bien EP cho dung chat nguoi!
             sane_human = [
                 idx for idx in order
                 if idx == best_idx or (
                     (best_has_neg_mate or meta_list[idx][4] is None or meta_list[idx][4] > 0)
-                    and (not meta_list[idx][6] or meta_list[idx][7])
-                    and meta_list[idx][8] <= human_ep_cap
+                    and (not meta_list[idx][6] or meta_list[idx][7] or secs_left < 6.5)
+                    and (meta_list[idx][8] <= human_ep_cap or (not meta_list[idx][5] and p_raw[idx] >= 0.08))
                 )
             ]
             if sane_human:
@@ -1425,7 +1857,7 @@ class HumanLogicEngine:
         nuc_indices, nuc_weights, cum = [], [], 0.0
         for idx in order:
             pr = float(p_adj[idx]) / pool_sum
-            if nuc_indices and pr < 0.015:
+            if nuc_indices and pr < 0.020:
                 break
             nuc_indices.append(int(idx))
             nuc_weights.append(pr)
@@ -1433,13 +1865,14 @@ class HumanLogicEngine:
             if cum >= eff_top_p:
                 break
 
+        # Chống đánh như Stockfish: nếu vừa đi 3+ nước quá chuẩn mà có nước người khác an toàn -> ưu tiên đổi nhịp!
         if (
             (not opp_blundered)
-            and self._top1_streak >= 4
+            and (self._top1_streak >= 3 or too_robotic)
             and len(nuc_indices) >= 2
-            and meta_list[nuc_indices[1]][8] <= 0.065
+            and meta_list[nuc_indices[1]][8] <= max(0.115, human_ep_cap)
             and (not meta_list[nuc_indices[1]][6] or meta_list[nuc_indices[1]][7])
-            and self._rng.random() < 0.62
+            and self._rng.random() < 0.72
         ):
             picked_idx = nuc_indices[1]
         else:
@@ -1448,7 +1881,17 @@ class HumanLogicEngine:
 
         chosen_move = moves_list[picked_idx]
         chosen_prob = float(p_raw[picked_idx])
-        is_atk_ch, st_tag_ch, ch_cp_loss, ch_my_ev, ch_my_mate, _, _, _, _ = meta_list[picked_idx]
+        is_atk_ch, st_tag_ch, ch_cp_loss, ch_my_ev, ch_my_mate, _, _, _, ch_ep_loss, ch_sector = meta_list[picked_idx]
+
+        # Cap nhat Mach Ke Hoach (Plan Momentum) de nuoc tiep theo danh lien mach co y do!
+        if board.fullmove_number >= 6 and not board.is_check():
+            if ch_sector == self._current_plan_sector and self._plan_ttl > 0:
+                self._plan_ttl = max(1, self._plan_ttl - 1)
+            else:
+                self._current_plan_sector = ch_sector
+                self._plan_ttl = self._rng.randint(2, 4)
+            mp_ch = board.piece_at(chosen_move.from_square)
+            self._last_moved_pt = mp_ch.piece_type if mp_ch else 0
 
         alt_hover_move = None
         for idx in nuc_indices:
@@ -1457,8 +1900,12 @@ class HumanLogicEngine:
                 break
 
         self._total_moves += 1
-        self._top1_streak = (self._top1_streak + 1) if (ch_cp_loss <= 0.05) else 0
+        self._top1_streak = (self._top1_streak + 1) if (ch_ep_loss <= 0.015) else 0
+        self._recent_ep_losses.append(float(ch_ep_loss))
+        if len(self._recent_ep_losses) > 8:
+            self._recent_ep_losses.pop(0)
 
+        plan_vi = self._plan_label_vi(self._current_plan_sector) if self._plan_ttl > 0 else ""
         is_bk = (chosen_move.uci() in book_set and board.fullmove_number <= 10)
         think_s, pacing_lbl, stime_lbl, is_dbl, brk, fast_ref, m_urg = self._estimate_cognitive_pacing(
             board, chosen_move, entropy, top1_prob, secs_left, match_total_secs,
@@ -1487,6 +1934,7 @@ class HumanLogicEngine:
             mouse_urgency=m_urg,
             is_attacking_flow=is_atk_ch,
             is_blunder_double_take=is_dbl,
+            plan_label=plan_vi,
         )
 
     @staticmethod

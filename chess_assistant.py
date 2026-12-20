@@ -46,7 +46,7 @@ try:
     import local_upgrade_bridge as _phantom_bridge
 except Exception:
     _phantom_bridge = None
-from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QComboBox, QTabWidget
+from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QComboBox, QTabWidget, QSlider, QFileDialog
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPainterPath
 
@@ -405,9 +405,221 @@ class AdaptiveMemory:
                     "theme_key TEXT PRIMARY KEY, occ_thresh REAL, color_thresh REAL, "
                     "white_ref REAL, black_ref REAL, bg0 TEXT, bg1 TEXT, last_ts REAL)"
                 )
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS learned_games ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
+                    "moves_cnt INTEGER, real_acc REAL, pgn TEXT, style_json TEXT)"
+                )
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS personal_style_state ("
+                    "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                    "games_learned INTEGER DEFAULT 0, moves_learned INTEGER DEFAULT 0, "
+                    "forward_cnt INTEGER DEFAULT 0, check_cnt INTEGER DEFAULT 0, "
+                    "capture_cnt INTEGER DEFAULT 0, sac_cnt INTEGER DEFAULT 0, "
+                    "castle_cnt INTEGER DEFAULT 0, flank_pawn_cnt INTEGER DEFAULT 0, "
+                    "knight_cnt INTEGER DEFAULT 0, bishop_cnt INTEGER DEFAULT 0, "
+                    "q_trade_opps INTEGER DEFAULT 0, q_trade_taken INTEGER DEFAULT 0, "
+                    "sum_acc REAL DEFAULT 0.0, updated_ts REAL DEFAULT 0.0)"
+                )
                 self.conn.commit()
         except Exception:
             self.conn = None
+
+    @staticmethod
+    def _extract_style_counters(board: chess.Board, side_color: chess.Color) -> dict:
+        """Trich xuat chi so phong cach THAT tu 1 van co da choi (cho phe side_color)."""
+        pv_map = {chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330, chess.ROOK: 500, chess.QUEEN: 950, chess.KING: 20000}
+        out = {
+            "moves": 0, "forward": 0, "checks": 0, "captures": 0,
+            "sacs": 0, "castles": 0, "flank_pawns": 0,
+            "knights": 0, "bishops": 0, "q_opps": 0, "q_taken": 0,
+        }
+        try:
+            tmp = board.root()
+            for mv in board.move_stack:
+                if mv not in tmp.legal_moves:
+                    break
+                if tmp.turn == side_color:
+                    out["moves"] += 1
+                    r1, r2 = chess.square_rank(mv.from_square), chess.square_rank(mv.to_square)
+                    f2 = chess.square_file(mv.to_square)
+                    adv = (r2 - r1) if tmp.turn == chess.WHITE else (r1 - r2)
+                    if adv > 0:
+                        out["forward"] += 1
+                    if tmp.gives_check(mv):
+                        out["checks"] += 1
+                    if tmp.is_capture(mv):
+                        out["captures"] += 1
+                    if tmp.is_castling(mv):
+                        out["castles"] += 1
+                    mp = tmp.piece_at(mv.from_square)
+                    vp = tmp.piece_at(mv.to_square)
+                    if mp:
+                        if mp.piece_type == chess.KNIGHT:
+                            out["knights"] += 1
+                        elif mp.piece_type == chess.BISHOP:
+                            out["bishops"] += 1
+                        elif mp.piece_type == chess.PAWN and adv > 0 and f2 in (0, 1, 6, 7) and tmp.fullmove_number >= 4:
+                            out["flank_pawns"] += 1
+                        if mp.piece_type != chess.KING:
+                            mv_v = pv_map.get(mp.piece_type, 100)
+                            vc_v = pv_map.get(vp.piece_type, 0) if vp else 0
+                            if mv_v - vc_v >= 180 and tmp.is_attacked_by(not tmp.turn, mv.to_square):
+                                out["sacs"] += 1
+                    q_caps = [
+                        lm for lm in tmp.legal_moves
+                        if tmp.is_capture(lm)
+                        and (m_p := tmp.piece_at(lm.from_square)) and m_p.piece_type == chess.QUEEN
+                        and (v_p := tmp.piece_at(lm.to_square)) and v_p.piece_type == chess.QUEEN
+                    ]
+                    if q_caps:
+                        out["q_opps"] += 1
+                        if mv in q_caps:
+                            out["q_taken"] += 1
+                tmp.push(mv)
+        except Exception:
+            pass
+        return out
+
+    def get_personal_learning_stats(self) -> dict:
+        """Tong hop toan bo DNA tu hoc + phong do gan day + ban do khai cuoc tu memory.db."""
+        if not self.conn:
+            return {}
+        try:
+            with self._lock:
+                c = self.conn.cursor()
+                total_g = int(c.execute("SELECT COUNT(*) FROM game_history").fetchone()[0] or 0)
+                recent_rows = c.execute(
+                    "SELECT side, result, my_acc FROM game_history ORDER BY id DESC LIMIT 12"
+                ).fetchall()
+                st_row = c.execute(
+                    "SELECT games_learned, moves_learned, forward_cnt, check_cnt, capture_cnt, "
+                    "sac_cnt, castle_cnt, flank_pawn_cnt, knight_cnt, bishop_cnt, "
+                    "q_trade_opps, q_trade_taken, sum_acc FROM personal_style_state WHERE id=1"
+                ).fetchone()
+                op_rows = c.execute(
+                    "SELECT fen_key, move_uci, plays, wins, draws FROM opening_stats "
+                    "ORDER BY plays DESC LIMIT 400"
+                ).fetchall()
+                lg_cnt = int(c.execute("SELECT COUNT(*) FROM learned_games").fetchone()[0] or 0)
+
+            # Tinh win_rate va recent_form [-1..+1] tu 12 van gan nhat
+            wins_r, draws_r, losses_r = 0, 0, 0
+            form_acc = 0.0
+            form_w = 0.0
+            for idx, (sd, rs, _acc) in enumerate(recent_rows):
+                w = 0.85 ** idx
+                is_w = (str(sd).upper() == "WHITE")
+                if (rs == "1-0" and is_w) or (rs == "0-1" and not is_w):
+                    wins_r += 1
+                    form_acc += w * 1.0
+                elif rs == "1/2-1/2":
+                    draws_r += 1
+                else:
+                    losses_r += 1
+                    form_acc -= w * 1.0
+                form_w += w
+            win_rate = (wins_r + 0.5 * draws_r) / max(1, len(recent_rows)) if recent_rows else 0.50
+            recent_form = (form_acc / form_w) if form_w > 0 else 0.0
+
+            db_book: dict[str, list[tuple[str, float, float]]] = {}
+            for fk, u_m, pl, w_c, d_c in op_rows:
+                pl_f = max(1.0, float(pl))
+                wr_i = (float(w_c) + 0.5 * float(d_c)) / pl_f
+                db_book.setdefault(fk, []).append((u_m, pl_f, wr_i))
+
+            out = {
+                "total_db_games": total_g,
+                "saved_pgn_games": lg_cnt,
+                "win_rate": win_rate,
+                "recent_form": max(-1.0, min(1.0, recent_form)),
+                "db_book": db_book,
+                "games_learned": 0,
+                "moves_learned": 0,
+            }
+            if st_row and int(st_row[0] or 0) > 0 and int(st_row[1] or 0) >= 10:
+                g_l, m_l, fwd_c, chk_c, cap_c, sac_c, cas_c, flk_c, kn_c, bi_c, q_opp, q_tak, s_acc = st_row
+                m_f = max(1.0, float(m_l))
+                g_f = max(1.0, float(g_l))
+                fwd_r = fwd_c / m_f
+                chk_r = chk_c / m_f
+                cap_r = cap_c / m_f
+                sac_r = sac_c / m_f
+                flk_r = flk_c / m_f
+                minor_t = max(1.0, float(kn_c + bi_c))
+                piece_pref = max(-0.45, min(0.45, ((kn_c - bi_c) / minor_t) * 1.4))
+                q_rate = (q_tak / q_opp) if q_opp >= 3 else 0.40
+                agg = max(-0.40, min(0.75, (fwd_r - 0.41) * 1.8 + (chk_r - 0.055) * 2.8 + (cap_r - 0.18) * 0.9 + (flk_r - 0.08) * 1.4 + 0.16))
+                sac_a = max(-0.22, min(0.60, (sac_r - 0.022) * 5.2 + 0.14))
+                trd_eq = max(-0.45, min(0.45, (q_rate - 0.48) * 1.15))
+                cpx = max(-0.35, min(0.55, -trd_eq * 0.55 + agg * 0.35 + sac_a * 0.25))
+                avg_acc = max(58.0, min(96.0, float(s_acc) / g_f)) if s_acc > 0 else 84.5
+                out.update({
+                    "games_learned": int(g_l),
+                    "moves_learned": int(m_l),
+                    "aggression": agg,
+                    "sacrifice_affinity": sac_a,
+                    "trade_equal": trd_eq,
+                    "trade_ahead": 0.28,
+                    "castling_urgency": max(0.05, min(0.36, (cas_c / g_f) * 0.24)),
+                    "flank_pawn_rate": flk_r,
+                    "piece_pref": piece_pref,
+                    "complexity_seeking": cpx,
+                    "attack_tempo_mult": max(0.72, min(0.98, 0.92 - agg * 0.28)),
+                    "defense_tempo_mult": max(1.08, min(1.38, 1.16 + agg * 0.18)),
+                    "avg_accuracy": avg_acc,
+                })
+            return out
+        except Exception:
+            return {}
+
+    def record_learned_game(self, board: chess.Board, side: str, result: str, real_acc: float, pgn_text: str):
+        """Luu PGN thuc te + cap nhat bo dem DNA tu hoc sau moi van dau!"""
+        if not self.conn or board is None or len(board.move_stack) < 6:
+            return
+        side_color = chess.BLACK if str(side).upper() == "BLACK" else chess.WHITE
+        cnts = self._extract_style_counters(board, side_color)
+        if cnts["moves"] < 3:
+            return
+        now = time.time()
+        try:
+            with self._lock:
+                c = self.conn.cursor()
+                c.execute(
+                    "INSERT INTO learned_games (ts, side, result, moves_cnt, real_acc, pgn, style_json) VALUES (?,?,?,?,?,?,?)",
+                    (now, str(side).upper(), str(result), len(board.move_stack), float(real_acc), (pgn_text or "")[:6000], json.dumps(cnts))
+                )
+                row = c.execute("SELECT games_learned FROM personal_style_state WHERE id=1").fetchone()
+                if row:
+                    c.execute(
+                        "UPDATE personal_style_state SET "
+                        "games_learned=games_learned+1, moves_learned=moves_learned+?, "
+                        "forward_cnt=forward_cnt+?, check_cnt=check_cnt+?, capture_cnt=capture_cnt+?, "
+                        "sac_cnt=sac_cnt+?, castle_cnt=castle_cnt+?, flank_pawn_cnt=flank_pawn_cnt+?, "
+                        "knight_cnt=knight_cnt+?, bishop_cnt=bishop_cnt+?, "
+                        "q_trade_opps=q_trade_opps+?, q_trade_taken=q_trade_taken+?, "
+                        "sum_acc=sum_acc+?, updated_ts=? WHERE id=1",
+                        (
+                            cnts["moves"], cnts["forward"], cnts["checks"], cnts["captures"],
+                            cnts["sacs"], cnts["castles"], cnts["flank_pawns"],
+                            cnts["knights"], cnts["bishops"], cnts["q_opps"], cnts["q_taken"],
+                            float(real_acc), now,
+                        )
+                    )
+                else:
+                    c.execute(
+                        "INSERT INTO personal_style_state VALUES (1,1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            cnts["moves"], cnts["forward"], cnts["checks"], cnts["captures"],
+                            cnts["sacs"], cnts["castles"], cnts["flank_pawns"],
+                            cnts["knights"], cnts["bishops"], cnts["q_opps"], cnts["q_taken"],
+                            float(real_acc), now,
+                        )
+                    )
+                c.execute("DELETE FROM learned_games WHERE id NOT IN (SELECT id FROM learned_games ORDER BY id DESC LIMIT 150)")
+                self.conn.commit()
+        except Exception:
+            pass
 
     def get_opening_weight_mult(self, fen_key: str, move_uci: str) -> float:
         if not self.conn:
@@ -524,19 +736,29 @@ class AdaptiveMemory:
             else:
                 lines.append("  (Chưa có lịch sử ván hoàn chỉnh)")
             try:
-                prof = PersonalPGNProfiler.get_profile()
+                prof = PersonalPGNProfiler.get_profile(db_stats=self.get_personal_learning_stats())
                 lines.append("-" * 44)
-                lines.append(f"🧬 PERSONAL PROFILE: {prof.name}")
-                lines.append("• Trắng: Evans Gambit (1.e4) / Jobava London (1.d4)")
-                lines.append("• Đen  : Sicilian Najdorf (1.e4) / Benko & Benoni (1.d4)")
+                lines.append(f"🧬 PERSONAL PROFILE (v5.0): {prof.name}")
+                lines.append(f"• Chế độ tính cách : {prof.style_mode.upper()} (độ mạnh {int(prof.style_strength * 100)}%)")
+                lines.append(f"• Nguồn học       : DB {prof.db_games} ván | PGN {prof.pgn_games} ván")
                 if prof.source_games > 0:
-                    lines.append(f"• Đã học PGN: {prof.source_games} ván ({prof.source_moves} nước)")
+                    lines.append(f"• Dữ liệu phong cách: {prof.source_games} ván ({prof.source_moves} nước)")
                 else:
-                    lines.append("• PGN cá nhân: Chưa nạp (đặt personal.pgn cạnh tool để học)")
+                    lines.append("• Gợi ý: Đánh thêm hoặc bấm [📂 Nạp PGN] để học sâu hơn")
                 lines.append(
                     f"• Hổ báo: {prof.aggression:+.2f} | Thí quân: {prof.sacrifice_affinity:+.2f} | "
-                    f"Nhịp công/thủ: {prof.attack_tempo_mult:.2f}x / {prof.defense_tempo_mult:.2f}x"
+                    f"Phức tạp: {prof.complexity_seeking:+.2f}"
                 )
+                lines.append(
+                    f"• Ưa Mã/Tượng: {prof.piece_pref:+.2f} | Đổi Hậu ngang: {prof.trade_equal:+.2f} | "
+                    f"Nhịp công/thủ: {prof.attack_tempo_mult:.2f}x/{prof.defense_tempo_mult:.2f}x"
+                )
+                lines.append(
+                    f"• Form gần đây: {prof.recent_form:+.2f} | Win-rate 12 ván: {prof.win_rate * 100:.0f}% | "
+                    f"EP sai số: {prof.avg_ep_tolerance:.3f}"
+                )
+                lines.append("• Trắng: Evans Gambit (1.e4) / Jobava London (1.d4)")
+                lines.append("• Đen  : Sicilian Najdorf (1.e4) / Benko & Benoni (1.d4)")
             except Exception:
                 pass
             return "\n".join(lines)
@@ -552,6 +774,8 @@ class AdaptiveMemory:
                 c.execute("DELETE FROM opening_stats")
                 c.execute("DELETE FROM game_history")
                 c.execute("DELETE FROM vision_themes")
+                c.execute("DELETE FROM learned_games")
+                c.execute("DELETE FROM personal_style_state")
                 self.conn.commit()
                 c.execute("VACUUM")
         except Exception:
@@ -2698,7 +2922,7 @@ class ChessBrain:
     def __init__(self, saved_path: str = ""):
         self.sf_core = StockfishCore()
         self.maia = MaiaPolicy()
-        self.human_logic = HumanLogicEngine()
+        self.human_logic = HumanLogicEngine(db_stats_provider=ADAPTIVE_MEM.get_personal_learning_stats)
         self.elo_limit = "PERSONAL"
         self._last_opp_sym = ""
         self._last_opp_ep_loss = 0.0
@@ -2943,7 +3167,7 @@ class ChessBrain:
             _sf_primary_ucis = set(_sf_map_h.keys())
             if self.sf_core.engine is not None and secs_left >= 15.0 and not (should_abort and should_abort()):
                 _extra_maia = []
-                for _u_m, _ in sorted(maia_logits.items(), key=lambda x: x[1], reverse=True)[:10]:
+                for _u_m, _ in sorted(maia_logits.items(), key=lambda x: x[1], reverse=True)[:14]:
                     if _u_m not in _sf_map_h:
                         try:
                             _mv_m = chess.Move.from_uci(_u_m)
@@ -2951,10 +3175,10 @@ class ChessBrain:
                                 _extra_maia.append(_mv_m)
                         except Exception:
                             pass
-                    if len(_extra_maia) >= 5:
+                    if len(_extra_maia) >= 7:
                         break
                 if _extra_maia:
-                    _ev_extra = self.sf_core.eval_specific_moves(board, _extra_maia, depth=10, time_limit=0.075, should_abort=should_abort)
+                    _ev_extra = self.sf_core.eval_specific_moves(board, _extra_maia, depth=10, time_limit=0.095, should_abort=should_abort)
                     for _ce in _ev_extra:
                         _sf_map_h[_ce.move.uci()] = (float(_ce.eval_white) * _sign_h, None if _ce.mate is None else int(_ce.mate * _sign_h))
             h_dec = self.human_logic.choose_move(
@@ -2997,8 +3221,14 @@ class ChessBrain:
                 elif h_dec.can_accept_draw:
                     tag_vi = f"{tag_vi} • 🤝 Có thể hòa"
                 _s_tag = getattr(h_dec, "style_tag", "")
+                _p_lbl = getattr(h_dec, "plan_label", "")
+                _e_lbl = getattr(h_dec, "emotion_label", "")
                 if _s_tag:
                     tag_vi = f"{tag_vi} • {_s_tag}"
+                elif _p_lbl:
+                    tag_vi = f"{tag_vi} • {_p_lbl}"
+                if _e_lbl and _e_lbl not in ("Bình tĩnh", "Điềm tĩnh"):
+                    tag_vi = f"{tag_vi} [{_e_lbl}]"
                 HumanMoveSelector.last_move_meta = {"sym": sym, "tag": tag_vi, "color": hex_col}
                 return AnalysisResult(
                     best_move=h_dec.move, alt_move=alt_mv, ponder_move=pm,
@@ -5023,19 +5253,70 @@ class LogDrawerWindow(QWidget):
         )
         vl2.addWidget(self.txt_pgn_view, stretch=1)
 
-        # Tab 3: Bo nho tu hoc (memory.db)
+        # Tab 3: Bo nho tu hoc + Cau hinh Tinh cach Personal v5.0
         tab_mem = QWidget()
         vl3 = QVBoxLayout(tab_mem)
         vl3.setContentsMargins(6, 6, 6, 6)
         vl3.setSpacing(6)
+
+        cfg_p = load_config()
+        pers_row1 = QHBoxLayout()
+        lbl_st = QLabel("Tính cách:")
+        lbl_st.setStyleSheet("color: #7dd3fc; font-weight: 700; font-size: 11px; border: none; background: transparent;")
+        self.cmb_personal_style = QComboBox()
+        self.cmb_personal_style.setStyleSheet(
+            "QComboBox { background: rgba(15,23,42,235); color: #f8fafc; border: 1px solid rgba(56,189,248,0.45); "
+            "border-radius: 7px; padding: 2px 6px; font-size: 11px; font-weight: 700; }"
+        )
+        self._style_keys = ["auto", "attacker", "tactician", "solid", "intuition", "flow"]
+        for _lbl in ("🧬 Tự học (Adaptive)", "⚔️ Sát thủ (Tấn công)", "🎯 Chiến thuật (Gài bẫy)", "🛡️ Điềm tĩnh (Vững)", "🎲 Trực giác (Tự do)", "🌊 Linh hoạt (Tự nhiên)"):
+            self.cmb_personal_style.addItem(_lbl)
+        _cur_st = str(cfg_p.get("personal_style_mode", "auto") or "auto").lower()
+        self.cmb_personal_style.setCurrentIndex(self._style_keys.index(_cur_st) if _cur_st in self._style_keys else 0)
+        self.cmb_personal_style.currentIndexChanged.connect(self._on_personal_cfg_changed)
+        pers_row1.addWidget(lbl_st)
+        pers_row1.addWidget(self.cmb_personal_style, stretch=1)
+        vl3.addLayout(pers_row1)
+
+        pers_row2 = QHBoxLayout()
+        self.lbl_elo_val = QLabel(f"Elo: {int(cfg_p.get('personal_elo', 2050))}")
+        self.lbl_elo_val.setStyleSheet("color: #e2e8f0; font-size: 10px; font-weight: 700; min-width: 58px; border: none; background: transparent;")
+        self.sld_personal_elo = QSlider(Qt.Orientation.Horizontal)
+        self.sld_personal_elo.setRange(1400, 2400)
+        self.sld_personal_elo.setSingleStep(50)
+        self.sld_personal_elo.setValue(max(1400, min(2400, int(cfg_p.get("personal_elo", 2050)))))
+        self.sld_personal_elo.valueChanged.connect(self._on_personal_slider_changed)
+        self.sld_personal_elo.sliderReleased.connect(self._on_personal_cfg_changed)
+
+        _cur_str_pct = int(round(float(cfg_p.get("personal_style_strength", 1.0)) * 100))
+        self.lbl_str_val = QLabel(f"Cá tính: {_cur_str_pct}%")
+        self.lbl_str_val.setStyleSheet("color: #e2e8f0; font-size: 10px; font-weight: 700; min-width: 68px; border: none; background: transparent;")
+        self.sld_personal_str = QSlider(Qt.Orientation.Horizontal)
+        self.sld_personal_str.setRange(30, 150)
+        self.sld_personal_str.setSingleStep(10)
+        self.sld_personal_str.setValue(max(30, min(150, _cur_str_pct)))
+        self.sld_personal_str.valueChanged.connect(self._on_personal_slider_changed)
+        self.sld_personal_str.sliderReleased.connect(self._on_personal_cfg_changed)
+
+        pers_row2.addWidget(self.lbl_elo_val)
+        pers_row2.addWidget(self.sld_personal_elo, stretch=1)
+        pers_row2.addWidget(self.lbl_str_val)
+        pers_row2.addWidget(self.sld_personal_str, stretch=1)
+        vl3.addLayout(pers_row2)
+
         mem_btns = QHBoxLayout()
+        btn_load_pgn = QPushButton("📂 Nạp PGN")
+        btn_load_pgn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_load_pgn.setStyleSheet("QPushButton { background-color: rgba(14,116,144,220); border: 1px solid #38bdf8; color: #f0f9ff; border-radius: 9px; padding: 3px 9px; }")
+        btn_load_pgn.clicked.connect(self._import_pgn_clicked)
         btn_ref_mem = QPushButton("🔄 Làm mới")
         btn_ref_mem.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ref_mem.clicked.connect(self.refresh_memory_tab)
-        btn_clr_mem = QPushButton("🗑 Dọn bộ nhớ")
+        btn_clr_mem = QPushButton("🗑 Dọn DB")
         btn_clr_mem.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clr_mem.setStyleSheet("QPushButton { background-color: rgba(153,27,27,200); border: 1px solid #f87171; color: #fecaca; border-radius: 9px; padding: 3px 9px; }")
         btn_clr_mem.clicked.connect(self._clear_memory_clicked)
+        mem_btns.addWidget(btn_load_pgn)
         mem_btns.addWidget(btn_ref_mem)
         mem_btns.addWidget(btn_clr_mem)
         mem_btns.addStretch()
@@ -5053,7 +5334,47 @@ class LogDrawerWindow(QWidget):
         self.tabs.addTab(tab_mem, "🧠 Tự học")
         self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 2 else None)
         vbox.addWidget(self.tabs, stretch=1)
+        self._on_personal_profile_updated = None
         self.refresh_memory_tab()
+
+    def _on_personal_slider_changed(self):
+        if hasattr(self, "lbl_elo_val") and hasattr(self, "sld_personal_elo"):
+            self.lbl_elo_val.setText(f"Elo: {self.sld_personal_elo.value()}")
+        if hasattr(self, "lbl_str_val") and hasattr(self, "sld_personal_str"):
+            self.lbl_str_val.setText(f"Cá tính: {self.sld_personal_str.value()}%")
+
+    def _on_personal_cfg_changed(self):
+        try:
+            idx = self.cmb_personal_style.currentIndex()
+            st_key = self._style_keys[idx] if 0 <= idx < len(self._style_keys) else "auto"
+            elo_v = int(self.sld_personal_elo.value())
+            str_v = round(self.sld_personal_str.value() / 100.0, 2)
+            save_config({
+                "personal_style_mode": st_key,
+                "personal_elo": elo_v,
+                "personal_style_strength": str_v,
+            })
+            if callable(getattr(self, "_on_personal_profile_updated", None)):
+                self._on_personal_profile_updated()
+            self.refresh_memory_tab()
+            self.append_log_lines([f"[PERSONAL] Đã áp dụng: {st_key.upper()} | Elo {elo_v} | Cá tính {int(str_v * 100)}%"], force=True)
+        except Exception:
+            pass
+
+    def _import_pgn_clicked(self):
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Chọn file PGN cá nhân để bot học phong cách", BASE_DIR, "PGN Files (*.pgn);;All Files (*)"
+            )
+            if not path:
+                return
+            save_config({"personal_pgn_path": path})
+            if callable(getattr(self, "_on_personal_profile_updated", None)):
+                self._on_personal_profile_updated()
+            self.refresh_memory_tab()
+            self.append_log_lines([f"[PERSONAL] ✅ Đã nạp PGN cá nhân: {os.path.basename(path)}"], force=True)
+        except Exception as e:
+            self.append_log_lines([f"[PERSONAL] Lỗi nạp PGN: {e}"], force=True)
 
     def refresh_memory_tab(self):
         if hasattr(self, "txt_memory_view"):
@@ -5061,6 +5382,8 @@ class LogDrawerWindow(QWidget):
 
     def _clear_memory_clicked(self):
         ADAPTIVE_MEM.clear_all()
+        if callable(getattr(self, "_on_personal_profile_updated", None)):
+            self._on_personal_profile_updated()
         self.refresh_memory_tab()
         self.append_log_lines(["[MEMORY] Đã dọn sạch dữ liệu memory.db!"], force=True)
 
@@ -5839,6 +6162,8 @@ class AssistantController:
         self.force_show_override = False
         self.analyzer = StockfishAnalyzer()
         self.analyzer.set_strength(ELO_PRESETS[self.elo_idx])
+        if hasattr(self, "drawer") and self.drawer is not None:
+            self.drawer._on_personal_profile_updated = self._reload_personal_profile_live
 
         self.board_lock = threading.RLock()
         self.board = chess.Board()
@@ -6240,15 +6565,37 @@ class AssistantController:
         ]
         res_code = "1-0" if "1-0" in reason_str else ("0-1" if "0-1" in reason_str else ("1/2-1/2" if "1/2" in reason_str else board.result()))
         my_side_s = "BLACK" if self.flipped else "WHITE"
+        # Tinh do chinh xac THAT bang EP-based accuracy (thay vi dem ky hieu gay 100% ao!)
+        my_ep_accs = []
+        opp_ep_accs = []
+        for ply_i in range(len(board.move_stack)):
+            rec_m = self.move_review_history.get(ply_i + 1)
+            if not rec_m:
+                continue
+            acc_v = rec_m.get("ep_acc")
+            if acc_v is None:
+                continue
+            c_mv = chess.WHITE if (ply_i % 2 == 0) else chess.BLACK
+            if c_mv == my_c:
+                my_ep_accs.append(float(acc_v))
+            else:
+                opp_ep_accs.append(float(acc_v))
         my_good = sum(counts[my_c].get(k, 0) for k in ("!!", "!", "★", "✓", "📖", "👍", "□"))
         my_tot = max(1, sum(counts[my_c].values()))
         opp_good = sum(counts[opp_c].get(k, 0) for k in ("!!", "!", "★", "✓", "📖", "👍", "□"))
         opp_tot = max(1, sum(counts[opp_c].values()))
+        my_acc_real = (sum(my_ep_accs) / len(my_ep_accs)) if my_ep_accs else (my_good * 100.0 / my_tot)
+        opp_acc_real = (sum(opp_ep_accs) / len(opp_ep_accs)) if opp_ep_accs else (opp_good * 100.0 / opp_tot)
         ADAPTIVE_MEM.record_game_summary(
             my_side_s, res_code, len(board.move_stack),
-            (my_good * 100.0 / my_tot), (opp_good * 100.0 / opp_tot),
+            my_acc_real, opp_acc_real,
             list(self.game_opening_log.values()), note=reason_str[:40]
         )
+        ADAPTIVE_MEM.record_learned_game(board, my_side_s, res_code, my_acc_real, pgn_text)
+        try:
+            self.analyzer.human_logic.reload_personal_profile(force=True, refresh_persona=True)
+        except Exception:
+            pass
         self.game_opening_log.clear()
         self.signals.update_ui.emit({
             "best_move": None, "alt_move": None, "ponder_move": None,
@@ -6257,8 +6604,18 @@ class AssistantController:
             "force_log_lines": report,
             "refresh_memory": True,
             "show_log_drawer": True,
-            "status_text": f"🏁 KẾT THÚC ({reason_str}) • Đã lưu vào bộ nhớ Tự học!"
+            "status_text": f"🏁 KẾT THÚC ({reason_str}) • Acc ~{my_acc_real:.1f}% • Đã tự học vào DB!"
         })
+
+    def _reload_personal_profile_live(self):
+        try:
+            prof = self.analyzer.human_logic.reload_personal_profile(force=True, refresh_persona=True)
+            pers = self.analyzer.human_logic.persona
+            self.log("PERSONAL", f"🧬 Cập nhật tính cách: {pers.label_vi} ({pers.mood_label}) • {prof.name}")
+            if self.vision.is_calibrated:
+                self.request_analysis(self.board_snapshot.copy(), force=True)
+        except Exception:
+            pass
 
     def shutdown(self):
         self.running = False
@@ -6657,6 +7014,21 @@ class AssistantController:
                         "eval_score": f_ev,
                     })
 
+            # Danh gia nhanh nuoc vua di cua doi thu TRUOC khi goi analyze() de Double-Take & Tilt phan ung DUNG LUOT!
+            _pre_opp_done = False
+            _pre_opp_tuple = ("", None, "", "", 100.0)
+            if my_turn and b_an.move_stack and (not b_an.is_game_over()):
+                b_prev_pre = b_an.copy()
+                b_prev_pre.pop()
+                prev_info_pre = self._eval_cache.get(b_prev_pre.board_fen())
+                if prev_info_pre is not None and self.analyzer.sf_core.engine is not None and getattr(self, "virtual_secs_left", 180.0) >= 12.0:
+                    cur_q = self.analyzer.sf_core.quick_eval_details(b_an)
+                    if cur_q is not None:
+                        _pre_opp_tuple = HumanMoveSelector.evaluate_opponent_last_move(b_an, prev_info_pre, cur_q[0], cur_q[3])
+                        if hasattr(self.analyzer, "set_last_opp_review"):
+                            self.analyzer.set_last_opp_review(_pre_opp_tuple[2], _pre_opp_tuple[4])
+                        _pre_opp_done = True
+
             res = self.analyzer.analyze(
                 b_an, human_mode=(self.human_mode if my_turn else 0),
                 secs_left=getattr(self, "virtual_secs_left", 180.0),
@@ -6701,12 +7073,20 @@ class AssistantController:
                 )
                 if hasattr(self.analyzer, "set_last_opp_review"):
                     self.analyzer.set_last_opp_review(opp_sym, opp_acc)
-                self.move_review_history[len(b_an.move_stack)] = {"sym": opp_sym, "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt"}
+                self.move_review_history[len(b_an.move_stack)] = {
+                    "sym": opp_sym,
+                    "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt",
+                    "ep_acc": float(opp_acc),
+                }
             elif b_an.move_stack:
                 opp_tag = f"[Vừa đi: {b_an.peek().uci()}] "
 
             if my_turn and bm:
-                self.move_review_history[len(b_an.move_stack) + 1] = {"sym": m_sym, "tag": m_tag}
+                _s_my = 1.0 if b_an.turn == chess.WHITE else -1.0
+                _ep_b = HumanMoveSelector.expected_points(true_white_ev * _s_my, None if res.true_best_mate is None else res.true_best_mate * _s_my)
+                _ep_c = HumanMoveSelector.expected_points(ev1 * _s_my, None if mate_in is None else mate_in * _s_my)
+                _my_ep_acc = HumanMoveSelector.compute_move_accuracy(_ep_b, _ep_c)
+                self.move_review_history[len(b_an.move_stack) + 1] = {"sym": m_sym, "tag": m_tag, "ep_acc": float(_my_ep_acc)}
 
             last_s = f"{pref + ' ' if pref else ''}{opp_tag}"
             if b_an.is_game_over() or not bm:
