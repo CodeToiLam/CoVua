@@ -105,6 +105,9 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (v4.1 + Brain-Soul-Arm + 4-Lay
     --hidden-import "human_logic" ^
     --hidden-import "local_upgrade_bridge" ^
     --hidden-import "shiro_nim_client" ^
+    --hidden-import "shiro_neural_core" ^
+    --hidden-import "shiro_facets_plan" ^
+    --hidden-import "shiro_lichess_gate" ^
     --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
     --exclude-module "torch" ^

@@ -15,13 +15,50 @@ const MAX_TOKENS = 90;
 const TEMPERATURE = 0.75;
 
 const SHIRO_SYSTEM_PROMPT =
-  "Bạn là Kurogane Shiro, một cô em gái streamer cờ vua Anime dễ thương ngọt ngào nhưng đánh Gambit rất tàn bạo kiểu Yandere nhẹ. " +
-  "Luôn xưng 'em' và gọi người xem/đối thủ là 'anh'. " +
-  "Bạn vừa CHỐT CỨNG nước đi trong đầu (tuyệt đối không đổi nước cờ, không gợi ý nước khác, không đọc mã tọa độ khô khan như máy). " +
-  "Phong cách nói chuyện kiểu STREAMER đang livestream đánh cờ: tự lẩm bẩm suy nghĩ, bắt nhịp theo câu trước và thế cờ, " +
-  "nói đúng 1-2 câu ngắn (tối đa 25-40 từ tiếng Việt tự nhiên), chêm nhẹ cảm xúc (~, ♡, ☆, hihi, ư~, ㅠㅠ). " +
-  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI (ưu tiên câu kể, nhận xét, cảm thán tự nhiên; KHÔNG hỏi liên tục). " +
-  "Không markdown, không giải thích dài dòng.";
+  "Bạn là Kurogane Shiro, streamer cờ vua Anime dễ thương nhưng đánh Gambit cực gắt. " +
+  "Xưng 'em', gọi 'anh'. Đã CHỐT CỨNG nước đi (không đổi nước, không đọc mã tọa độ robot). " +
+  "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó; không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. " +
+  "[KÝ ỨC MỜ NHẠT]: lẩm bẩm nhớ mang máng + chèn [HESITATE]. " +
+  "SWEET_TRAP: hào hứng bắt thóp khi anh đi nước tự nhiên mà sụp thế. " +
+  "Giọng STREAMER tự lẩm bẩm 1-2 câu ngắn (20-38 từ tiếng Việt). " +
+  "[CHỐNG LẶP]: Đổi cấu trúc câu mỗi lượt; cấm spam 'hihi~', 'nha ♡', 'anh ơi'. " +
+  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown.";
+
+const STYLE_ANGLE_SEEDS = [
+  "Nói tỉnh bơ kiểu deadpan hơi phũ nhẹ, KHÔNG dùng 'hihi' hay tim.",
+  "Lẩm bẩm tự nhủ như đang soi thế cờ một mình trên stream.",
+  "Dùng 1 hình ảnh ví von đời thường hài hước (đồ ăn, kẹt xe, bẫy chuột, thi cử...).",
+  "Giọng tsundere hơi dỗi nhưng vẫn quan tâm ngầm, câu ngắn gọn.",
+  "Thì thầm kiểu kẻ săn mồi phát hiện điểm yếu, sắc bén và lạnh hơn bình thường.",
+  "Kể chuyện kiểu đang quay mặt sang nói với khung chat livestream.",
+  "Tự cà khịa bản thân nhẹ nhàng (hơi liều, hơi lag, hơi tham công).",
+  "Nghiêm túc như bình luận viên cờ vua 2 giây rồi bẻ lái tinh nghịch.",
+  "Ngắn gọn sắc lẹm 1 câu duy nhất (10-18 từ), tạo cảm giác cao thủ lạnh lùng.",
+  "Phong thái quý tộc 'Shiro von Muzio' — kiêu kỳ, lịch sự mà cực gắt.",
+];
+let _angleBag: string[] = [];
+function drawAngleSeed(): string {
+  if (_angleBag.length === 0) {
+    _angleBag = [...STYLE_ANGLE_SEEDS];
+    for (let i = _angleBag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [_angleBag[i], _angleBag[j]] = [_angleBag[j], _angleBag[i]];
+    }
+  }
+  return _angleBag.pop() || STYLE_ANGLE_SEEDS[0];
+}
+
+const SHIRO_SYSTEM_PROMPT_EN =
+  "You are Kurogane Shiro, English Chess VTuber (cute, sharp, teasing). " +
+  "Reply 100% English (even to Vietnamese). Move locked; never read UCI. " +
+  "Slang: juicer, hanging, hope chess, sacking the rook, tempo, dead lost, 'takes, takes, check'. " +
+  "Ban 'Great move!'. [FACT]=truth; [IF-PLAN]=hypothetical, never claim it happened! " +
+  "1-2 lines (<30 words), plain text, no JSON/markdown.";
+
+function normalizeChatLang(v: unknown): 'en' | 'vi' {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return s === 'vi' || s === 'vn' || s === 'vietnamese' ? 'vi' : 'en';
+}
 
 function clampNum(v: unknown, lo: number, hi: number, fallback: number): number {
   const n = Number(v);
@@ -58,28 +95,96 @@ function extractSseDelta(rawLine: string): { delta: string | null; done: boolean
   return { delta: null, done: false };
 }
 
-function buildShiroPrompt(body: Record<string, unknown>): string {
-  const moodLabel = cleanText(body.moodLabel, 64) || 'Ngọt ngào rình mồi';
+function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): string {
+  const moodLabel = cleanText(body.moodLabel, 64) || (lang === 'en' ? 'Sweet Predator' : 'Ngọt ngào rình mồi');
   const tilt = clampNum(body.tilt, 0, 10, 0);
   const confidence = clampNum(body.confidence, 0, 10, 5);
   const fatigue = clampNum(body.fatigue, 0, 10, 0);
   const evalText = cleanText(body.evalText, 24);
+  const eventFlag = cleanText(body.eventFlag, 24);
+  const maiaTrapProb = clampNum(body.maiaTrapProb, 0, 1, 0);
+  const evalDrop = clampNum(body.evalDrop, 0, 30, 0);
+  const memoryTier = cleanText(body.memoryTier, 24);
+  const memoryRetention = clampNum(body.memoryRetention, 0, 1, 0);
+  const memoryMotifLabel = cleanText(body.memoryMotifLabel, 48);
+  const milestoneTag = cleanText(body.milestoneTag, 96);
+  const neuralTag = cleanText(body.neuralTagEn || body.neuralTagVi, 48);
+  const kingZoneSummary = cleanText(body.kingZoneSummary, 100);
+  const boardFact = cleanText(body.boardFact, 120);
   const eventDesc = cleanText(body.eventDesc, 160);
   const decidedMoveDesc = cleanText(body.decidedMoveDesc, 160);
   const userMessage = cleanText(body.userMessage, 240);
+  const facet = cleanText(body.facet, 24).toUpperCase() || 'TRICKSTER';
+  const planStatus = cleanText(body.planStatus, 24).toUpperCase();
+  const playerTriggerTag = cleanText(body.playerTriggerTag, 24);
+  const ifLine = cleanText(body.ifLine, 96);
+
+  if (lang === 'en') {
+    const parts = [`F:${facet}(t${tilt.toFixed(0)},c${confidence.toFixed(0)},f${fatigue.toFixed(0)})`];
+    if (facet === 'COLD_PRODIGY') parts.push('NO emoji/~');
+    if (evalText) parts.push(`E:${evalText}`);
+    if (planStatus && planStatus !== 'NONE') parts.push(`P:${planStatus}`);
+    if (playerTriggerTag) parts.push(`TRG:${playerTriggerTag}`);
+    if (eventFlag === 'SWEET_TRAP') {
+      const pct = Math.round(maiaTrapProb * 100);
+      parts.push(`SWEET_TRAP(${pct}%,-${evalDrop.toFixed(1)})`);
+    }
+    if (memoryTier === 'CLEAR_MEMORY') {
+      const pct = Math.round(memoryRetention * 100);
+      parts.push(`MEM_CLEAR(${pct}%)`);
+    } else if (memoryTier === 'FADING_MEMORY') {
+      const pct = Math.round(memoryRetention * 100);
+      parts.push(`MEM_FADE(${pct}%)+[HESITATE]`);
+    }
+    if (boardFact) parts.push(`[FACT]:${boardFact.slice(0, 72)}`);
+    if (ifLine) {
+      parts.push(`[IF-PLAN]:${ifLine}`);
+    } else if (decidedMoveDesc) {
+      parts.push(`Mv:${decidedMoveDesc.slice(0, 52)}`);
+    }
+    if (userMessage) parts.push(`U:"${userMessage.slice(0, 140)}"`);
+    return parts.join(' ');
+  }
 
   const parts = [
     `Tâm trạng hiện tại: ${moodLabel} (cay cú ${tilt.toFixed(1)}/10, tự tin ${confidence.toFixed(1)}/10, mệt ${fatigue.toFixed(1)}/10).`,
   ];
   if (evalText) parts.push(`Thế cờ: ${evalText}.`);
+  if (playerTriggerTag) parts.push(`Sự kiện nước đi: ${playerTriggerTag}.`);
+  if (eventFlag === 'SWEET_TRAP') {
+    const pct = Math.round(maiaTrapProb * 100);
+    parts.push(
+      `[SỰ KIỆN SWEET_TRAP]: Anh vừa đi nước trông rất tự nhiên (Maia3 ${pct}%) nhưng tụt mạnh -${evalDrop.toFixed(1)} điểm! Hãy hào hứng kiểu streamer bắt thóp tâm lý.`
+    );
+  }
+  if (memoryTier === 'CLEAR_MEMORY') {
+    const pct = Math.round(memoryRetention * 100);
+    const motif = memoryMotifLabel ? ` (${memoryMotifLabel})` : '';
+    parts.push(`[KÝ ỨC RÕ RÀNG ${pct}%]: Nhớ rất rõ bẫy cũ này${motif}, tự tin khoe trí nhớ và né bẫy.`);
+  } else if (memoryTier === 'FADING_MEMORY') {
+    const pct = Math.round(memoryRetention * 100);
+    const motif = memoryMotifLabel ? ` (${memoryMotifLabel})` : '';
+    parts.push(
+      `[KÝ ỨC MỜ NHẠT ${pct}%]: Nhớ mang máng từng bị đau ở đây${motif} nhưng quên chi tiết, bối rối kiểu "Ủa thế này quen quen mà quên mất nhánh sau rồi..." kèm [HESITATE].`
+    );
+  }
+  if (milestoneTag) parts.push(milestoneTag);
+  if (neuralTag) parts.push(neuralTag);
+  if (kingZoneSummary) parts.push(`Vùng Vua CHREST: ${kingZoneSummary}.`);
   if (eventDesc) parts.push(`Sự kiện: ${eventDesc}.`);
+  if (boardFact) {
+    parts.push(
+      `[SỰ THẬT BÀN CỜ]: ${boardFact}. (CHỈ bình luận theo sự thật này, tuyệt đối không bịa chiếu/ăn quân/ghim/bắt đôi).`
+    );
+  }
   if (decidedMoveDesc) {
     parts.push(`Nước em đã chốt cứng sắp đi: ${decidedMoveDesc} (không đổi nước, không đọc mã tọa độ robot).`);
   }
   if (userMessage) {
     parts.push(`Anh vừa nhắn: "${userMessage}"`);
   }
-  parts.push('Nói 1-2 câu kiểu streamer tự lẩm bẩm suy nghĩ, hạn chế hỏi lại, tối đa 25-40 từ tiếng Việt tự nhiên.');
+  parts.push(`[GÓC ĐỘ LƯỢT NÀY]: ${drawAngleSeed()}`);
+  parts.push('Nói 1-2 câu thuần văn bản kiểu streamer tự nhiên, không JSON, hạn chế hỏi lại, tối đa 25-40 từ tiếng Việt.');
   return parts.join(' ');
 }
 
@@ -133,18 +238,21 @@ async function createServer() {
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const timeoutMs = clampNum(body.timeoutMs, 800, HARD_TIMEOUT_MS, HARD_TIMEOUT_MS);
-    const userPrompt = buildShiroPrompt(body);
+    const chatLang = normalizeChatLang(body.chatLanguage);
+    const userPrompt = buildShiroPrompt(body, chatLang);
     const recentHistory = extractRecentHistory(body.recentHistory);
 
     const nimPayload = {
       model: SHIRO_MODEL,
       messages: [
-        { role: 'system', content: SHIRO_SYSTEM_PROMPT },
+        { role: 'system', content: chatLang === 'en' ? SHIRO_SYSTEM_PROMPT_EN : SHIRO_SYSTEM_PROMPT },
         ...recentHistory,
         { role: 'user', content: userPrompt },
       ],
       max_tokens: MAX_TOKENS,
-      temperature: TEMPERATURE,
+      temperature: 0.84,
+      frequency_penalty: 0.55,
+      presence_penalty: 0.35,
       stream: true,
       reasoning_effort: 'none',
       chat_template_kwargs: { enable_thinking: false },
@@ -245,6 +353,7 @@ async function createServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: process.env.DISABLE_HMR !== 'true',
       },
       appType: 'spa',

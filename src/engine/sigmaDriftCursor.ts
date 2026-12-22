@@ -44,6 +44,54 @@ export interface BallisticPathOptions {
   isDrag?: boolean;
   allowOvershoot?: boolean;
   durationMs?: number;
+  muscleMemory?: {
+    hitCount: number;
+    stability: number;
+    retention: number;
+  };
+}
+
+export interface MuscleMemoryCursorProfile {
+  tier: 'NONE' | 'LEARNING' | 'MASTERED';
+  urgencyMult: number;
+  pullbackPauseMs: number;
+  hesitatePullback: boolean;
+  cursorStyle: 'normal' | 'memory_double_take' | 'muscle_memory_snap';
+}
+
+export function computeMuscleMemoryCursorProfile(
+  hitCount: number,
+  stability: number,
+  retention: number
+): MuscleMemoryCursorProfile {
+  const hits = Math.max(0, Number(hitCount) || 0);
+  const stab = Math.max(0, Number(stability) || 0);
+  const ret = clamp(Number(retention) || 0, 0, 1);
+  if (hits >= 3 && stab >= 10.0 && ret >= 0.45) {
+    return {
+      tier: 'MASTERED',
+      urgencyMult: 1.42,
+      pullbackPauseMs: 0,
+      hesitatePullback: false,
+      cursorStyle: 'muscle_memory_snap',
+    };
+  }
+  if (ret >= 0.2) {
+    return {
+      tier: 'LEARNING',
+      urgencyMult: 0.86,
+      pullbackPauseMs: 850,
+      hesitatePullback: true,
+      cursorStyle: 'memory_double_take',
+    };
+  }
+  return {
+    tier: 'NONE',
+    urgencyMult: 1.0,
+    pullbackPauseMs: 0,
+    hesitatePullback: false,
+    cursorStyle: 'normal',
+  };
 }
 
 export interface BallisticPathResult {
@@ -101,7 +149,14 @@ export function generateBallisticInertiaPath(
     };
   }
 
-  const urgency = options.urgency ?? 1.15;
+  const mmProf = options.muscleMemory
+    ? computeMuscleMemoryCursorProfile(
+        options.muscleMemory.hitCount,
+        options.muscleMemory.stability,
+        options.muscleMemory.retention
+      )
+    : null;
+  const urgency = clamp((options.urgency ?? 1.15) * (mmProf ? mmProf.urgencyMult : 1.0), 0.72, 1.85);
   const isDrag = options.isDrag ?? false;
   const durationMs = options.durationMs ?? estimateFittsDurationMs(dist, urgency, isDrag, rng);
   const durSec = clamp(durationMs / 1000, 0.06, 0.45);

@@ -27,12 +27,19 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import numpy as np
 import chess
 import chess.pgn
 import chess.polyglot
+
+try:
+    from shiro_neural_core import ShiroNeuralCore, build_sensory_vector
+except Exception:
+    ShiroNeuralCore = None
+    build_sensory_vector = None
 
 
 PIECE_VALUES = {
@@ -939,6 +946,8 @@ class ArmCommand:
     mouse_urgency: float = 1.15
     is_memory_avoid: bool = False
     is_post_blunder_shock: bool = False
+    cursor_velocity_mult: float = 1.0
+    cursor_tremor_mult: float = 1.0
 
     def to_dict(self) -> dict:
         return {
@@ -952,6 +961,8 @@ class ArmCommand:
             "mouse_urgency": round(float(self.mouse_urgency), 3),
             "is_memory_avoid": bool(self.is_memory_avoid),
             "is_post_blunder_shock": bool(self.is_post_blunder_shock),
+            "cursor_velocity_mult": round(float(self.cursor_velocity_mult), 3),
+            "cursor_tremor_mult": round(float(self.cursor_tremor_mult), 3),
         }
 
 
@@ -987,6 +998,21 @@ class HumanDecision:
     memory_motif_tag: str = ""
     arm_command: dict | None = None
     offer_draw: bool = False
+    # v4.2 Unified Cognitive Loop fields
+    milestone_tag: str = ""
+    muscle_memory_tier: str = "NONE"
+    exploit_bias_applied: float = 0.0
+    exploit_motif: str = ""
+    # v4.3 Safe Flavor + Bounded Tempo Agency fields
+    flavor_label_vi: str = ""
+    tempo_label_vi: str = ""
+    tempo_multiplier: float = 1.0
+    # v4.4 Hybrid Liquid-Spiking 24-Neuron Micro-Circuit fields
+    neural_tag_vi: str = ""
+    neural_yandere_spike: bool = False
+    neural_yandere_refractory: bool = False
+    cursor_velocity_mult: float = 1.0
+    cursor_tremor_mult: float = 1.0
 
     def to_arm_command(self) -> ArmCommand:
         pause_s = 0.0
@@ -1003,6 +1029,8 @@ class HumanDecision:
             mouse_urgency=self.mouse_urgency,
             is_memory_avoid=self.is_memory_avoid,
             is_post_blunder_shock=self.is_post_blunder_shock,
+            cursor_velocity_mult=self.cursor_velocity_mult,
+            cursor_tremor_mult=self.cursor_tremor_mult,
         )
 
 
@@ -1024,6 +1052,8 @@ class HumanLogicEngine:
         phase_feedback_provider=None,
         mood_provider=None,
         mood_saver=None,
+        opponent_weakness_provider=None,
+        gambit_weight_provider=None,
         **kwargs,
     ):
         self._rng = random.Random(seed)
@@ -1033,10 +1063,17 @@ class HumanLogicEngine:
         self._phase_feedback_provider = phase_feedback_provider
         self._mood_provider = mood_provider
         self._mood_saver = mood_saver
+        self._opponent_weakness_provider = opponent_weakness_provider
+        self._gambit_weight_provider = gambit_weight_provider
         self._last_db_stats: dict | None = None
         self.style_profile = self._load_merged_profile(force=False)
         self.persona = self._sample_continuous_persona()
         self.soul = SoulEngine(seed=seed)
+        self.neural = ShiroNeuralCore() if ShiroNeuralCore is not None else None
+        self._neural_reward_pulse = 0.0
+        self._neural_provoke_pulse = 0.0
+        self._neural_last_turn_ts = time.time()
+        self._last_neural_readout: dict | None = None
         self._load_soul_state()
         self._prev_think_s = self._rng.uniform(0.8, 1.5)
         self._prev_my_score = 0.50
@@ -1076,7 +1113,15 @@ class HumanLogicEngine:
             except Exception:
                 pass
 
-    def set_memory_bridges(self, mistake_provider=None, phase_feedback_provider=None, mood_provider=None, mood_saver=None):
+    def set_memory_bridges(
+        self,
+        mistake_provider=None,
+        phase_feedback_provider=None,
+        mood_provider=None,
+        mood_saver=None,
+        opponent_weakness_provider=None,
+        gambit_weight_provider=None,
+    ):
         if mistake_provider is not None:
             self._mistake_provider = mistake_provider
         if phase_feedback_provider is not None:
@@ -1086,6 +1131,10 @@ class HumanLogicEngine:
             self._load_soul_state()
         if mood_saver is not None:
             self._mood_saver = mood_saver
+        if opponent_weakness_provider is not None:
+            self._opponent_weakness_provider = opponent_weakness_provider
+        if gambit_weight_provider is not None:
+            self._gambit_weight_provider = gambit_weight_provider
 
     def notify_bot_move_eval(self, ep_loss: float):
         """Bao cho Soul biet nuoc vua di cua bot co bi ho/blunder hay khong de kich hoat Post-Blunder Shock."""
@@ -1097,28 +1146,55 @@ class HumanLogicEngine:
             self.soul.confidence = _clamp(self.soul.confidence - 1.5, 0.0, 10.0)
             self._save_soul_state()
 
-    def notify_game_finished(self, result_outcome: str, game_accuracy: float = 84.0):
-        """Cap nhat quan tinh tam ly xuyen van sau khi ket thuc 1 van dau."""
+    def notify_game_finished(self, result_outcome: str, game_accuracy: float = 84.0, game_id: int = None):
+        """Cap nhat quan tinh tam ly xuyen van + Oja's rule sau khi ket thuc 1 van dau."""
         self.soul.on_game_finished(result_outcome, game_accuracy)
+        if self.neural is not None:
+            out_l = str(result_outcome or "").strip().lower()
+            r_mod = 1.0 if out_l == "win" else (-0.7 if out_l == "loss" else 0.2)
+            self.neural.apply_oja_plasticity(r_mod)
+            self._last_neural_readout = self.neural.get_readout()
         self._current_game_id += 1
         self._save_soul_state()
+
+    def reset_neural_core(self) -> dict:
+        if self.neural is None:
+            return {}
+        self.neural.reset_factory()
+        self._neural_reward_pulse = 0.0
+        self._neural_provoke_pulse = 0.0
+        self._last_neural_readout = self.neural.get_readout()
+        return self._last_neural_readout
 
     def handle_player_reaction(self, action: str, eval_white: float = 0.0, my_color: chess.Color = chess.WHITE, move_num: int = 12, secs_left: float = 180.0) -> dict:
         """Xu ly 3 nut tuong tac nhanh Cute Anime: 'pat' | 'tease' | 'offer_draw' (giu compat 'hurry')."""
         act = (action or "").strip().lower()
         if act == "pat":
             text, typing_s = self.soul.on_player_pat(secs_left=secs_left)
+            self._neural_reward_pulse = max(self._neural_reward_pulse, 1.0)
+            if self.neural is not None:
+                self._last_neural_readout = self.neural.step(
+                    build_sensory_vector(secs_left=secs_left, reward_pulse=1.0), dt_seconds=1.2
+                )
+                self.neural.apply_oja_plasticity(0.6)
             self._tilt = _clamp(self.soul.tilt * 10.0, 0.0, 100.0)
             self._confidence = _clamp(self.soul.confidence * 10.0, 0.0, 100.0)
             self._save_soul_state()
             return {"action": "pat", "accepted": False, "autopilot": self.soul.confidence >= 8.0, "bark_text": text, "typing_s": typing_s, "mood": self.soul.to_dict()}
         if act == "tease":
             text, typing_s = self.soul.on_player_tease(is_after_bot_blunder=self._last_bot_blundered, secs_left=secs_left)
+            self._neural_provoke_pulse = max(self._neural_provoke_pulse, 1.0)
+            if self.neural is not None:
+                self._last_neural_readout = self.neural.step(
+                    build_sensory_vector(secs_left=secs_left, provoke_pulse=1.0), dt_seconds=1.2
+                )
+                self.neural.apply_oja_plasticity(-0.35)
             self._tilt = _clamp(self.soul.tilt * 10.0, 0.0, 100.0)
             self._save_soul_state()
             return {"action": "tease", "accepted": False, "yandere": self.soul.tilt >= 7.0, "bark_text": text, "typing_s": typing_s, "mood": self.soul.to_dict()}
         if act == "hurry":
             text, typing_s = self.soul.on_player_hurry(secs_left=secs_left)
+            self._neural_provoke_pulse = max(self._neural_provoke_pulse, 0.65)
             self._tilt = _clamp(self.soul.tilt * 10.0, 0.0, 100.0)
             self._save_soul_state()
             return {"action": "hurry", "accepted": False, "bark_text": text, "typing_s": typing_s, "mood": self.soul.to_dict()}
@@ -1811,6 +1887,12 @@ class HumanLogicEngine:
         sf_eval_map: dict = None, opp_ep_loss: float = 0.0, opp_move_sym: str = "",
         sf_primary_ucis: set[str] | None = None,
         opening_weight_fn=None,
+        shiro_agency_enabled: bool = True,
+        shiro_flavor: str = "NONE",
+        shiro_flavor_from_chat: bool = False,
+        chat_tempo_intent: str = "NONE",
+        is_sweet_trap: bool = False,
+        has_hesitate: bool = False,
         **kwargs,
     ) -> HumanDecision | None:
         """
@@ -1852,10 +1934,41 @@ class HumanLogicEngine:
         # Look up mistake memory (Ebbinghaus retention) and phase feedback
         phase_now = detect_cognitive_phase(board, secs_left)
         mem_item, mem_retention = self._lookup_mistake_memory(board)
+
+        # [24-NEURON HYBRID LIQUID-SPIKING MICRO-CIRCUIT] Step ODE + LIF with real dt_seconds
+        neural_ro: dict | None = None
+        if self.neural is not None and build_sensory_vector is not None:
+            now_turn_ts = time.time()
+            dt_turn = max(0.1, float(opp_think_s) if (opp_think_s is not None and opp_think_s > 0) else (now_turn_ts - self._neural_last_turn_ts))
+            self._neural_last_turn_ts = now_turn_ts
+            delta_ev_now = (my_score - 0.5) * 4.0
+            opp_tempo_sc = _clamp((3.0 - float(opp_think_s or 3.0)) / 3.0, -1.0, 1.0)
+            boredom_sc = 0.85 if (board.fullmove_number <= 16 and any(is_queen_trade_move(board, m) for m in legal)) else 0.0
+            sens_vec = build_sensory_vector(
+                delta_eval=delta_ev_now,
+                secs_left=float(secs_left),
+                memory_hit_retention=float(mem_retention),
+                sweet_trap_score=1.0 if is_sweet_trap else 0.0,
+                reward_pulse=self._neural_reward_pulse,
+                provoke_pulse=max(self._neural_provoke_pulse, 0.75 if self._last_bot_blundered else 0.0),
+                boredom_score=boredom_sc,
+                opp_tempo_score=opp_tempo_sc,
+            )
+            self._neural_reward_pulse *= 0.25
+            self._neural_provoke_pulse *= 0.25
+            neural_ro = self.neural.step(sens_vec, dt_seconds=dt_turn, clamp_dt=True, now_ts=now_turn_ts)
+            self._last_neural_readout = neural_ro
+            # Smooth coupling from LTC neurochemicals back to Soul mirrors
+            self.soul.confidence = _clamp(0.70 * self.soul.confidence + 0.30 * (neural_ro["dopamine"] * 10.0), 0.0, 10.0)
+            self.soul.tilt = _clamp(0.78 * self.soul.tilt + 0.22 * (neural_ro["cortisol"] * 10.0), 0.0, 10.0)
+            if neural_ro["yandere_spike"]:
+                self.soul.tilt = _clamp(max(self.soul.tilt, 7.6), 0.0, 10.0)
         phase_caution = self._lookup_phase_caution(phase_now)
         tempted_bad_mv: chess.Move | None = None
         mem_fix_uci = ""
         mem_motif_tag = ""
+        mem_hit_count = 0
+        mem_stability = 6.0
         if mem_item is not None and mem_retention >= 0.18:
             try:
                 _bm_cand = chess.Move.from_uci(str(mem_item.get("bad_move", "")))
@@ -1865,6 +1978,21 @@ class HumanLogicEngine:
                 tempted_bad_mv = None
             mem_fix_uci = str(mem_item.get("human_fix_move", "") or "")
             mem_motif_tag = str(mem_item.get("motif_tag", "") or "")
+            mem_hit_count = int(mem_item.get("hit_count", 1) or 1)
+            mem_stability = float(mem_item.get("stability", 6.0) or 6.0)
+
+        opp_weak_profile = None
+        if callable(self._opponent_weakness_provider):
+            try:
+                opp_weak_profile = self._opponent_weakness_provider()
+            except Exception:
+                opp_weak_profile = None
+        gambit_weights_map = None
+        if callable(self._gambit_weight_provider):
+            try:
+                gambit_weights_map = self._gambit_weight_provider()
+            except Exception:
+                gambit_weights_map = None
 
         emo_lbl = self.soul.mood_label_vi(self.persona.mood_label)
         if len(legal) == 1:
@@ -1932,17 +2060,31 @@ class HumanLogicEngine:
                 (float(opening_weight_fn(b_key, u_b)) for u_b, _w_b, _l_b in gambit_hits),
                 default=1.0,
             ) if (opening_weight_fn and gambit_hits) else 1.0
+            g_branch_key = infer_gambit_branch_key(gambit_line_lbl)
+            g_branch_info = get_effective_gambit_weight(gambit_weights_map, g_branch_key, self._current_game_id)
+            if gambit_hits and g_branch_info.get("weightMult", 1.0) != 1.0:
+                gw_mult = float(g_branch_info["weightMult"])
+                gambit_hits = [(u, w * gw_mult, lbl) for u, w, lbl in gambit_hits]
+                best_op_mem_mult = min(best_op_mem_mult, gw_mult)
+            gambit_pout_pivot = bool(
+                g_branch_info.get("isPouting")
+                and 3 <= board.fullmove_number <= 5
+                and int(g_branch_info.get("consecutiveHeavyLosses", 0)) >= GAMBIT_POUT_LOSS_THRESHOLD
+            )
             cur_loss_streak = max(self._lost_streak, max(0, -self.soul.win_streak))
             pivot_cands = GAMBIT_PIVOT_BOOK.get(b_key, [])
             if (
                 pivot_cands
-                and should_salty_pivot_opening(
-                    fullmove_number=board.fullmove_number,
-                    loss_streak=cur_loss_streak,
-                    has_opening_memory_penalty=has_op_mem_pen,
-                    opening_weight_mult=best_op_mem_mult,
-                    already_pivoted=self._did_opening_pivot_this_game,
-                    fatigue=self.soul.fatigue,
+                and (
+                    gambit_pout_pivot
+                    or should_salty_pivot_opening(
+                        fullmove_number=board.fullmove_number,
+                        loss_streak=cur_loss_streak,
+                        has_opening_memory_penalty=has_op_mem_pen,
+                        opening_weight_mult=best_op_mem_mult,
+                        already_pivoted=self._did_opening_pivot_this_game,
+                        fatigue=self.soul.fatigue,
+                    )
                 )
             ):
                 safe_pivots = [(u_p, lbl_p) for u_p, lbl_p in pivot_cands if u_p != op_bad_move and u_p in legal_map]
@@ -2037,6 +2179,7 @@ class HumanLogicEngine:
                         plan_label="",
                         bark_text=gambit_bark,
                         bark_typing_s=gambit_typing,
+                        milestone_tag=(build_milestone_tag("GAMBIT_POUT_PIVOT") if is_salty_pivot else ""),
                     )
 
         # Soft book set (neu bo qua nhanh o tren, van giu uu tien nhe cho nhanh tu + memory.db trong logits)
@@ -2170,6 +2313,8 @@ class HumanLogicEngine:
                 al += 0.85 * mem_retention
 
             # Soul -> Brain feedback: Gambit & King-Hunt Bias tren Top-4 ung vien tu nhien cua Maia3-79M
+            cand_exploit_bias = 0.0
+            cand_exploit_motif = ""
             if u in top4_maia_ucis and (not leaves_h or is_sound_sac):
                 g_bonus, g_hunt, g_tag = score_gambit_king_hunt_bias(
                     board, m, my_ev, best_sf_ev, is_sound_sac,
@@ -2181,11 +2326,30 @@ class HumanLogicEngine:
                     is_atk_mv = True
                     if not st_tag:
                         st_tag = g_tag
+                # [LINK 1] +exploit_bias kep tran <= 0.28 theo ho so diem yeu nguoi choi
+                if opp_weak_profile:
+                    cand_tags = []
+                    if board.gives_check(m):
+                        cand_tags.append("king_safety")
+                    if st_tag:
+                        cand_tags.append(st_tag)
+                    if is_atk_mv:
+                        cand_tags.append("king_safety")
+                    if mem_motif_tag:
+                        cand_tags.append(mem_motif_tag)
+                    eb, em = compute_opponent_exploit_bias(opp_weak_profile, cand_tags)
+                    if eb > 0.0:
+                        al += eb
+                        cand_exploit_bias = eb
+                        cand_exploit_motif = em
 
-            # Yandere Berserk (tilt >= 7): uu tien toi da don an quan / chieu / thi quan mao hiem trong Top-4
-            if self.soul.tilt >= 6.0 and u in top4_maia_ucis and (not leaves_h or is_sound_sac):
+            # Yandere Berserk (tilt >= 7 hoac xung m0 Spike): uu tien toi da don an quan / chieu / thi quan mao hiem trong Top-4
+            yandere_spike_active = bool(neural_ro and neural_ro.get("yandere_spike"))
+            yandere_ref_active = bool(neural_ro and neural_ro.get("yandere_refractory"))
+            if (self.soul.tilt >= 6.0 or yandere_spike_active) and not yandere_ref_active and u in top4_maia_ucis and (not leaves_h or is_sound_sac):
                 if board.is_capture(m) or board.gives_check(m):
-                    al += 0.45 * _clamp((self.soul.tilt - 5.0) / 5.0, 0.0, 1.0)
+                    boost_y = 0.65 if yandere_spike_active else 0.45 * _clamp((self.soul.tilt - 5.0) / 5.0, 0.0, 1.0)
+                    al += boost_y
 
             # Anti-Engine-Weirdness: tru nhe nuoc di kieu may moc ma Maia cuc ky khong thich (p_h < 2.5%)
             if (
@@ -2234,7 +2398,8 @@ class HumanLogicEngine:
             adj_vec.append(al)
             meta_list.append((
                 is_atk_mv, st_tag, cp_loss, my_ev, my_mate,
-                is_sf_verified, leaves_h, is_sound_sac, ep_loss, sector
+                is_sf_verified, leaves_h, is_sound_sac, ep_loss, sector,
+                cand_exploit_bias, cand_exploit_motif
             ))
 
         if not moves_list:
@@ -2316,7 +2481,64 @@ class HumanLogicEngine:
 
         chosen_move = moves_list[picked_idx]
         chosen_prob = float(p_raw[picked_idx])
-        is_atk_ch, st_tag_ch, ch_cp_loss, ch_my_ev, ch_my_mate, _, _, _, ch_ep_loss, ch_sector = meta_list[picked_idx]
+
+        # [SAFE FLAVOR OVERRIDE] Only swap among equal-eval safe Top-3 candidates (0 LLM tokens)
+        is_bk_pre = (chosen_move.uci() in book_set and board.fullmove_number <= 10)
+        flavor_label_vi = ""
+        eff_flavor = str(shiro_flavor or "NONE").upper()
+        if eff_flavor == "NONE":
+            eff_flavor = infer_natural_shiro_flavor(
+                tilt=self.soul.tilt,
+                confidence=self.soul.confidence,
+                fatigue=self.soul.fatigue,
+                has_sweet_trap=bool(is_sweet_trap),
+            )
+        if shiro_agency_enabled and eff_flavor != "NONE" and not is_bk_pre and not board.is_check() and len(nuc_indices) >= 2:
+            top_flavor_cands = []
+            turn_color = "w" if board.turn == chess.WHITE else "b"
+            for f_idx in nuc_indices[:3]:
+                f_mv = moves_list[f_idx]
+                f_mp = board.piece_at(f_mv.from_square)
+                f_cap = board.piece_at(f_mv.to_square)
+                f_san = board.san(f_mv) if f_mv in board.legal_moves else f_mv.uci()
+                top_flavor_cands.append({
+                    "uci": f_mv.uci(),
+                    "san": f_san,
+                    "piece": f_mp.symbol().lower() if f_mp else "p",
+                    "from_square": chess.square_name(f_mv.from_square),
+                    "to_square": chess.square_name(f_mv.to_square),
+                    "my_eval": float(meta_list[f_idx][3]),
+                    "my_mate": meta_list[f_idx][4],
+                    "ep_loss": float(meta_list[f_idx][8]),
+                    "leaves_hanging": bool(meta_list[f_idx][6]),
+                    "is_capture": board.is_capture(f_mv),
+                    "is_check": ("+" in f_san or "#" in f_san),
+                    "is_castling": board.is_castling(f_mv),
+                    "is_queen_trade": bool(f_mp and f_mp.piece_type == chess.QUEEN and f_cap and f_cap.piece_type == chess.QUEEN),
+                    "color": turn_color,
+                    "_idx": f_idx,
+                })
+            f_res = select_shiro_flavor_move(
+                top_candidates=top_flavor_cands,
+                best_eval=float(meta_list[best_idx][3]),
+                current_chosen_uci=chosen_move.uci(),
+                secs_left=float(secs_left),
+                in_check=board.is_check(),
+                is_mate_threat=bool(best_has_neg_mate),
+                is_book_move=bool(is_bk_pre),
+                flavor=eff_flavor,
+                from_chat=bool(shiro_flavor_from_chat),
+            )
+            if f_res.get("applied") and f_res.get("selected_uci"):
+                for fc in top_flavor_cands:
+                    if fc["uci"] == f_res["selected_uci"]:
+                        picked_idx = int(fc["_idx"])
+                        chosen_move = moves_list[picked_idx]
+                        chosen_prob = float(p_raw[picked_idx])
+                        flavor_label_vi = str(f_res.get("label_vi", ""))
+                        break
+
+        is_atk_ch, st_tag_ch, ch_cp_loss, ch_my_ev, ch_my_mate, _, _, _, ch_ep_loss, ch_sector, ch_exploit_bias, ch_exploit_motif = meta_list[picked_idx]
 
         # Cap nhat Mach Ke Hoach (Plan Momentum) de nuoc tiep theo danh lien mach co y do!
         if board.fullmove_number >= 6 and not board.is_check():
@@ -2373,6 +2595,13 @@ class HumanLogicEngine:
             m_urg = max(m_urg, 1.38)
             brk = f"{brk}+HurryRush"
 
+        mm_profile = classify_muscle_memory(mem_hit_count, mem_stability, mem_retention) if is_memory_avoid else {
+            "tier": "NONE",
+            "cursor_style": "normal",
+            "urgency_mult": 1.0,
+            "pullback_pause_s": 0.0,
+        }
+        milestone_tag_now = ""
         if is_post_blunder_shock:
             # Post-Blunder Shock: khung lai 2.5s - 3.5s truoc khi di nuoc tiep theo
             think_s = self._rng.uniform(2.5, 3.5)
@@ -2381,12 +2610,21 @@ class HumanLogicEngine:
             m_urg = min(m_urg, 0.96)
             brk = f"PostBlunderShock+{brk}"
             self._last_bot_blundered = False
+        elif is_memory_avoid and mm_profile["tier"] == "MASTERED":
+            # [LINK 4] Muscle Memory Snap: da thuoc nam long bay cu -> luot muot, nhanh, tu tin!
+            think_s = min(think_s, self._rng.uniform(0.30, 0.55))
+            stime_lbl = f"{think_s:.1f}s"
+            cursor_style = "muscle_memory_snap"
+            m_urg = max(m_urg, 1.48)
+            brk = f"MuscleMemorySnap+{brk}"
+            milestone_tag_now = build_milestone_tag("MUSCLE_MEMORY_SNAP")
         elif is_memory_avoid and secs_left >= 10.0:
             # Memory Double-Take: luot nhe ve bad_move cu, khung 0.7..1.1s roi vong sang human_fix_move
             think_s = max(think_s, self._rng.uniform(1.35, 2.25))
             stime_lbl = f"{think_s:.1f}s"
             cursor_style = "memory_double_take"
             brk = f"MemoryAvoid+{brk}"
+            milestone_tag_now = build_milestone_tag("DODGED_OLD_TRAP", is_first_dodge=(mem_hit_count <= 1))
         elif self.soul.tilt >= 7.0 or (is_obvious_recap and secs_left < 45.0):
             # Tilted / Recapture Flick: nhanh, dut khoat 0.2..0.5s
             cursor_style = "tilted_flick" if self.soul.tilt >= 7.0 else "recapture_snap"
@@ -2397,9 +2635,57 @@ class HumanLogicEngine:
         elif self.persona.archetype_key == "solid":
             cursor_style = "calm_solid"
 
-        # Chon cau thoai ngu canh (Vietnamese Bark Engine — khong LLM, cooldown 15..20 van)
+        if not milestone_tag_now and ch_exploit_bias > 0.0 and ch_exploit_motif:
+            milestone_tag_now = build_milestone_tag("EXPLOITED_WEAKNESS", motif=ch_exploit_motif)
+
+        # [BOUNDED TEMPO OVERRIDE] Modulate thinking rhythm within strict safety locks (0 LLM tokens)
+        tempo_label_vi = ""
+        tempo_multiplier = 1.0
+        if shiro_agency_enabled:
+            is_bullet_clock = float(match_total_secs or 180.0) <= 90.0
+            t_res = compute_shiro_tempo_override(
+                base_delay_sec=think_s,
+                secs_left=float(secs_left),
+                is_bullet=is_bullet_clock,
+                tilt=self.soul.tilt,
+                confidence=self.soul.confidence,
+                is_sweet_trap=bool(is_sweet_trap),
+                has_hesitate=bool(has_hesitate or cursor_style == "memory_double_take"),
+                chat_tempo_intent=str(chat_tempo_intent or "NONE"),
+                cursor_style=cursor_style,
+                rng=self._rng.random,
+            )
+            think_s = float(t_res["adjusted_delay_sec"])
+            stime_lbl = f"{think_s:.1f}s"
+            tempo_multiplier = float(t_res["multiplier"])
+            tempo_label_vi = str(t_res["label_vi"])
+            if tempo_label_vi:
+                brk = f"{brk}+Tempo({tempo_multiplier:.2f}x)"
+        if flavor_label_vi:
+            brk = f"{brk}+Flavor"
+
+        # [24-NEURON] Ky tro sau xung Yandere -> kiet suc cam xuc, di cham & im lang hon
+        neural_tag_vi = str(neural_ro.get("neural_tag_vi", "")) if neural_ro else ""
+        neural_y_spike = bool(neural_ro.get("yandere_spike")) if neural_ro else False
+        neural_y_ref = bool(neural_ro.get("yandere_refractory")) if neural_ro else False
+        c_vel_mult = float(neural_ro.get("cursor_velocity_mult", 1.0)) if neural_ro else 1.0
+        c_trm_mult = float(neural_ro.get("cursor_tremor_mult", 1.0)) if neural_ro else 1.0
+        if neural_y_ref and float(secs_left) >= 20.0:
+            think_s = min(4.5, think_s * 1.22)
+            stime_lbl = f"{think_s:.1f}s"
+            m_urg = min(m_urg, 0.92)
+            brk = f"{brk}+Refractory"
+        elif neural_y_spike:
+            m_urg = max(m_urg, 1.46)
+            brk = f"{brk}+YandereSpike"
+        else:
+            m_urg = _clamp(m_urg * c_vel_mult, 0.78, 1.65)
+
+        # Chon cau thoai ngu canh (Vietnamese Bark Engine — tam im khi dang o ky tro Yandere)
         bark_text, bark_typing_s = "", 0.0
-        if secs_left < 20.0:
+        if neural_y_ref and float(secs_left) >= 20.0:
+            bark_text, bark_typing_s = "", 0.0
+        elif secs_left < 20.0:
             bark_text, bark_typing_s = self.soul.pick_bark(
                 "time_trouble", secs_left=secs_left, game_index=self._current_game_id
             )
@@ -2484,6 +2770,18 @@ class HumanLogicEngine:
             memory_retention=round(mem_retention, 4) if is_memory_avoid else 0.0,
             memory_motif_tag=mem_motif_tag if is_memory_avoid else "",
             offer_draw=offer_draw_now,
+            milestone_tag=milestone_tag_now,
+            muscle_memory_tier=str(mm_profile["tier"]),
+            exploit_bias_applied=round(float(ch_exploit_bias), 3),
+            exploit_motif=str(ch_exploit_motif or ""),
+            flavor_label_vi=flavor_label_vi,
+            tempo_label_vi=tempo_label_vi,
+            tempo_multiplier=tempo_multiplier,
+            neural_tag_vi=neural_tag_vi,
+            neural_yandere_spike=neural_y_spike,
+            neural_yandere_refractory=neural_y_ref,
+            cursor_velocity_mult=c_vel_mult,
+            cursor_tremor_mult=c_trm_mult,
         )
         decision.arm_command = decision.to_arm_command().to_dict()
         return decision
@@ -2929,6 +3227,476 @@ def update_stability_on_rehit(stability: float) -> float:
     return _clamp(float(stability) * 1.45, 3.0, 40.0)
 
 
+# ==============================================================================
+# [UNIFIED COGNITIVE LOOP v4.2] 4 soi day than kinh (0% Vector DB, 0% LLM thua)
+# ==============================================================================
+EXPLOIT_BIAS_MAX_CAP = 0.28
+GAMBIT_POUT_LOSS_THRESHOLD = 3
+WEAKNESS_MOTIF_LABELS_VI = {
+    "fork": "bắt đôi",
+    "pin": "đòn ghim",
+    "back_rank": "hàng ngang cuối",
+    "king_safety": "hở Vua",
+    "time_trouble_blunder": "rớt quân cạn giờ",
+}
+
+
+def infer_gambit_branch_key(opening_label: str | None) -> str | None:
+    low = str(opening_label or "").lower()
+    if not low:
+        return None
+    if "king's" in low or "muzio" in low or "kieseritzky" in low or "falkbeer" in low:
+        return "kings_gambit"
+    if "morra" in low:
+        return "smith_morra"
+    if "stafford" in low or "rousseau" in low:
+        return "stafford"
+    if "budapest" in low or "fajarowicz" in low:
+        return "budapest"
+    return None
+
+
+def compute_opponent_exploit_bias(
+    profile: dict | None,
+    candidate_motifs: list[str] | tuple[str, ...],
+    max_bias: float = EXPLOIT_BIAS_MAX_CAP,
+) -> tuple[float, str]:
+    """[LINK 1] Cong diem +exploit_bias kep tran <= 0.28 cho ung vien Top-4 Maia3 nham dung diem yeu nguoi choi."""
+    if not isinstance(profile, dict) or not candidate_motifs:
+        return 0.0, ""
+    motifs_map = profile.get("motifs") if isinstance(profile.get("motifs"), dict) else profile
+    cap = _clamp(float(max_bias), 0.05, EXPLOIT_BIAS_MAX_CAP)
+    total_weak = sum(max(0, int(v or 0)) for k, v in motifs_map.items() if k in WEAKNESS_MOTIF_LABELS_VI)
+    if total_weak <= 0:
+        return 0.0, ""
+
+    def _norm(raw: str) -> str:
+        t = str(raw or "").lower()
+        if "fork" in t or "bắt đôi" in t or "double" in t:
+            return "fork"
+        if "pin" in t or "ghim" in t:
+            return "pin"
+        if "back_rank" in t or "back rank" in t or "hàng ngang" in t:
+            return "back_rank"
+        if "king" in t or "vua" in t or "check" in t or "chiếu" in t:
+            return "king_safety"
+        if "time" in t or "cạn giờ" in t:
+            return "time_trouble_blunder"
+        return ""
+
+    best_b = 0.0
+    best_m = ""
+    for raw in candidate_motifs:
+        m = _norm(raw)
+        if not m:
+            continue
+        cnt = max(0, int(motifs_map.get(m, 0) or 0))
+        if cnt <= 0:
+            continue
+        share = cnt / max(3.0, float(total_weak))
+        val = _clamp((0.08 + share * 0.24) * min(1.0, cnt / 2.0), 0.0, cap)
+        if val > best_b:
+            best_b = val
+            best_m = m
+    return round(best_b, 3), best_m
+
+
+def update_adaptive_gambit_weight(
+    entry: dict | None,
+    outcome: str,
+    game_id: int,
+    heavy_loss: bool = False,
+) -> dict:
+    """[LINK 2] Tu dieu chinh trong so 4 bai tu Gambit; >= 3 thua dam lien tiep -> ha ve ~0.35 va bat co isPouting."""
+    cur = dict(entry or {})
+    wins = int(cur.get("wins", 0) or 0)
+    draws = int(cur.get("draws", 0) or 0)
+    losses = int(cur.get("losses", 0) or 0)
+    consec = int(cur.get("consecutiveHeavyLosses", cur.get("consecutive_heavy_losses", 0)) or 0)
+    w_mult = float(cur.get("weightMult", cur.get("weight_mult", 1.0)) if cur.get("weightMult", cur.get("weight_mult")) is not None else 1.0)
+    pouting = bool(cur.get("isPouting", cur.get("is_pouting", False)))
+    last_loss_gid = int(cur.get("lastLossGameId", cur.get("last_loss_game_id", 0)) or 0)
+
+    out = str(outcome or "").lower()
+    if out == "win":
+        wins += 1
+        consec = 0
+        w_mult = round(_clamp(w_mult + 0.12, 0.35, 1.15), 3)
+        if w_mult >= 0.78:
+            pouting = False
+    elif out == "loss":
+        losses += 1
+        last_loss_gid = int(game_id)
+        consec = (consec + 1) if heavy_loss else max(1, consec)
+        if consec >= GAMBIT_POUT_LOSS_THRESHOLD:
+            extra_drop = min(0.20, (consec - GAMBIT_POUT_LOSS_THRESHOLD) * 0.06)
+            w_mult = round(_clamp(0.45 - extra_drop, 0.35, 0.55), 3)
+            pouting = True
+        else:
+            w_mult = round(_clamp(w_mult - 0.10, 0.35, 1.15), 3)
+    else:
+        draws += 1
+        w_mult = round(_clamp(w_mult + 0.03, 0.35, 1.15), 3)
+
+    return {
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "consecutiveHeavyLosses": consec,
+        "weightMult": w_mult,
+        "isPouting": pouting,
+        "lastLossGameId": last_loss_gid,
+        "lastUpdatedGameId": int(game_id),
+    }
+
+
+def decay_gambit_weight(entry: dict | None, current_game_id: int) -> dict:
+    """Hoi phuc dan trong so Gambit ve 1.0 theo duong cong quen qua nhieu van."""
+    cur = dict(entry or {})
+    last_gid = int(cur.get("lastUpdatedGameId", cur.get("last_updated_game_id", current_game_id)) or current_game_id)
+    gap = max(0, int(current_game_id) - last_gid)
+    w_mult = float(cur.get("weightMult", cur.get("weight_mult", 1.0)) if cur.get("weightMult", cur.get("weight_mult")) is not None else 1.0)
+    pouting = bool(cur.get("isPouting", cur.get("is_pouting", False)))
+    consec = int(cur.get("consecutiveHeavyLosses", cur.get("consecutive_heavy_losses", 0)) or 0)
+    if gap > 0:
+        recovery = math.exp(-gap / 8.0)
+        w_mult = round(_clamp(1.0 + (w_mult - 1.0) * recovery, 0.35, 1.15), 3)
+        if not (pouting and w_mult < 0.78):
+            pouting = False
+            consec = 0
+    return {
+        "wins": int(cur.get("wins", 0) or 0),
+        "draws": int(cur.get("draws", 0) or 0),
+        "losses": int(cur.get("losses", 0) or 0),
+        "consecutiveHeavyLosses": consec,
+        "weightMult": w_mult,
+        "isPouting": pouting,
+        "lastLossGameId": int(cur.get("lastLossGameId", cur.get("last_loss_game_id", 0)) or 0),
+        "lastUpdatedGameId": last_gid,
+    }
+
+
+def get_effective_gambit_weight(weights_map: dict | None, branch_key: str | None, current_game_id: int) -> dict:
+    if not isinstance(weights_map, dict) or not branch_key or branch_key not in weights_map:
+        return {"weightMult": 1.0, "isPouting": False, "consecutiveHeavyLosses": 0}
+    d = decay_gambit_weight(weights_map[branch_key], current_game_id)
+    return {
+        "weightMult": float(d["weightMult"]),
+        "isPouting": bool(d["isPouting"]),
+        "consecutiveHeavyLosses": int(d["consecutiveHeavyLosses"]),
+    }
+
+
+def build_milestone_tag(kind: str, motif: str = "", is_first_dodge: bool = False) -> str:
+    """[LINK 3] Nhan cot moc sieu ngan (~8-12 token) gui sang Qwen4."""
+    k = str(kind or "").upper()
+    if k == "DODGED_OLD_TRAP":
+        return "[Ký ức: Lần đầu né được bẫy cũ của anh]" if is_first_dodge else "[Ký ức: Vừa né được bẫy cũ của anh]"
+    if k == "EXPLOITED_WEAKNESS":
+        label = WEAKNESS_MOTIF_LABELS_VI.get(str(motif or ""), str(motif or "chiến thuật"))
+        return f"[Bắt bài: Anh lại hở đòn {label} quen thuộc]"[:64]
+    if k == "GAMBIT_POUT_PIVOT":
+        return "[Dỗi bài: Em rẽ nhánh né bị anh bắt bài]"
+    if k == "MUSCLE_MEMORY_SNAP":
+        return "[Phản xạ: Đã thuộc làu bẫy cũ này rồi]"
+    return ""
+
+
+def classify_muscle_memory(hit_count: int, stability: float, retention: float) -> dict:
+    """[LINK 4] Phan xa co bap SigmaDrift tu do ben tri nho Ebbinghaus."""
+    hits = max(0, int(hit_count or 0))
+    stab = max(0.0, float(stability or 0.0))
+    ret = _clamp(float(retention or 0.0), 0.0, 1.0)
+    if hits >= 3 and stab >= 10.0 and ret >= 0.45:
+        return {
+            "tier": "MASTERED",
+            "cursor_style": "muscle_memory_snap",
+            "urgency_mult": 1.42,
+            "pullback_pause_s": 0.0,
+        }
+    if ret >= 0.20:
+        return {
+            "tier": "LEARNING",
+            "cursor_style": "memory_double_take",
+            "urgency_mult": 0.86,
+            "pullback_pause_s": 0.85,
+        }
+    return {
+        "tier": "NONE",
+        "cursor_style": "normal",
+        "urgency_mult": 1.0,
+        "pullback_pause_s": 0.0,
+    }
+
+
+# =====================================================================
+# v4.3 SAFE FLAVOR + BOUNDED TEMPO OVERRIDE (exact parity with TS)
+# =====================================================================
+SHIRO_FLAVOR_MAX_EVAL_GAP = 0.15
+SHIRO_FLAVOR_MAX_EP_LOSS = 0.025
+SHIRO_FLAVOR_MIN_CLOCK_SEC = 20.0
+
+SHIRO_TEMPO_MIN_MULT = 0.75
+SHIRO_TEMPO_MAX_MULT = 1.45
+SHIRO_TEMPO_MAX_WAIT_SEC = 4.5
+SHIRO_TEMPO_MIN_CLOCK_BLITZ_SEC = 20.0
+SHIRO_TEMPO_MIN_CLOCK_BULLET_SEC = 30.0
+SHIRO_TEMPO_MAX_CLOCK_FRACTION = 0.06
+
+FLAVOR_LABELS_VI = {
+    "NONE": "",
+    "AGGRESSIVE": "Gu hổ báo",
+    "SOLID": "Gu chắc tay",
+    "TRICKY": "Gu gài bẫy",
+    "SHOWOFF": "Gu biểu diễn",
+}
+
+
+def detect_shiro_intent_from_chat(user_message: str | None) -> dict:
+    """Doc y dinh nhe tu tin nhan chat tieng Viet cua nguoi choi (0 token LLM)."""
+    low = str(user_message or "").lower().strip()
+    if not low:
+        return {"flavor": "NONE", "tempo_intent": "NONE", "flavor_hint_vi": ""}
+
+    flavor = "NONE"
+    if re.search(r"(thí|khô máu|húng|săn vua|hổ báo|tấn công|đẩy tốt h|đẩy tốt g|chiếu|khét|máu chiến)", low):
+        flavor = "AGGRESSIVE"
+    elif re.search(r"(an toàn|chắc tay|đánh chắc|phòng thủ|thủ chắc|giữ quân|điềm tĩnh)", low):
+        flavor = "SOLID"
+    elif re.search(r"(gài bẫy|đặt bẫy|lừa|troll|cà khịa|nhây|quái chiêu|bịp)", low):
+        flavor = "TRICKY"
+    elif re.search(r"(màu mè|biểu diễn|flex|đẹp mắt|nghệ|đỉnh cao|gáy)", low):
+        flavor = "SHOWOFF"
+
+    tempo_intent = "NONE"
+    if re.search(r"(nhanh lên|lẹ lên|câu giờ|lâu thế|lâu quá|rùa|chậm thế|đi nhanh|hết giờ)", low):
+        tempo_intent = "TAUNT_OR_RUSH"
+    elif re.search(r"(từ từ|bình tĩnh|đừng vội|chậm lại|nghỉ xíu|thở đi)", low):
+        tempo_intent = "CALM_SLOW"
+
+    return {
+        "flavor": flavor,
+        "tempo_intent": tempo_intent,
+        "flavor_hint_vi": FLAVOR_LABELS_VI.get(flavor, ""),
+    }
+
+
+def infer_natural_shiro_flavor(tilt: float, confidence: float, fatigue: float, has_sweet_trap: bool = False) -> str:
+    """Suy ra gu tu nhien cua Shiro tu tam trang hien tai (0 token LLM)."""
+    if has_sweet_trap:
+        return "TRICKY"
+    if float(tilt) >= 6.5:
+        return "AGGRESSIVE"
+    if float(confidence) >= 8.0:
+        return "SHOWOFF"
+    if float(fatigue) >= 6.5:
+        return "SOLID"
+    return "TRICKY"
+
+
+def _score_candidate_for_flavor(cand: dict, flavor: str) -> float:
+    from_sq = str(cand.get("from_square", "a1") or "a1")
+    to_sq = str(cand.get("to_square", "a1") or "a1")
+    from_rank = int(from_sq[1]) if len(from_sq) >= 2 and from_sq[1].isdigit() else 1
+    to_rank = int(to_sq[1]) if len(to_sq) >= 2 and to_sq[1].isdigit() else 1
+    to_file = ord(to_sq[0]) - 97 if to_sq else 0
+    color = str(cand.get("color", "w"))
+    adv = (to_rank - from_rank) if color == "w" else (from_rank - to_rank)
+    piece = str(cand.get("piece", "p")).lower()
+    is_center = (2 <= to_file <= 5 and 3 <= to_rank <= 6)
+    is_flank_pawn = (piece == "p" and (to_file <= 1 or to_file >= 6))
+    is_cap = bool(cand.get("is_capture", False))
+    is_chk = bool(cand.get("is_check", False))
+    is_castle = bool(cand.get("is_castling", False))
+    is_q_trade = bool(cand.get("is_queen_trade", False))
+
+    if flavor == "AGGRESSIVE":
+        s = 0.0
+        if is_chk:
+            s += 1.2
+        if is_cap:
+            s += 0.7
+        if piece == "p" and adv > 0:
+            s += 0.65
+        if is_flank_pawn and adv > 0:
+            s += 0.45
+        if adv > 0 and piece in ("q", "n", "b"):
+            s += 0.35
+        if is_q_trade:
+            s -= 0.7
+        return s
+    if flavor == "SOLID":
+        s = 0.0
+        if is_castle:
+            s += 1.2
+        if not is_cap and not is_flank_pawn:
+            s += 0.45
+        if is_center and piece in ("n", "b", "p"):
+            s += 0.35
+        if is_q_trade:
+            s += 0.35
+        if is_flank_pawn and adv > 0:
+            s -= 0.35
+        return s
+    if flavor == "TRICKY":
+        s = 0.0
+        if piece == "n":
+            s += 0.75
+        if not is_cap and is_center:
+            s += 0.45
+        if is_q_trade:
+            s -= 0.8
+        if is_flank_pawn and adv == 1:
+            s += 0.35
+        return s
+    if flavor == "SHOWOFF":
+        s = 0.0
+        if piece in ("q", "r", "b"):
+            s += 0.5
+        if is_center:
+            s += 0.5
+        if is_chk:
+            s += 0.6
+        if is_q_trade:
+            s -= 0.5
+        return s
+    return 0.0
+
+
+def select_shiro_flavor_move(
+    top_candidates: list[dict],
+    best_eval: float,
+    current_chosen_uci: str,
+    secs_left: float,
+    in_check: bool,
+    is_mate_threat: bool,
+    is_book_move: bool,
+    flavor: str,
+    from_chat: bool = False,
+) -> dict:
+    """[SAFE FLAVOR OVERRIDE] Chi chon lai nuoc trong Top-3 Maia3 khi ngang co (Δeval<=0.15, ΔEP<=0.025)."""
+    fl = str(flavor or "NONE").upper()
+    none = {"applied": False, "selected_uci": None, "flavor": fl, "eval_gap": 0.0, "label_vi": "", "reason_vi": ""}
+    if fl == "NONE" or float(secs_left) < SHIRO_FLAVOR_MIN_CLOCK_SEC or in_check or is_mate_threat or is_book_move:
+        return none
+
+    safe_equal = []
+    for c in (top_candidates or [])[:3]:
+        if bool(c.get("leaves_hanging", False)):
+            continue
+        my_mate = c.get("my_mate")
+        if my_mate is not None and int(my_mate) < 0:
+            continue
+        ev_gap = max(0.0, float(best_eval) - float(c.get("my_eval", 0.0)))
+        ep_loss = float(c.get("ep_loss", 0.0))
+        if ev_gap <= SHIRO_FLAVOR_MAX_EVAL_GAP and ep_loss <= SHIRO_FLAVOR_MAX_EP_LOSS:
+            safe_equal.append(c)
+
+    if len(safe_equal) < 2:
+        return none
+
+    best_cand = safe_equal[0]
+    best_score = -999.0
+    for cand in safe_equal:
+        sc = _score_candidate_for_flavor(cand, fl)
+        if sc > best_score + 1e-6:
+            best_score = sc
+            best_cand = cand
+
+    if best_score <= 0.15 or str(best_cand.get("uci", "")) == str(current_chosen_uci or ""):
+        return none
+
+    ev_gap = round(max(0.0, float(best_eval) - float(best_cand.get("my_eval", 0.0))), 2)
+    label = FLAVOR_LABELS_VI.get(fl, "")
+    return {
+        "applied": True,
+        "selected_uci": str(best_cand.get("uci", "")),
+        "flavor": fl,
+        "eval_gap": ev_gap,
+        "label_vi": f"{label} (theo ý anh)" if from_chat else label,
+        "reason_vi": f"Chọn nước ngang cơ ({best_cand.get('san', best_cand.get('uci', ''))}, Δ{ev_gap:.2f}) hợp {label.lower()}",
+    }
+
+
+def compute_shiro_tempo_override(
+    base_delay_sec: float,
+    secs_left: float,
+    is_bullet: bool,
+    tilt: float,
+    confidence: float,
+    is_sweet_trap: bool = False,
+    has_hesitate: bool = False,
+    chat_tempo_intent: str = "NONE",
+    cursor_style: str = "normal",
+    rng=None,
+) -> dict:
+    """[BOUNDED TEMPO OVERRIDE] Dieu chinh nhip suy nghi trong bien an toan [0.75x..1.45x]."""
+    base_s = max(0.15, float(base_delay_sec or 0.5))
+    clk = max(0.0, float(secs_left or 0.0))
+    min_clock = SHIRO_TEMPO_MIN_CLOCK_BULLET_SEC if is_bullet else SHIRO_TEMPO_MIN_CLOCK_BLITZ_SEC
+    rand_fn = rng if callable(rng) else random.random
+
+    if clk < min_clock:
+        return {
+            "mode": "NORMAL",
+            "multiplier": 1.0,
+            "adjusted_delay_sec": round(base_s, 3),
+            "blocked_by_clock": True,
+            "label_vi": "",
+        }
+
+    mode = "NORMAL"
+    mult = 1.0
+    label_vi = ""
+    c_intent = str(chat_tempo_intent or "NONE").upper()
+
+    if has_hesitate:
+        mode = "DRAMATIC_PAUSE"
+        mult = 1.28
+        label_vi = "Khựng nhớ [HESITATE]"
+    elif is_sweet_trap:
+        mode = "DRAMATIC_PAUSE"
+        mult = 1.22 + rand_fn() * 0.20
+        label_vi = "Khựng cười thầm"
+    elif c_intent == "TAUNT_OR_RUSH":
+        if float(tilt) >= 5.5:
+            mode = "RUSH_SNAP"
+            mult = 0.78
+            label_vi = "Dỗi bấm vội"
+        else:
+            mode = "TAUNT_PAUSE"
+            mult = 1.30
+            label_vi = "Khựng trêu anh"
+    elif c_intent == "CALM_SLOW":
+        mode = "DRAMATIC_PAUSE"
+        mult = 1.18
+        label_vi = "Điềm tĩnh chậm lại"
+    elif float(tilt) >= 7.0 or str(cursor_style or "") == "tilted_flick":
+        mode = "RUSH_SNAP"
+        mult = 0.76 + rand_fn() * 0.08
+        label_vi = "Cay cú đánh vội"
+    elif float(confidence) >= 8.0:
+        mode = "EXCITED_FAST"
+        mult = 0.82 + rand_fn() * 0.08
+        label_vi = "Hưng phấn bấm lẹ"
+
+    mult = round(_clamp(mult, SHIRO_TEMPO_MIN_MULT, SHIRO_TEMPO_MAX_MULT), 2)
+    adjusted = base_s * mult
+    if mult > 1.0:
+        hard_cap = min(SHIRO_TEMPO_MAX_WAIT_SEC, max(base_s, clk * SHIRO_TEMPO_MAX_CLOCK_FRACTION))
+        adjusted = min(adjusted, hard_cap)
+    else:
+        adjusted = max(0.18, adjusted)
+
+    return {
+        "mode": mode,
+        "multiplier": mult,
+        "adjusted_delay_sec": round(adjusted, 3),
+        "blocked_by_clock": False,
+        "label_vi": label_vi,
+    }
+
+
 def select_human_fix_move(
     board: chess.Board,
     bad_move_uci: str,
@@ -3037,87 +3805,121 @@ class SoulEngine:
 
     BARK_BANK: dict[str, list[str]] = {
         "gambit_offer": [
-            "Em tặng anh con Tốt làm quà làm quen nè~ ăn đi đừng ngại hihi ♡",
-            "Nè anh ơi, đồ ăn miễn phí trước mặt kia kìa~ thử ăn xem nào ☆",
-            "Em nhường anh một chút xíu thôi nha... đổi lại cho em mượn Vua anh nhé hihi~",
+            "Con Tốt này để đó cho bàn cờ bớt ngột ngạt thôi, lấy hay không tùy anh.",
+            "Thí nhẹ một mạng mở cột xem ai gan hơn.",
+            "Đồ ăn miễn phí trước mặt kia kìa, ăn vào nhớ trả bằng vài nhịp đau đầu nhé.",
+            "Đánh chậm chán lắm, đặt sẵn viên Tốt làm mồi cho vui mắt.",
+            "Em đẩy thẳng lên, mất thì mất — miễn là được nhìn Vua anh mất ngủ.",
+            "Nước này mà anh nhận lời mời thì đúng kịch bản Shiro von Muzio rồi.",
         ],
         "gambit_pivot": [
             "Hứ, bài kia anh thuộc rồi chứ gì, nay em đổi vị xíu thôi~",
-            "Biết anh soi bài em rồi nha~ nay em rẽ nhánh nhẹ một xíu cho anh bất ngờ ♡",
-            "Ư~ thua bài kia hoài quê quá đi, nay em đổi vị một chút thôi nha hihi!",
+            "Bài kia anh soi kỹ quá rồi, nay đổi món một chút cho đỡ ngán.",
+            "Đứng yên một kiểu mãi thì lộ hết ruột gan mất, rẽ nhánh thôi.",
+            "Không phải sợ đâu, chỉ là thích đánh úp theo hướng khác thôi.",
+            "Thua mãi đúng một bẫy thì nhục thật, lần này bẻ lái sớm.",
+            "Cho anh ngồi nhớ lại lý thuyết nhánh phụ cho vui.",
         ],
         "late_night": [
-            "1-3h sáng rồi anh chưa chịu ngủ hả~ thức khuya đánh với em coi chừng ngủ gật treo Hậu đó nha ♡",
-            "Khuya thế này mà anh còn nhớ tới em à? Hihi thương quá nên em săn Vua nhẹ tay xíu~ ☆",
-            "Cú đêm ơi, ván này xong đi ngủ nha... không thì em chiếu hết bắt anh ngủ luôn đó~",
+            "Khuya thế này mà mắt anh vẫn mở thao láo à, đánh xong nhớ tắt máy ngủ.",
+            "Cú đêm gặp nhau trên bàn cờ, coi chừng ngủ gật tặng Hậu đấy.",
+            "Giờ này não hay lag lắm, em nói trước để anh khỏi đổ tại chuột.",
+            "Đánh nốt ván này đi ngủ nhé, chứ em không chịu trách nhiệm vụ quầng thâm đâu.",
         ],
         "long_break": [
-            "Ư~ anh bỏ rơi em mấy ngày trời nay mới chịu mở lên à? Em dỗi lắm đó! {days} ngày rồi nha ㅠㅠ",
-            "Lâu rồi không gặp anh ơi~ em nhớ anh muốn xỉu, nên nay em tặng anh cái bẫy siêu cay nè ♡",
-            "Ủa nay anh quay lại dỗ em hả? Hihi để xem tay anh còn đỡ nổi Gambit của em không~",
+            "Bỏ bê bàn cờ {days} ngày rồi mới thò mặt về, tay có cứng lại chưa.",
+            "{days} ngày không gặp, em suýt quên mất anh đánh kiểu gì luôn.",
+            "Vắng mặt {days} ngày liền, tưởng anh bỏ đi đánh với bot khác rồi chứ.",
+            "Cuối cùng cũng quay lại. Khởi động nhẹ bằng một cái bẫy cay nhé.",
         ],
         "personal_habit": [
-            "Em biết tỏng anh hay {habit} rồi nha~ ván này đổi bài đi không em bắt bài đó hihi ♡",
-            "Lại gặp {opening} quen thuộc của anh rồi~ em ghi hết vào sổ tay nhỏ rồi đó ☆",
-            "Thống kê PGN của anh đáng yêu thật, mà thói quen {habit} là dễ bị em bóp lắm nha~",
+            "Anh vẫn giữ nguyên thói quen {habit} y như trong PGN, dễ đoán quá đi.",
+            "Nhìn {opening} là biết trước kịch bản ba nước tiếp theo rồi.",
+            "Sổ tay của em ghi rõ lắm: hễ gặp thế này là anh hay {habit}.",
+            "Đổi bài đi, cứ {habit} hoài thế này em bắt thóp mất vui.",
+            "Coi {opening} của anh quen tới mức em nhắm mắt cũng bấm kịp.",
         ],
         "predator": [
-            "Hihi~ thế này thì thành Vua của anh sắp bị em lột sạch rồi đó nha ♡",
-            "Anh ơi, chạy đi đâu cho thoát đây~ lưới chiếu của em xinh chưa nè? ☆",
-            "Đáng yêu quá đi~ tự mở toang cửa nhà Vua đón em vào chơi luôn kìa hihi!",
-            "Hơi khó thở rồi đúng không anh~ ráng gồng thêm 3 nước nữa cho em vui nhé ♡",
+            "Lưới khép lại rồi, chạy hướng nào cũng thấy gió lạnh.",
+            "Thành Vua thủng chỗ kia rồi kìa, em không khách sáo đâu.",
+            "Khoan đã... ô yếu lộ nguyên ra trước mặt, đẹp như tranh.",
+            "Hơi ngạt thở rồi đúng không, ráng trụ thêm vài nước nữa xem sao.",
+            "Đứng kiểu này thì ngay cả Stockfish nhìn vào cũng toát mồ hôi.",
+            "Quân em dồn hết sang một cánh rồi, phòng thủ kiểu gì đây.",
+            "Một bước nữa thôi là bàn cờ biến thành sân khấu của em.",
+            "Tự mở cửa nhà Vua thế này thì lịch sự quá, em xin phép vào nhé.",
         ],
         "queen_trade_hate": [
-            "Ư~ anh gạ đổi Hậu làm gì chứ! Nhạt nhẽo muốn khóc luôn á, em không thèm đổi đâu ㅠㅠ",
-            "Phồng má rồi đó nha! Anh sợ em quá nên cứ đòi đổi Hậu cầu an hả? Không cho đâu hihi~",
-            "Bê tông phòng thủ chán xỉu à~ giữ Hậu lại đánh khô máu với em đi anh ơi ♡",
+            "Gạ đổi Hậu sớm thế, đánh cờ hay đi dạo công viên vậy.",
+            "Rút Hậu xuống giờ là hết kịch tính luôn, em không duyệt đâu.",
+            "Lại đòi kéo về tàn cuộc cầu an à? Nghe thôi đã thấy buồn ngủ rồi.",
+            "Giữ Hậu lại trên bàn đi, chưa tới lúc nghỉ hưu đâu.",
+            "Muốn thắng em thì đánh đôi công đàng hoàng, đừng núp bóng đổi quân.",
         ],
         "blunder_self": [
-            "Huhu trượt tay xíu thôi mà... anh đừng có cười em nha ㅠㅠ",
-            "Ơ kìa... con chuột hư tự dưng nhảy bậy á! Anh nhường em nước này đi mà~",
-            "Á ư~ em lag não đúng 1 giây thôi, anh bắt nạt con gái là xấu lắm nha 🥺",
-            "Đừng nhìn nước vừa rồi của em nữa mà... quê muốn độn thổ luôn rồi ㅠㅠ",
+            "Ơ... cái tay nó tự trượt thật đấy, đừng cười.",
+            "Khoan, tua lại được không... lag não đúng một nhịp.",
+            "Bỏ qua đi, coi như em nhường anh cho ván đấu cân bằng.",
+            "Thôi xong, vừa tự vả một cú đi vào lòng đất.",
+            "Chuột hôm nay phản chủ rồi, không tính nước này đâu.",
+            "Đau thật sự... nhìn lại cái ô đó mà muốn tắt stream luôn.",
         ],
         "trap_memory": [
-            "Hứ~ em ghi cái bẫy {motif} này vào sổ thù vặt rồi nha! Anh tưởng lừa được em nữa hả ♡",
-            "Khoan đã nào anh ơi, cái {motif} bữa trước em còn nhớ dai lắm đó~ không dính nữa đâu hihi!",
-            "Chu môi rồi đó nha! Ván trước em ngã ở đây rồi, lần này anh tự chịu đi ☆",
+            "Cái {motif} này em nhớ dai lắm, đừng mơ lừa được lần hai.",
+            "Khoan, lần trước vừa bị gõ đầu đúng kiểu {motif} ở đây xong.",
+            "Vở ghi bài vẫn mở sẵn trang {motif}, anh đổi chiêu khác đi.",
+            "Cảm giác quen quen... đúng là cái bẫy {motif} cũ rích.",
+            "Lần trước ngã đau rồi, hôm nay né đẹp như phim.",
         ],
         "yandere_tilt": [
-            "Hihi... anh làm em giận rồi đó♡ em thí hết bàn cờ này để săn Vua anh cho bằng được nha~",
-            "Ngoan nào anh ơi, đứng yên để em chiếu hết nhé~ em không muốn thấy Vua anh chạy nữa đâu ♡",
-            "Anh cứ chọc em mãi đi~ càng cay em càng yêu... yêu cảm giác lột sạch thành Vua của anh hihi ☆",
+            "Ngoan nào, đừng chọc nữa — em sẵn sàng thí sạch bàn cờ này đấy.",
+            "Càng cay càng tỉnh táo, giờ thì đứng yên xem em lột thành Vua.",
+            "Nụ cười tắt rồi nhé. Từ nước này trở đi không có khái niệm nương tay.",
+            "Em ghi sổ rồi. Thí Mã, thí Tượng, thí luôn cả an toàn — miễn là bắt được anh.",
+            "Bàn cờ nóng lên rồi đấy, chịu nổi nhiệt thì đỡ đi.",
         ],
         "time_trouble": [
-            "Á gấp!",
-            "Nhanh~",
-            "Huhu!",
+            "Gấp!",
             "Chạy giờ!",
-            "Úi ♡",
+            "Nhanh tay!",
+            "Còn ít giây!",
+            "Bấm lẹ!",
+            "Úi giờ!",
         ],
         "pat_reply": [
-            "Hihi~ được anh xoa đầu sướng quá đi mất ♡ em tự tin bắn cờ luôn đây nè ☆",
-            "Ư~ khen nữa đi anh ơi, em vui quá nên đánh nhanh khỏi thèm nghĩ sâu luôn hihi~",
-            "Thích ghê á~ anh dễ thương nhất! Em hứa không săn Vua anh ác quá... chắc thế hihi ♡",
+            "Ừm... khen đúng chỗ đấy, tự dưng thấy phấn chấn hẳn.",
+            "Được rồi được rồi, em đi nhanh hơn một chút cho đỡ phụ lòng.",
+            "Nghe cũng êm tai phết, chắc hôm nay em bắn cờ mượt đây.",
+            "Thế này thì khỏi cần nghĩ sâu nữa, đánh theo trực giác thôi.",
+            "Lâu lâu nói câu tử tế nghe cũng vui ra phết nhỉ.",
+            "Ghi nhận lời khen. Nhưng trên bàn cờ thì vẫn phải cẩn thận đấy.",
         ],
         "teased_reply": [
-            "Hứ~ anh dám chọc quê em hả?! Được rồi, em hết nương tay rồi đó nha ♡",
-            "Ư... anh xấu tính quá đi! Chuẩn bị đỡ đòn Gambit khô máu của em nhé hihi~",
-            "Cười em hả anh? Em ghi thêm một gạch vào sổ thù vặt rồi nha, cẩn thận cái Vua đó ☆",
+            "Khá lắm, dám trêu thẳng mặt thì chuẩn bị đỡ đòn nhé.",
+            "Nói nhiều làm gì, chờ xem ba nước nữa ai cười.",
+            "Em im lặng ghi vào sổ thù vặt rồi, nhớ giữ chặt cái Vua.",
+            "Ồ, tự tin dữ ta. Em kéo hết quân lên ngay đây.",
+            "Cười trước bước không qua đâu, đợi đấy.",
+            "Đã kích hoạt chế độ nghiêm túc. Từ giờ đừng xin tha.",
         ],
         "hurry_reply": [
-            "Ư~ giục em hoài à, đi liền đây nè! Nhanh quá anh chóng mặt ráng chịu nha hihi~",
-            "Ok thích nhanh thì em chiều anh ngay luôn đây ☆",
-            "Biết rồi mà anh ơi, em đi ngay khỏi hối nữa nha~",
+            "Đi liền đây, hối muốn cháy cái đồng hồ luôn.",
+            "Rồi rồi, nhanh thì nhanh — chóng mặt đừng trách em.",
+            "Không cần giục, tay em đang bay đây.",
+            "Ok thích tốc độ cao thì em chiều tới bến.",
         ],
         "draw_accept": [
-            "Ư... hôm nay em hơi mệt rồi đó ㅠㅠ thôi nể anh nên em gật đầu tha cho ván này nha ♡",
-            "Buồn ngủ xíu rồi... bắt tay hòa nghỉ tí đi anh, ván sau em đòi lại cả vốn lẫn lời đó~",
+            "Thôi hôm nay em hơi cạn pin thật, bắt tay hòa nghỉ tí vậy.",
+            "Nể tình cả hai mệt rồi, chia đôi điểm — ván sau tính sổ tiếp.",
+            "Chấp nhận hòa lần này thôi đấy, đừng tưởng em hết bài.",
+            "Tạm đình chiến nhé, đi uống ngụm nước đã.",
         ],
         "draw_decline": [
-            "Hòa á? Không đời nào đâu anh ơi~ em đang vui mà, chơi tới chiếu hết luôn đi hihi ♡",
-            "Xin tha sớm thế anh? Còn lâu em mới buông nha, ngoan ngoãn ngồi đỡ đòn đi nào ☆",
-            "Phồng má từ chối luôn! Đang máu săn Vua ai cho anh bỏ chạy thế hihi~",
+            "Hòa á? Đang hay mà tự dưng xin dừng là sao.",
+            "Còn sớm chán, đánh nốt tới chiếu hết đi.",
+            "Từ chối thẳng tay. Bàn cờ chưa ngã ngũ mà.",
+            "Xin tha hơi vội rồi đấy, ráng đỡ thêm chút nữa.",
+            "Không duyệt đơn xin hòa này nhé, ngồi xuống chơi tiếp.",
         ],
     }
 
@@ -3134,6 +3936,8 @@ class SoulEngine:
         self.game_bark_count: int = 0
         self.game_bark_budget: int = self._rng.randint(2, 4)
         self.rush_next_move: bool = False
+        self._shuffle_bags: dict[str, list[int]] = {}
+        self._last_picked_idx: dict[str, int] = {}
 
     def load_dict(self, data: dict):
         if not isinstance(data, dict):
@@ -3242,6 +4046,21 @@ class SoulEngine:
             return "😈 Hihi Săn Vua~ ♡"
         return "🌸 Ngọt ngào rình mồi"
 
+    def mood_label_en(
+        self,
+        fallback_label: str = "🌸 Sweet Gambit Hunter",
+        *,
+        is_gambit_hunt: bool = False,
+        is_after_blunder: bool = False,
+    ) -> str:
+        if self.tilt >= 7.0:
+            return "🔪 Yandere Berserk ♡"
+        if is_after_blunder:
+            return "🥺 Oops, tiny misclick..."
+        if is_gambit_hunt or self.tilt >= 5.0:
+            return "😈 King-Hunt Gremlin~ ♡"
+        return "🌸 Sweet Gambit Hunter"
+
     def evaluate_meta_behavior(
         self,
         base_resign_threshold: float,
@@ -3318,7 +4137,26 @@ class SoulEngine:
         if not fresh:
             return "", 0.0
 
-        idx_pick, tmpl = self._rng.choice(fresh)
+        # ShuffleBag chong lap lai lien tiep cho toi khi dung het pool cau thoai
+        bag = self._shuffle_bags.get(event)
+        valid_idxs = [idx for idx, _ in fresh]
+        if not bag:
+            bag = list(valid_idxs)
+            self._rng.shuffle(bag)
+            last_i = self._last_picked_idx.get(event, -1)
+            if len(bag) > 1 and bag[-1] == last_i:
+                bag[0], bag[-1] = bag[-1], bag[0]
+            self._shuffle_bags[event] = bag
+        idx_pick = None
+        while bag:
+            cand_i = bag.pop()
+            if cand_i in valid_idxs:
+                idx_pick = cand_i
+                break
+        if idx_pick is None:
+            idx_pick = self._rng.choice(valid_idxs)
+        self._last_picked_idx[event] = idx_pick
+        tmpl = pool[idx_pick]
         habit = "gạ đổi Hậu sớm"
         opening_name = "tủ quen"
         if personal_profile is not None:
@@ -3328,7 +4166,7 @@ class SoulEngine:
                 habit = "thí quân liều lĩnh"
             elif float(getattr(personal_profile, "flank_pawn_rate", 0.0)) >= 0.18:
                 habit = "đẩy tốt cánh sớm"
-            opening_name = "Evans/Jobava" if float(getattr(personal_profile, "aggression", 0.0)) >= 0.20 else "Najdorf/Benko"
+            opening_name = "King's/Smith-Morra" if float(getattr(personal_profile, "aggression", 0.0)) >= 0.20 else "Stafford/Budapest"
 
         text = tmpl.format(
             motif=motif_tag or "bẫy cũ",

@@ -12,14 +12,26 @@ import {
 } from '../engine/sigmaDriftCursor';
 import {
   BrainSoulPersistedState,
+  GambitBranchKey,
+  WeaknessMotif,
   ebbinghausRetention,
   formatMotifLabelVi,
   formatPhaseLabelVi,
+  formatWeaknessMotifVi,
   getCuteMoodDisplay,
   PlayerReactionAction,
 } from '../engine/brainSoulArm';
+import {
+  LIQUID_LABELS_VI,
+  MOTOR_LABELS_VI,
+  NeuralReadout,
+  SENSORY_LABELS_VI,
+} from '../engine/shiroNeuralCore';
+import { FacetState } from '../engine/shiroFacetsPlan';
+import type { ShiroCoachReaction } from '../engine/shiroCoachReactor';
 import { BoardArrow, ChessBoardView } from './ChessBoardView';
 import { ChatEntry, MoveRecord } from './HumiliationPanel';
+import { ShiroCoachBubble } from './ShiroCoachBubble';
 import {
   BarChart3,
   Bot,
@@ -30,6 +42,7 @@ import {
   Crosshair,
   FileText,
   Flame,
+  Globe,
   Lock,
   MessageSquare,
   Pause,
@@ -118,8 +131,17 @@ interface GlassOverlayWorkspaceProps {
   aiChatEnabled: boolean;
   cloudShiroConfigured: boolean;
   onToggleAiChat: () => void;
+  onToggleChatLang?: () => void;
   onSendShiroChat: (message: string) => void;
   streamingThought: string | null;
+  shiroAgencyEnabled?: boolean;
+  onToggleShiroAgency?: () => void;
+  lastAgencyNote?: string;
+  neuralReadout?: NeuralReadout;
+  onResetNeuralCore?: () => void;
+  neuralSleepNote?: string;
+  facetState?: FacetState;
+  coachReaction?: ShiroCoachReaction | null;
 }
 
 export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
@@ -179,11 +201,20 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   aiChatEnabled,
   cloudShiroConfigured,
   onToggleAiChat,
+  onToggleChatLang,
   onSendShiroChat,
   streamingThought,
+  shiroAgencyEnabled = true,
+  onToggleShiroAgency,
+  lastAgencyNote = '',
+  neuralReadout,
+  onResetNeuralCore,
+  neuralSleepNote = '',
+  facetState,
+  coachReaction = null,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
-  const [drawerTab, setDrawerTab] = useState<'live' | 'pgn' | 'memory'>('live');
+  const [drawerTab, setDrawerTab] = useState<'shiro' | 'live' | 'pgn' | 'memory'>('shiro');
   const [logPaused, setLogPaused] = useState<boolean>(false);
   const [frameLocked, setFrameLocked] = useState<boolean>(false);
   const [showSnapGrid, setShowSnapGrid] = useState<boolean>(false);
@@ -191,13 +222,22 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   const [frozenLogs, setFrozenLogs] = useState<string[] | null>(null);
   const [shiroDraft, setShiroDraft] = useState<string>('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const shiroEndRef = useRef<HTMLDivElement | null>(null);
 
   const handleShiroSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = shiroDraft.trim();
     if (!cleaned) return;
     setShiroDraft('');
+    setDrawerOpen(true);
+    setDrawerTab('shiro');
     onSendShiroChat(cleaned);
+  };
+
+  const handleQuickReaction = (action: PlayerReactionAction) => {
+    setDrawerOpen(true);
+    setDrawerTab('shiro');
+    onPlayerReaction(action);
   };
 
   const displayedLogs = logPaused && frozenLogs ? frozenLogs : overlayLogs;
@@ -207,6 +247,12 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
       logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [displayedLogs.length, drawerOpen, drawerTab, logPaused]);
+
+  useEffect(() => {
+    if (drawerOpen && drawerTab === 'shiro') {
+      shiroEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [chatMessages.length, streamingThought, drawerOpen, drawerTab]);
 
   const asciiBoard = useMemo(
     () => buildSideBySideAscii(fen, orientation === 'b'),
@@ -493,7 +539,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </button>
           </div>
 
-          {/* Tầng 2: Dual HUD Status Bar */}
+          {/* Tầng 2: Dual HUD Status Bar + Compact Safety Lock */}
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
             <div className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#090D16] border border-[#38BDF8]/22 text-xs font-medium text-[#BAE6FD] truncate">
               {statusHeadline}
@@ -508,108 +554,20 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             <div className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono-num font-bold whitespace-nowrap shrink-0 ${evalChipClass}`}>
               {evalFormatted} | {clockText}
             </div>
-          </div>
-          {/* Tầng 2.2: 3 Nút Tương Tác Nhanh (Cute Brutal Gambit Girl) + Trạng Thái Khóa An Toàn 4 Lớp */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5" data-testid="soul-reaction-bar">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                data-testid="react-pat-btn"
-                onClick={() => onPlayerReaction('pat')}
-                title="Xoa đầu khen bé (giảm Cay cú, tăng mạnh Tự tin → dễ vào Autopilot chủ quan~)"
-                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/45 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap transition-colors"
-              >
-                <span aria-hidden="true">🍬</span>
-                <span>Xoa đầu khen</span>
-              </button>
-              <button
-                type="button"
-                data-testid="react-tease-btn"
-                onClick={() => onPlayerReaction('tease')}
-                title="Chọc quê bé (+2.0 Cay cú, +0.5 nếu bé đi hớ → hóa Yandere khô máu~)"
-                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/45 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap transition-colors"
-              >
-                <span aria-hidden="true">😜</span>
-                <span>Chọc quê bé</span>
-              </button>
-              <button
-                type="button"
-                data-testid="react-draw-btn"
-                onClick={() => onPlayerReaction('offer_draw')}
-                title="Xin bé tha (Hòa): ưu thế/Yandere từ chối phũ phàng; mệt/lép miễn cưỡng tha"
-                className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#1C1F2B] hover:bg-[#172826] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap transition-colors"
-              >
-                <span aria-hidden="true">🏳️</span>
-                <span>Xin bé tha (Hòa)</span>
-              </button>
-            </div>
 
             <div
               data-testid="safety-lock-indicator"
-              className={`inline-flex items-center gap-1 px-2 h-6 rounded-md border font-mono-num text-[10px] font-bold whitespace-nowrap ${
+              className={`hidden sm:inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border font-mono-num text-[10px] font-bold whitespace-nowrap shrink-0 ${
                 safetyAlert
                   ? 'bg-[#45230A] border-[#FBBF24] text-[#FEF3C7]'
-                  : 'bg-[#0C1D1B] border-[#10B981]/40 text-[#6EE7B7]'
+                  : 'bg-[#0C1D1B] border-[#10B981]/35 text-[#6EE7B7]'
               }`}
               title="Khóa An Toàn 4 Lớp: Auto OFF mặc định · ESC/F12/(0,0) · Drift >25px · ROI & Vision Guard"
             >
               {safetyAlert ? <ShieldAlert className="w-3 h-3 text-[#FBBF24]" /> : <ShieldCheck className="w-3 h-3 text-[#34D399]" />}
-              <span>{safetyAlert || 'ESC · F12 · (0,0)'}</span>
+              <span>{safetyAlert || 'F12'}</span>
             </div>
           </div>
-
-          {/* Tầng 2.3: Chat 2 Chiều với Kurogane Shiro + Toggle [☁️ AI Chat: ON/OFF] */}
-          <form
-            onSubmit={handleShiroSubmit}
-            className="flex items-center gap-1.5 pt-0.5"
-            data-testid="overlay-shiro-chat-form"
-          >
-            <input
-              type="text"
-              data-testid="shiro-chat-input"
-              value={shiroDraft}
-              onChange={(e) => setShiroDraft(e.target.value)}
-              placeholder="Nhắn cho Shiro... (Talk-Then-Move · Enter gửi)"
-              maxLength={240}
-              className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-[#080C14] border border-[#EDEAE4]/14 text-[11px] text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70"
-            />
-            <button
-              type="submit"
-              data-testid="shiro-chat-send-btn"
-              className="inline-flex items-center gap-1 px-2.5 h-7 rounded-md bg-[#BE185D] hover:bg-[#DB2777] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors"
-            >
-              <Send className="w-3 h-3" />
-              <span>Gửi</span>
-            </button>
-            <button
-              type="button"
-              data-testid="ai-chat-toggle-btn"
-              onClick={onToggleAiChat}
-              title={
-                cloudShiroConfigured
-                  ? 'Bật/Tắt cloud Qwen4-35B-A3B qua NVIDIA NIM'
-                  : 'Chưa gắn NVIDIA_API_KEY trên server — tự dùng Offline v4.1'
-              }
-              className={`inline-flex items-center gap-1 px-2 h-7 rounded-md border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
-                aiChatEnabled
-                  ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
-                  : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
-              }`}
-            >
-              <Cloud className="w-3 h-3" />
-              <span>{aiChatEnabled ? 'AI Chat: ON' : 'AI Chat: OFF'}</span>
-            </button>
-          </form>
-
-          {streamingThought !== null && streamingThought.length > 0 && (
-            <div
-              data-testid="shiro-streaming-thought"
-              className="rounded-md bg-[#0D1F2D] border border-[#38BDF8]/45 px-2.5 py-1 text-[11px] text-[#E0F2FE] truncate"
-            >
-              <span className="text-[#67E8F9] font-semibold">Shiro: </span>
-              {streamingThought}▍
-            </div>
-          )}
 
           {/* Tầng 2.5: Live Bullet 1p Predictive Multi-Premove Strip (only when 1p Bullet active) */}
           {timeControlMins <= 1 && bulletTelemetry && (
@@ -654,6 +612,21 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               )}
             </div>
           )}
+        </div>
+
+        {/* Shiro Personality Bot Cluster: Expressive Avatar + Pointer Speech Bubble + Move Quality Badge */}
+        <div className="px-2.5 sm:px-3 pt-2 bg-[#0B0E16]">
+          <ShiroCoachBubble
+            reaction={coachReaction}
+            facet={facetState?.facet ?? 'TRICKSTER'}
+            streamingThought={streamingThought}
+            idleText={
+              chatLang === 'en'
+                ? 'Ready when you are—make a move and let us see what you cook~'
+                : 'Sẵn sàng rồi nè—đi một nước đi để em xem anh tính gì nào~'
+            }
+            lang={chatLang === 'en' ? 'en' : 'vi'}
+          />
         </div>
 
         {/* Glass Frame Board Viewport */}
@@ -746,56 +719,332 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* 3-Tab Switcher */}
-          <div className="px-3 pt-2.5 pb-2 border-b border-[#EDEAE4]/8 bg-[#0D121D] flex items-center gap-1.5" role="tablist">
+          {/* 4-Tab Switcher (Shiro Chat default!) */}
+          <div className="px-3 pt-2.5 pb-2 border-b border-[#EDEAE4]/8 bg-[#0D121D] flex items-center gap-1" role="tablist">
             <button
               type="button"
               role="tab"
+              data-testid="overlay-tab-shiro"
+              aria-selected={drawerTab === 'shiro'}
+              onClick={() => setDrawerTab('shiro')}
+              className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
+                drawerTab === 'shiro'
+                  ? 'bg-[#9D174D] text-white'
+                  : 'bg-[#172030] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span>Shiro</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              data-testid="overlay-tab-live"
               aria-selected={drawerTab === 'live'}
               onClick={() => setDrawerTab('live')}
-              className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
                 drawerTab === 'live'
                   ? 'bg-[#0E7490] text-white'
                   : 'bg-[#172030] text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
-              <Zap className="w-3.5 h-3.5" />
+              <Zap className="w-3.5 h-3.5 shrink-0" />
               <span>Live</span>
             </button>
 
             <button
               type="button"
               role="tab"
+              data-testid="overlay-tab-pgn"
               aria-selected={drawerTab === 'pgn'}
               onClick={() => setDrawerTab('pgn')}
-              className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
                 drawerTab === 'pgn'
                   ? 'bg-[#0E7490] text-white'
                   : 'bg-[#172030] text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
-              <FileText className="w-3.5 h-3.5" />
+              <FileText className="w-3.5 h-3.5 shrink-0" />
               <span>PGN</span>
             </button>
 
             <button
               type="button"
               role="tab"
+              data-testid="overlay-tab-memory"
               aria-selected={drawerTab === 'memory'}
               onClick={() => {
                 setDrawerTab('memory');
                 onRefreshMemory();
               }}
-              className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+              className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
                 drawerTab === 'memory'
                   ? 'bg-[#0E7490] text-white'
                   : 'bg-[#172030] text-[#94A3B8] hover:text-[#F1F5F9]'
               }`}
             >
-              <Brain className="w-3.5 h-3.5" />
+              <Brain className="w-3.5 h-3.5 shrink-0" />
               <span>Tự học</span>
             </button>
           </div>
+
+          {/* TAB 0: UNIFIED SHIRO 2-WAY CHAT + INTERACTION BAR */}
+          {drawerTab === 'shiro' && (
+            <div className="flex-1 min-h-0 flex flex-col">
+              {/* Compact Mood Header */}
+              <div className="px-3.5 py-2 border-b border-[#EDEAE4]/8 bg-[#0B101A] flex items-center justify-between gap-2 text-xs shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-semibold text-[#F9A8D4] truncate">Kurogane Shiro</span>
+                  <span className="text-[#475569]" aria-hidden="true">·</span>
+                  <span className="text-[#FBCFE8] truncate" data-testid="overlay-cute-mood-label">
+                    {getCuteMoodDisplay(brainSoulState.soul, {
+                      isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
+                    }).labelVi}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {facetState && (
+                    <span
+                      data-testid="shiro-facet-badge"
+                      title={`Dynamic Facet · Hysteresis ${facetState.movesHeld}/${facetState.minHoldMoves}`}
+                      className={`font-mono-num text-[9.5px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                        facetState.facet === 'COLD_PRODIGY'
+                          ? 'bg-[#0F172A] border-[#38BDF8]/50 text-[#7DD3FC]'
+                          : facetState.facet === 'YANDERE_BERSERK'
+                            ? 'bg-[#2A1219] border-[#F43F5E]/60 text-[#FDA4AF]'
+                            : facetState.facet === 'SLEEPY_DEREDERE'
+                              ? 'bg-[#1E1B2E] border-[#A78BFA]/45 text-[#DDD6FE]'
+                              : 'bg-[#1F1A12] border-[#F59E0B]/45 text-[#FDE68A]'
+                      }`}
+                    >
+                      {facetState.badgeLabel}
+                    </span>
+                  )}
+                  <span className="font-mono-num text-[10px] text-[#94A3B8] whitespace-nowrap">
+                    Turing {audit.overallScore}%
+                  </span>
+                </div>
+              </div>
+
+              {/* Scrollable 2-Way Chat Conversation Feed (shows user + bot + system) */}
+              <div
+                className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-2.5"
+                data-testid="overlay-chat-feed"
+              >
+                {chatMessages.length === 0 && !streamingThought && (
+                  <div className="text-xs text-[#7D786F] text-center py-8 leading-relaxed">
+                    Nhắn cho Shiro ở bên dưới hoặc bấm nút tương tác nhanh để xem bé phản ứng ngay lập tức.
+                  </div>
+                )}
+
+                {chatMessages.map((m) => (
+                  <div key={m.id} className={`flex flex-col gap-0.5 ${m.sender === 'user' ? 'items-end' : ''}`}>
+                    <div
+                      className={`flex items-center gap-1.5 text-[10.5px] text-[#7D786F] ${
+                        m.sender === 'user' ? 'justify-end' : 'justify-between w-full'
+                      }`}
+                    >
+                      <span
+                        className={`font-semibold ${
+                          m.sender === 'user'
+                            ? 'text-[#F9A8D4]'
+                            : m.sender === 'bot'
+                              ? 'text-[#E6C384]'
+                              : 'text-[#94A3B8]'
+                        }`}
+                      >
+                        {m.sender === 'user'
+                          ? 'Anh'
+                          : m.sender === 'bot'
+                            ? m.senderLabel || persona.name
+                            : 'Hệ thống'}
+                      </span>
+                      <span className="font-mono-num">Nước {m.moveNum}</span>
+                    </div>
+                    <div
+                      className={`rounded-xl px-3 py-2 text-xs leading-relaxed border ${
+                        m.sender === 'user'
+                          ? 'bg-[#2A1727] border-[#F472B6]/45 text-[#FCE7F3] max-w-[88%]'
+                          : m.sender === 'system'
+                            ? 'bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5]'
+                            : m.severity === 'brutal'
+                              ? 'bg-[#221216] border-[#DC2626]/45 text-[#FEF2F2]'
+                              : 'bg-[#171E2C] border-[#EDEAE4]/10 text-[#EDEAE4]'
+                      }`}
+                    >
+                      <div>{m.text}</div>
+                      {m.cognitive &&
+                        (m.cognitive.sweetTrapBadge ||
+                          m.cognitive.memoryBadge ||
+                          m.cognitive.milestoneTag ||
+                          m.cognitive.neuralTagVi ||
+                          m.cognitive.flavorLabelVi ||
+                          m.cognitive.tempoLabelVi ||
+                          m.cognitive.boardFactLine) && (
+                          <div className="mt-1 pt-1 border-t border-[#EDEAE4]/10 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-num">
+                            {m.cognitive.sweetTrapBadge && (
+                              <span className="text-[#FDA4AF] font-semibold">{m.cognitive.sweetTrapBadge}</span>
+                            )}
+                            {m.cognitive.memoryBadge && (
+                              <span
+                                className={`font-semibold ${
+                                  m.cognitive.memoryTier === 'CLEAR_MEMORY' ? 'text-[#6EE7B7]' : 'text-[#FCD34D]'
+                                }`}
+                              >
+                                {m.cognitive.memoryBadge}
+                                {m.cognitive.hasHesitate ? ' · khựng nhịp' : ''}
+                              </span>
+                            )}
+                            {m.cognitive.milestoneTag && (
+                              <span className="text-[#E6C384] font-semibold">{m.cognitive.milestoneTag}</span>
+                            )}
+                            {m.cognitive.neuralTagVi && (
+                              <span className="text-[#F472B6] font-semibold">{m.cognitive.neuralTagVi}</span>
+                            )}
+                            {m.cognitive.flavorLabelVi && (
+                              <span className="text-[#C4B5FD] font-semibold">{m.cognitive.flavorLabelVi}</span>
+                            )}
+                            {m.cognitive.tempoLabelVi && (
+                              <span className="text-[#67E8F9] font-semibold">{m.cognitive.tempoLabelVi}</span>
+                            )}
+                            {m.cognitive.facetLabel && (
+                              <span className="text-[#A5B4FC] font-semibold">{m.cognitive.facetLabel}</span>
+                            )}
+                            {m.cognitive.planStatus && m.cognitive.planStatus !== 'NONE' && (
+                              <span
+                                className={`font-semibold ${
+                                  m.cognitive.planStatus === 'OPPORTUNITY_OVERRIDE'
+                                    ? 'text-[#34D399]'
+                                    : m.cognitive.planStatus === 'DISRUPTED'
+                                      ? 'text-[#FBBF24]'
+                                      : 'text-[#67E8F9]'
+                                }`}
+                              >
+                                {m.cognitive.planStatus}
+                              </span>
+                            )}
+                            {m.cognitive.ifLineEn && (
+                              <span className="text-[#94A3B8] truncate max-w-full" title={m.cognitive.ifLineEn}>
+                                {m.cognitive.ifLineEn}
+                              </span>
+                            )}
+                            {m.cognitive.boardFactLine && (
+                              <span className="text-[#94A3B8] truncate max-w-full" title={`Caïssa-Lite: ${m.cognitive.boardFactLine}`}>
+                                Fact: {m.cognitive.boardFactLine}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                    </div>
+                  </div>
+                ))}
+
+                {streamingThought !== null && streamingThought.length > 0 && (
+                  <div className="flex flex-col gap-0.5" data-testid="shiro-streaming-thought">
+                    <div className="text-[10.5px] font-semibold text-[#67E8F9]">Kurogane Shiro đang lẩm bẩm...</div>
+                    <div className="rounded-xl px-3 py-2 text-xs leading-relaxed border bg-[#0D1F2D] border-[#38BDF8]/45 text-[#E0F2FE]">
+                      {streamingThought}▍
+                    </div>
+                  </div>
+                )}
+
+                <div ref={shiroEndRef} />
+              </div>
+
+              {/* 3 Shiro Interaction Buttons + 2-Way Chat Input Dock */}
+              <div className="px-3 py-2.5 border-t border-[#EDEAE4]/10 bg-[#0B101A] space-y-2 shrink-0">
+                <div className="flex items-center gap-1.5 overflow-x-auto" data-testid="soul-reaction-bar">
+                  <button
+                    type="button"
+                    data-testid="react-pat-btn"
+                    onClick={() => handleQuickReaction('pat')}
+                    title="Xoa đầu khen bé (giảm Cay cú, tăng mạnh Tự tin → dễ vào Autopilot~)"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/40 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">🍬</span>
+                    <span>Xoa đầu khen</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="react-tease-btn"
+                    onClick={() => handleQuickReaction('tease')}
+                    title="Chọc quê bé (+2.0 Cay cú → hóa Yandere khô máu~)"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/40 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">😜</span>
+                    <span>Chọc quê bé</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="react-draw-btn"
+                    onClick={() => handleQuickReaction('offer_draw')}
+                    title="Xin bé tha (Hòa): ưu thế/Yandere từ chối; mệt/lép miễn cưỡng tha"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#1C1F2B] hover:bg-[#172826] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">🏳️</span>
+                    <span>Xin bé tha (Hòa)</span>
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleShiroSubmit}
+                  className="flex items-center gap-1.5"
+                  data-testid="overlay-shiro-chat-form"
+                >
+                  <input
+                    type="text"
+                    data-testid="shiro-chat-input"
+                    value={shiroDraft}
+                    onChange={(e) => setShiroDraft(e.target.value)}
+                    placeholder={chatLang === 'vi' ? 'Nhắn cho Shiro... (Enter gửi)' : 'Message Shiro... (Enter to send)'}
+                    maxLength={240}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#080C14] border border-[#EDEAE4]/14 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70 focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="shiro-chat-send-btn"
+                    className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg bg-[#BE185D] hover:bg-[#DB2777] text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>{chatLang === 'vi' ? 'Gửi' : 'Send'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="ai-chat-toggle-btn"
+                    onClick={onToggleAiChat}
+                    title={
+                      cloudShiroConfigured
+                        ? 'Bật/Tắt cloud Qwen4-35B-A3B qua NVIDIA NIM'
+                        : 'Chưa gắn NVIDIA_API_KEY trên server — tự dùng Offline v4.1'
+                    }
+                    className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
+                      aiChatEnabled
+                        ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
+                        : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
+                    }`}
+                  >
+                    <Cloud className="w-3 h-3" />
+                    <span>{aiChatEnabled ? 'AI ON' : 'AI OFF'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="chat-lang-toggle"
+                    onClick={() => (onToggleChatLang ? onToggleChatLang() : onChangeChatLang(chatLang === 'vi' ? 'en' : 'vi'))}
+                    title="Switch Shiro chat language (EN default / VI backup)"
+                    className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
+                      chatLang === 'vi'
+                        ? 'bg-[#3B2507] border-[#FBBF24]/60 text-[#FEF3C7]'
+                        : 'bg-[#3B0D25] border-[#F472B6]/60 text-[#FCE7F3]'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3" />
+                    <span>{chatLang === 'vi' ? 'VI' : 'EN'}</span>
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
 
           {/* TAB 1: LIVE DIAGNOSTICS + SIMULATED OPPONENT CHAT BOX + ASCII + LOGS */}
           {drawerTab === 'live' && (
@@ -874,13 +1123,33 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
 
                 {/* Recent 2 sent chat lines */}
                 {botTaunts.length > 0 && (
-                  <div className="space-y-1 max-h-14 overflow-y-auto text-[11px]" data-testid="overlay-chat-feed">
+                  <div className="space-y-1 max-h-16 overflow-y-auto text-[11px]" data-testid="overlay-chat-feed">
                     {botTaunts.slice(-2).map((m) => (
-                      <div key={m.id} className="text-[#FDE2E2] truncate">
-                        <span className={`font-semibold ${m.senderLabel ? 'text-[#F9A8D4]' : 'text-[#C89B54]'}`}>
+                      <div
+                        key={m.id}
+                        className="text-[#FDE2E2] flex items-center gap-1.5 min-w-0"
+                        title={m.cognitive?.boardFactLine ? `Caïssa-Lite: ${m.cognitive.boardFactLine}` : undefined}
+                      >
+                        <span className={`font-semibold shrink-0 ${m.senderLabel ? 'text-[#F9A8D4]' : 'text-[#C89B54]'}`}>
                           {m.senderLabel ? 'shiro' : persona.handle}:
-                        </span>{' '}
-                        {m.text}
+                        </span>
+                        {m.cognitive?.sweetTrapBadge && (
+                          <span className="shrink-0 px-1 rounded bg-[#4A1D24] border border-[#F43F5E]/40 text-[9px] font-mono-num text-[#FDA4AF]">
+                            SWEET_TRAP
+                          </span>
+                        )}
+                        {m.cognitive?.memoryBadge && (
+                          <span
+                            className={`shrink-0 px-1 rounded border text-[9px] font-mono-num ${
+                              m.cognitive.memoryTier === 'CLEAR_MEMORY'
+                                ? 'bg-[#0F2D27] border-[#10B981]/40 text-[#6EE7B7]'
+                                : 'bg-[#3B2611] border-[#F59E0B]/45 text-[#FCD34D]'
+                            }`}
+                          >
+                            {m.cognitive.memoryTier === 'CLEAR_MEMORY' ? 'Nhớ rõ' : 'Khựng nhớ'}
+                          </span>
+                        )}
+                        <span className="truncate">{m.text}</span>
                       </div>
                     ))}
                   </div>
@@ -1043,6 +1312,112 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                 )}
               </div>
 
+              {/* Vi mạch Thần kinh Lai 24 Nơ-ron (8 Sensory → 12 LTC Liquid → 4 LIF Spiking) */}
+              {neuralReadout && (
+                <div
+                  className="rounded-lg bg-[#090E18] border border-[#38BDF8]/30 p-2.5 space-y-2 shrink-0"
+                  data-testid="neural-microcircuit-card"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-[#7DD3FC]">🧬 Vi mạch 24 Nơ-ron (LTC + LIF)</span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        data-testid="neural-spike-status"
+                        className={`font-mono-num text-[10px] font-bold ${
+                          neuralReadout.yandereSpike
+                            ? 'text-[#FDA4AF]'
+                            : neuralReadout.yandereRefractoryLeft > 0
+                              ? 'text-[#FCD34D]'
+                              : 'text-[#6EE7B7]'
+                        }`}
+                      >
+                        {neuralReadout.yandereSpike
+                          ? '⚡ Bùng nổ Yandere'
+                          : neuralReadout.yandereRefractoryLeft > 0
+                            ? `💤 Kỳ trơ (${neuralReadout.yandereRefractoryLeft}n)`
+                            : 'Ổn định'}
+                      </span>
+                      {onResetNeuralCore && (
+                        <button
+                          type="button"
+                          data-testid="reset-neural-core-btn"
+                          onClick={onResetNeuralCore}
+                          className="px-2 py-0.5 rounded bg-[#1A2233] hover:bg-[#253047] border border-[#EDEAE4]/20 text-[10px] font-semibold text-[#E2E8F0] cursor-pointer"
+                        >
+                          Reset Nơ-ron gốc
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    {[
+                      { key: 'da', label: 'Dopamine', val: neuralReadout.dopamine, color: 'bg-[#EC4899]' },
+                      { key: 'cort', label: 'Cortisol', val: neuralReadout.cortisol, color: 'bg-[#EF4444]' },
+                      { key: 'adr', label: 'Adrenaline', val: neuralReadout.adrenaline, color: 'bg-[#06B6D4]' },
+                    ].map((chem) => {
+                      const pct = Math.round(Math.max(0, Math.min(1, chem.val)) * 100);
+                      return (
+                        <div key={chem.key} className="flex items-center gap-2 text-[10px]">
+                          <span className="w-[62px] text-[#CBD5E1] font-medium shrink-0">{chem.label}</span>
+                          <div className="flex-1 h-1.5 rounded bg-[#151D2C] overflow-hidden">
+                            <div
+                              className={`h-full rounded transition-all duration-300 ${chem.color}`}
+                              style={{ width: `${Math.max(2, pct)}%` }}
+                            />
+                          </div>
+                          <span className="w-8 text-right font-mono-num text-[#F8FAFC] font-bold">{pct}%</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="space-y-1 pt-1 border-t border-white/5">
+                    <div className="flex items-center justify-between text-[9.5px] font-mono-num text-[#94A3B8]">
+                      <span>8 Cảm biến · 12 LTC · 4 LIF</span>
+                      <span>Bước #{neuralReadout.totalSteps}</span>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1" data-testid="neural-24-grid">
+                      {[...neuralReadout.sensory, ...neuralReadout.liquid, ...neuralReadout.motorU]
+                        .slice(0, 24)
+                        .map((pot, idx) => {
+                        const mag = Math.max(0, Math.min(1, Math.abs(pot)));
+                        const isSensory = idx < 8;
+                        const isLiquid = idx >= 8 && idx < 20;
+                        const label = isSensory
+                          ? SENSORY_LABELS_VI[idx]
+                          : isLiquid
+                            ? LIQUID_LABELS_VI[idx - 8]
+                            : MOTOR_LABELS_VI[idx - 20];
+                        const bgColor = isSensory
+                          ? `rgba(56, 189, 248, ${(0.18 + mag * 0.72).toFixed(2)})`
+                          : isLiquid
+                            ? pot >= 0
+                              ? `rgba(236, 72, 153, ${(0.18 + mag * 0.76).toFixed(2)})`
+                              : `rgba(239, 68, 68, ${(0.18 + mag * 0.76).toFixed(2)})`
+                            : `rgba(251, 191, 36, ${(0.22 + mag * 0.78).toFixed(2)})`;
+                        return (
+                          <div
+                            key={idx}
+                            title={`#${idx + 1} ${label}: ${pot.toFixed(2)}`}
+                            className="h-3.5 rounded-[3px] border border-white/15 flex items-center justify-center text-[8px] font-mono-num text-white/80"
+                            style={{ backgroundColor: bgColor }}
+                          >
+                            {isSensory ? 'S' : isLiquid ? 'L' : 'M'}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {neuralSleepNote && (
+                    <div className="text-[10px] font-mono-num text-[#6EE7B7] truncate" data-testid="neural-sleep-note">
+                      {neuralSleepNote}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Bẫy & Bài học đã nhớ (Ebbinghaus forgetting curve) */}
               <div className="rounded-lg bg-[#090E18] border border-[#10B981]/25 p-2.5 space-y-2 shrink-0" data-testid="remembered-traps-list">
                 <div className="flex items-center justify-between text-[11px] font-bold text-[#6EE7B7]">
@@ -1089,6 +1464,64 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                     })}
                   </div>
                 )}
+              </div>
+
+              {/* Unified Cognitive Loop: Opponent Weakness Profile + Adaptive Gambit Weights */}
+              <div className="rounded-lg bg-[#090E18] border border-[#C89B54]/25 p-2.5 space-y-2 shrink-0" data-testid="unified-cognitive-loop-card">
+                <div className="flex items-center justify-between text-[11px] font-bold text-[#E6C384]">
+                  <span>🔗 Vòng lặp Nhận thức</span>
+                  <span className="font-mono-num text-[10px] text-[#94A3B8]">
+                    Bắt bài: {brainSoulState.opponentWeaknesses?.recentExploitHits ?? 0}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] font-mono-num text-[#CBD5E1]">
+                  {(['fork', 'pin', 'back_rank', 'king_safety', 'time_trouble_blunder'] as WeaknessMotif[]).map((mk) => (
+                    <span key={mk}>
+                      {formatWeaknessMotifVi(mk)}: <strong className="text-[#FDE68A]">{brainSoulState.opponentWeaknesses?.motifs?.[mk] ?? 0}</strong>
+                    </span>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/5">
+                  {(['kings_gambit', 'smith_morra', 'stafford', 'budapest'] as GambitBranchKey[]).map((gk) => {
+                    const gw = brainSoulState.gambitWeights?.[gk];
+                    if (!gw) return null;
+                    return (
+                      <div key={gk} className="rounded-md bg-[#0E1523] border border-[#EDEAE4]/8 px-2 py-1 text-[10px]">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[#F6F2EA] font-semibold truncate">{gw.labelVi}</span>
+                          <span className={`font-mono-num font-bold shrink-0 ${gw.isPouting ? 'text-[#FCA5A5]' : 'text-[#6EE7B7]'}`}>
+                            {gw.weightMult.toFixed(2)}x
+                          </span>
+                        </div>
+                        <div className="font-mono-num text-[#94A3B8]">
+                          {gw.wins}W-{gw.draws}D-{gw.losses}L{gw.isPouting ? ' · Dỗi' : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/5">
+                  <div
+                    className="text-[10px] text-[#94A3B8] truncate min-w-0"
+                    title={lastAgencyNote || 'Cho Shiro chọn nước ngang cơ (≤0.15) và nhịp đánh trong ngưỡng an toàn.'}
+                  >
+                    {lastAgencyNote || 'Nước ngang cơ ≤0.15 · Nhịp 0.75–1.45x'}
+                  </div>
+                  {onToggleShiroAgency && (
+                    <button
+                      type="button"
+                      data-testid="shiro-agency-toggle"
+                      onClick={onToggleShiroAgency}
+                      className={`shrink-0 px-2 py-0.5 rounded-md border text-[10px] font-mono-num font-bold cursor-pointer transition-colors ${
+                        shiroAgencyEnabled
+                          ? 'bg-[#0F2B28] border-[#10B981]/50 text-[#6EE7B7] hover:bg-[#133834]'
+                          : 'bg-[#161B26] border-[#EDEAE4]/15 text-[#94A3B8] hover:text-[#EDEAE4]'
+                      }`}
+                    >
+                      Gu & Nhịp: {shiroAgencyEnabled ? 'BẬT' : 'TẮT'}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Thống kê sai lầm theo giai đoạn (phase_feedback) */}

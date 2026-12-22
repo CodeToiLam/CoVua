@@ -18,6 +18,8 @@ import {
   HumiliationTaunt,
   createHumanChatPacingState,
   generateHumiliationTaunt,
+  getShieldMaxCpLoss,
+  isCandidateSoundSac,
   scoreHumiliationMove,
 } from './humiliationEngine';
 import {
@@ -26,9 +28,21 @@ import {
   lookupSaltyPivot,
 } from './openingRepertoire';
 import {
+  AdaptiveGambitWeight,
   GAMBIT_BOOK_SUMMARY,
+  GambitBranchKey,
+  OpponentWeaknessProfile,
+  WeaknessMotif,
+  buildMilestoneTag,
+  computeOpponentExploitBias,
+  getEffectiveGambitWeight,
+  inferGambitBranchKey,
   shouldSaltyPivotOpening,
 } from './brainSoulArm';
+import {
+  ShiroIntentFlavor,
+  selectShiroFlavorMove,
+} from './shiroAgency';
 
 export interface HumanPersona {
   id: string;
@@ -87,6 +101,11 @@ export interface CognitiveDecision {
   entropy: number;
   taunt: HumiliationTaunt | null;
   emotion: EmotionState;
+  exploitBiasApplied?: number;
+  exploitMotif?: WeaknessMotif | null;
+  milestoneTag?: string;
+  flavorLabelVi?: string;
+  flavorReasonVi?: string;
 }
 
 export interface HumanLikenessAudit {
@@ -553,6 +572,14 @@ export class HumanMimicrySession {
       penalizedUci?: string;
       fatigue?: number;
     };
+    opponentWeaknessProfile?: OpponentWeaknessProfile;
+    gambitWeights?: Record<GambitBranchKey, AdaptiveGambitWeight>;
+    currentGameId?: number;
+    shiroAgencyEnabled?: boolean;
+    shiroFlavor?: ShiroIntentFlavor;
+    shiroFlavorFromChat?: boolean;
+    neuralYandereSpike?: boolean;
+    neuralYandereRefractory?: boolean;
   }): CognitiveDecision | null {
     const {
       chess,
@@ -562,10 +589,18 @@ export class HumanMimicrySession {
       secsLeft,
       totalSecs,
       oppThinkSec,
-      chatLang = 'vi',
+      chatLang = 'en',
       fastDemoScale = 0.52,
       tilt = 0,
       saltyPivot,
+      opponentWeaknessProfile,
+      gambitWeights,
+      currentGameId = 1,
+      shiroAgencyEnabled = true,
+      shiroFlavor = 'NONE',
+      shiroFlavorFromChat = false,
+      neuralYandereSpike = false,
+      neuralYandereRefractory = false,
     } = params;
 
     const cands = analysis.candidates;
@@ -588,20 +623,25 @@ export class HumanMimicrySession {
 
     this.updateEmotion(best.myEval, mvNum, oppBlundered);
 
-    // 1. Deterministic 4-Opening Cute Brutal Gambit Girl Repertoire
-    // White (always 1.e4): King's Gambit (Muzio khi Yandere) + Smith-Morra (+ Caro-Kann/French sidelines)
-    // Black: Stafford Gambit (né → Rousseau ...f5) + Budapest Gambit (+ Fajarowicz)
+    // 1. Deterministic 4-Opening Cute Brutal Gambit Girl Repertoire + Link 2 (Adaptive Gambit Weight / Pouting Pivot)
+    const normalRep = lookupRepertoire(chess.fen());
+    const branchKey = inferGambitBranchKey(normalRep?.choices?.[0]?.lineNameVi);
+    const adaptiveW = getEffectiveGambitWeight(gambitWeights, branchKey, currentGameId);
+    const shouldPivotForPout =
+      adaptiveW.isPouting && mvNum >= 3 && mvNum <= 5 && adaptiveW.consecutiveHeavyLosses >= 3;
     const pivotCandidate =
-      saltyPivot &&
-      shouldSaltyPivotOpening({
-        moveNumber: mvNum,
-        lossStreak: saltyPivot.lossStreak,
-        hasOpeningMemoryPenalty: saltyPivot.hasOpeningMemoryPenalty,
-        fatigue: saltyPivot.fatigue ?? 0,
-      })
+      shouldPivotForPout ||
+      (saltyPivot &&
+        shouldSaltyPivotOpening({
+          moveNumber: mvNum,
+          lossStreak: saltyPivot.lossStreak,
+          hasOpeningMemoryPenalty: saltyPivot.hasOpeningMemoryPenalty,
+          openingWeightMult: adaptiveW.weightMult,
+          fatigue: saltyPivot.fatigue ?? 0,
+        }))
         ? lookupSaltyPivot(chess.fen())
         : null;
-    const repEntry = pivotCandidate || lookupRepertoire(chess.fen());
+    const repEntry = pivotCandidate || normalRep;
     let chosen: EngineCandidate | null = null;
     let isBookMove = false;
     let openingLineVi: string | null = null;
@@ -622,6 +662,10 @@ export class HumanMimicrySession {
           continue;
         }
         let w = ch.weight;
+        const chBranch = inferGambitBranchKey(ch.lineNameVi);
+        if (chBranch && !pivotCandidate) {
+          w *= getEffectiveGambitWeight(gambitWeights, chBranch, currentGameId).weightMult;
+        }
         if (tilt >= 7 && ch.lineNameVi.includes('Muzio')) {
           w *= 2.4;
         }
@@ -740,18 +784,15 @@ export class HumanMimicrySession {
         ? clamp(baseTemp * 0.68, 0.24, 0.64)
         : baseTemp;
 
+    const legalCount = chess.moves().length;
+    const isSoundSacFlags = cands.map((c) => isCandidateSoundSac(c, best.myEval, isAnyShieldActive, false));
+
     for (let i = 0; i < cands.length; i++) {
       const c = cands[i];
       const pred = predEvals[i];
       const cpLoss = Math.max(0, best.myEval - c.myEval);
       const posPrior = scorePositionalPrior(chess, c.move, analysis.phase);
-      const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
-      const isSoundSac =
-        rawSac &&
-        c.leavesHanging &&
-        (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
-        (cpLoss <= (best.myEval >= 2.5 ? 0.05 : isAnyShieldActive ? 0.10 : 0.18) ||
-          (c.myMate !== null && c.myMate > 0));
+      const isSoundSac = isSoundSacFlags[i];
 
       // Keep rawLogits unshielded so Shannon entropy & OutOfBookCliff timing reflect true human complexity
       let baseLogit = posPrior * 1.1 - cpLoss * (oppBlundered ? 5.0 : isSoundSac ? 1.8 : allowSoftInacc ? 1.05 : 2.6 + eloNorm * 1.8);
@@ -767,8 +808,29 @@ export class HumanMimicrySession {
       const crueltyDamp = pred.crueltyScore > 0 && cpLoss > 0.10 ? Math.max(0.15, 1 - cpLoss * 2.4) : 1;
       let logit = baseLogit + pred.crueltyScore * crueltyDamp * this.persona.crueltyBias + pred.chaosScore * 0.45;
 
+      // [LINK 1] Opponent Weakness Exploit Bias (bounded cap <= 0.28, Top-4 natural candidates only)
+      if (i < 4 && opponentWeaknessProfile && !oppBlundered && cpLoss <= calmInaccuracyBudget + 0.12) {
+        const motifStrings = [
+          ...c.motifs.map((m) => `${m.type} ${m.labelVi}`),
+          ...(c.san.includes('+') ? ['king_safety'] : []),
+        ];
+        const ex = computeOpponentExploitBias(opponentWeaknessProfile, motifStrings);
+        if (ex.bias > 0) {
+          logit += ex.bias;
+        }
+      }
+
       if (c.move.captured || c.san.includes('+') || isSoundSac) logit += this.persona.attackBias * 1.15;
       if (c.move.flags.includes('k') || c.move.flags.includes('q')) logit += this.persona.solidBias;
+
+      // [NEURAL m0] Yandere Berserk Spike (Top-4 aggressive bias) vs Refractory cooldown (2 moves timid)
+      if (i < 4 && cpLoss <= naturalInaccuracyBudget + 0.14) {
+        if (neuralYandereSpike && (c.move.captured || c.san.includes('+') || isSoundSac)) {
+          logit += 0.32;
+        } else if (neuralYandereRefractory && (c.move.captured || c.san.includes('+') || isSoundSac)) {
+          logit -= 0.18;
+        }
+      }
 
       // Precision Shield (<=20 moves OR Tactical !! 5-move / ! 3-move shield)
       if (isAnyShieldActive) {
@@ -827,30 +889,19 @@ export class HumanMimicrySession {
       } else {
         let candidatePool = probs.map((pr, idx) => ({ pr, idx }));
         if (isAnyShieldActive) {
+          const shieldedMaxLoss = getShieldMaxCpLoss({
+            tacticalShieldActive: isTacticalShieldActive,
+            earlyShieldActive: isEarlyShieldActive,
+            crushing: best.myEval >= 3.2,
+            hasSoundSac: false,
+            oppBlundered,
+          });
           const shielded = candidatePool.filter(({ idx }) => {
             if (idx === 0) return true;
             const c = cands[idx];
-            const cpLoss = Math.max(0, best.myEval - c.myEval);
-            const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
-            const isSac =
-              rawSac &&
-              c.leavesHanging &&
-              (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
-              (cpLoss <= (best.myEval >= 2.5 ? 0.05 : 0.10) || (c.myMate !== null && c.myMate > 0));
-            const maxAllowed = isTacticalShieldActive
-              ? best.myEval >= 3.2
-                ? 0.18
-                : oppBlundered
-                  ? 0.12
-                  : 0.15
-              : best.myEval >= 3.2
-                ? 0.30
-                : oppBlundered
-                  ? 0.18
-                  : 0.24;
             if (c.myMate !== null && c.myMate < 0) return false;
-            if (c.leavesHanging && !isSac) return false;
-            return cpLoss <= maxAllowed;
+            if (c.leavesHanging && !isSoundSacFlags[idx]) return false;
+            return Math.max(0, best.myEval - c.myEval) <= shieldedMaxLoss;
           });
           if (shielded.length > 0) candidatePool = shielded;
         } else {
@@ -859,16 +910,9 @@ export class HumanMimicrySession {
           const sane = candidatePool.filter(({ idx }) => {
             if (idx === 0) return true;
             const c = cands[idx];
-            const cpLoss = Math.max(0, best.myEval - c.myEval);
-            const rawSac = c.motifs.some((m) => m.type === 'SACRIFICE');
-            const isSac =
-              rawSac &&
-              c.leavesHanging &&
-              (c.myEval >= 0.0 || (c.myMate !== null && c.myMate > 0)) &&
-              (cpLoss <= (best.myEval >= 2.5 ? 0.05 : 0.18) || (c.myMate !== null && c.myMate > 0));
             if (!bestHasNegMate && c.myMate !== null && c.myMate < 0) return false;
-            if (c.leavesHanging && !isSac) return false;
-            return cpLoss <= unshieldedMax;
+            if (c.leavesHanging && !isSoundSacFlags[idx]) return false;
+            return Math.max(0, best.myEval - c.myEval) <= unshieldedMax;
           });
           if (sane.length > 0) candidatePool = sane;
         }
@@ -898,6 +942,63 @@ export class HumanMimicrySession {
       }
     }
 
+    // [SAFE FLAVOR OVERRIDE] Only swap among equal-eval safe Top-3 candidates (0 LLM tokens)
+    let flavorLabelVi = '';
+    let flavorReasonVi = '';
+    if (
+      shiroAgencyEnabled &&
+      shiroFlavor !== 'NONE' &&
+      !isBookMove &&
+      !chess.inCheck() &&
+      cands.length >= 2 &&
+      chosen
+    ) {
+      const toEp = (ev: number, m: number | null) => {
+        if (m !== null) return m > 0 ? 1 : 0;
+        return 1 / (1 + Math.exp(-ev * 0.85));
+      };
+      const bestEp = toEp(best.myEval, best.myMate);
+      const turnColor = chess.turn();
+      const flavorCands = cands.slice(0, 3).map((c) => {
+        const myEp = toEp(c.myEval, c.myMate);
+        return {
+          uci: c.uci,
+          san: c.san,
+          piece: c.move.piece,
+          fromSquare: c.move.from,
+          toSquare: c.move.to,
+          myEval: c.myEval,
+          myMate: c.myMate,
+          epLoss: Math.max(0, bestEp - myEp),
+          leavesHanging: c.leavesHanging,
+          isCapture: Boolean(c.move.captured),
+          isCheck: c.san.includes('+') || c.san.includes('#'),
+          isCastling: c.san === 'O-O' || c.san === 'O-O-O' || c.move.flags.includes('k') || c.move.flags.includes('q'),
+          isQueenTrade: c.move.piece === 'q' && c.move.captured === 'q',
+          color: turnColor,
+        };
+      });
+      const flavorRes = selectShiroFlavorMove({
+        topCandidates: flavorCands,
+        bestEval: best.myEval,
+        currentChosenUci: chosen.uci,
+        secsLeft,
+        inCheck: chess.inCheck(),
+        isMateThreat: best.myMate !== null && best.myMate < 0,
+        isBookMove,
+        flavor: shiroFlavor,
+        fromChat: shiroFlavorFromChat,
+      });
+      if (flavorRes.applied && flavorRes.selectedUci) {
+        const swapped = cands.find((c) => c.uci === flavorRes.selectedUci);
+        if (swapped) {
+          chosen = swapped;
+          flavorLabelVi = flavorRes.labelVi;
+          flavorReasonVi = flavorRes.reasonVi;
+        }
+      }
+    }
+
     const chosenIdx = cands.indexOf(chosen);
     const chosenPred = chosenIdx >= 0 ? predEvals[chosenIdx] : predEvals[0];
     isPredatorMode = chosenPred.predatorActive;
@@ -914,7 +1015,7 @@ export class HumanMimicrySession {
       afterEvalMy: chosen.myEval,
       afterMateMy: chosen.myMate,
       bestUci: best.uci,
-      legalCount: chess.moves().length,
+      legalCount,
       isBook: isBookMove,
       isSacrifice: chosen.motifs.some((m) => m.type === 'SACRIFICE'),
     });
@@ -980,6 +1081,23 @@ export class HumanMimicrySession {
     if (isTacticalShieldActive && activeShieldSource) {
       finalDelayFactors.push(`Shield${activeShieldSource}(${activeShieldRemaining})`);
     }
+    if (flavorLabelVi) {
+      finalDelayFactors.push('Flavor');
+    }
+
+    const chosenExploit =
+      chosen && opponentWeaknessProfile
+        ? computeOpponentExploitBias(opponentWeaknessProfile, [
+            ...chosen.motifs.map((m) => `${m.type} ${m.labelVi}`),
+            ...(chosen.san.includes('+') ? ['king_safety'] : []),
+          ])
+        : { bias: 0, matchedMotif: null };
+    let milestoneTag = '';
+    if (isSaltyPivot && adaptiveW.isPouting) {
+      milestoneTag = buildMilestoneTag({ kind: 'GAMBIT_POUT_PIVOT' });
+    } else if (chosenExploit.bias >= 0.12 && chosenExploit.matchedMotif) {
+      milestoneTag = buildMilestoneTag({ kind: 'EXPLOITED_WEAKNESS', motif: chosenExploit.matchedMotif });
+    }
 
     return {
       candidate: chosen,
@@ -1007,6 +1125,11 @@ export class HumanMimicrySession {
       entropy,
       taunt,
       emotion: { ...this.emotion },
+      exploitBiasApplied: chosenExploit.bias,
+      exploitMotif: chosenExploit.matchedMotif,
+      milestoneTag,
+      flavorLabelVi: flavorLabelVi || undefined,
+      flavorReasonVi: flavorReasonVi || undefined,
     };
   }
 

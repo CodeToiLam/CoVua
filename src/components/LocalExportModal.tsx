@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { generateUpgradedPythonSuite } from '../engine/pythonSuiteGenerator';
+import React, { useEffect, useState } from 'react';
+import { LocalPythonFile, loadUpgradedPythonSuite } from '../engine/pythonSuiteGenerator';
 import { HumiliationLevel } from '../engine/humiliationEngine';
 import { PhantomCrestSvg } from './ChessPieces';
 import { Check, Copy, Download, X, Terminal, ShieldAlert } from 'lucide-react';
@@ -20,23 +20,36 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [copiedFile, setCopiedFile] = useState<string | null>(null);
   const [downloadedFile, setDownloadedFile] = useState<string | null>(null);
+  const [files, setFiles] = useState<LocalPythonFile[]>([]);
+  const [loading, setLoading] = useState(false);
 
-  const files = useMemo(
-    () =>
-      generateUpgradedPythonSuite({
-        stockfishName: 'stockfish-windows-x86-64-universal.exe',
-        maiaModelDir: 'UofTCSSLab__Maia3-79M',
-        defaultHumiliation: humiliationLevel,
-        defaultElo,
-      }),
-    [humiliationLevel, defaultElo]
-  );
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setLoading(true);
+    loadUpgradedPythonSuite({
+      stockfishName: 'stockfish-windows-x86-64-universal.exe',
+      maiaModelDir: 'UofTCSSLab__Maia3-79M',
+      defaultHumiliation: humiliationLevel,
+      defaultElo,
+    })
+      .then((loaded) => {
+        if (active) setFiles(loaded);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, humiliationLevel, defaultElo]);
 
   if (!open) return null;
 
   const current = files[selectedIdx] || files[0];
 
   const handleCopy = async () => {
+    if (!current) return;
     try {
       await navigator.clipboard.writeText(current.code);
       setCopiedFile(current.filename);
@@ -145,52 +158,62 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
             <button
               type="button"
               onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1C2332] hover:bg-[#262F42] border border-[#EDEAE4]/12 text-xs font-semibold text-[#EDEAE4] cursor-pointer whitespace-nowrap"
+              disabled={!current}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1C2332] hover:bg-[#262F42] disabled:opacity-45 border border-[#EDEAE4]/12 text-xs font-semibold text-[#EDEAE4] cursor-pointer whitespace-nowrap"
             >
-              {copiedFile === current.filename ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5 text-[#C89B54]" />}
-              <span>{copiedFile === current.filename ? 'Đã sao chép' : 'Sao chép mã'}</span>
+              {current && copiedFile === current.filename ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5 text-[#C89B54]" />}
+              <span>{current && copiedFile === current.filename ? 'Đã sao chép' : 'Sao chép mã'}</span>
             </button>
 
             <button
               type="button"
-              onClick={() => handleDownload(current.filename, current.code)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#C89B54] hover:bg-[#D5AA66] text-xs font-bold text-[#0B0D11] cursor-pointer whitespace-nowrap"
+              onClick={() => current && handleDownload(current.filename, current.code)}
+              disabled={!current}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#C89B54] hover:bg-[#D5AA66] disabled:opacity-45 text-xs font-bold text-[#0B0D11] cursor-pointer whitespace-nowrap"
             >
-              {downloadedFile === current.filename ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
-              <span>{downloadedFile === current.filename ? 'Đã tải xuống' : `Tải ${current.filename}`}</span>
+              {current && downloadedFile === current.filename ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+              <span>{current ? (downloadedFile === current.filename ? 'Đã tải xuống' : `Tải ${current.filename}`) : 'Đang nạp...'}</span>
             </button>
           </div>
         </div>
 
         {/* File Summary & Code */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div className="px-6 py-3 border-b border-[#EDEAE4]/8 bg-[#131720] space-y-1.5">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-[#F6F2EA]">{current.titleVi}</span>
-              <span className="text-[10px] font-mono-num font-bold px-2 py-0.5 rounded bg-[#1E2534] text-[#C89B54]">
-                {current.badge}
-              </span>
+          {!current || loading ? (
+            <div className="flex-1 flex items-center justify-center bg-[#0A0C10] text-xs font-mono-num text-[#A39E93]">
+              Đang nạp trực tiếp mã nguồn gốc từ repo...
             </div>
-            <p className="text-xs text-[#A39E93] leading-relaxed">{current.descriptionVi}</p>
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#C89B54] pt-0.5">
-              {current.highlightsVi.map((h, i) => (
-                <span key={i}>• {h}</span>
-              ))}
-            </div>
-          </div>
+          ) : (
+            <>
+              <div className="px-6 py-3 border-b border-[#EDEAE4]/8 bg-[#131720] space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-[#F6F2EA]">{current.titleVi}</span>
+                  <span className="text-[10px] font-mono-num font-bold px-2 py-0.5 rounded bg-[#1E2534] text-[#C89B54]">
+                    {current.badge}
+                  </span>
+                </div>
+                <p className="text-xs text-[#A39E93] leading-relaxed">{current.descriptionVi}</p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#C89B54] pt-0.5">
+                  {current.highlightsVi.map((h, i) => (
+                    <span key={i}>• {h}</span>
+                  ))}
+                </div>
+              </div>
 
-          <div className="flex-1 overflow-auto bg-[#0A0C10] p-5">
-            <pre className="text-xs font-mono-num text-[#D6D0C4] leading-relaxed whitespace-pre">
-              <code>{current.code}</code>
-            </pre>
-          </div>
+              <div className="flex-1 overflow-auto bg-[#0A0C10] p-5">
+                <pre className="text-xs font-mono-num text-[#D6D0C4] leading-relaxed whitespace-pre">
+                  <code>{current.code}</code>
+                </pre>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Compact Hotkey Footer */}
         <div className="px-6 py-2 border-t border-[#EDEAE4]/8 bg-[#0F1219] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8E99AD]">
           <span className="inline-flex items-center gap-1.5">
             <ShieldAlert className="w-3.5 h-3.5 text-[#C89B54]" />
-            Đặt cả 4 file cùng thư mục với <code className="font-mono-num text-[#EDEAE4]">chess_assistant.py</code> rồi chạy <code className="font-mono-num text-[#C89B54]">build.bat</code> (hoặc <code className="font-mono-num text-[#C89B54]">upgrade_and_build.bat</code>).
+            Đặt đủ {files.length || 7} file cùng thư mục với <code className="font-mono-num text-[#EDEAE4]">chess_assistant.py</code> rồi chạy <code className="font-mono-num text-[#C89B54]">build.bat</code> (hoặc <code className="font-mono-num text-[#C89B54]">upgrade_and_build.bat</code>).
           </span>
           <span className="font-mono-num text-[#C89B54]">
             Alt+6 Chat · Alt+7 Tìm ô chat · Shift+Alt+7 Ghim tay · Alt+8 Trêu ngay

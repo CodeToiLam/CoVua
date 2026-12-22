@@ -3,25 +3,37 @@ import assert from 'node:assert/strict';
 import { Chess } from 'chess.js';
 import {
   GAMBIT_BOOK_SUMMARY,
+  EXPLOIT_BIAS_MAX_CAP,
   applyPlayerReaction,
   buildArmCommand,
+  buildMilestoneTag,
+  classifyMuscleMemory,
   computeAccuracyCeilingTempBump,
   computeAttentionFatigueCost,
+  computeOpponentExploitBias,
   createInitialBrainSoulState,
+  createInitialGambitWeights,
+  createInitialOpponentWeaknesses,
+  decayGambitWeights,
   detectHumanTouchDrift,
   ebbinghausRetention,
   finalizeGameBrainSoul,
   getCuteMoodDisplay,
+  inferGambitBranchKey,
   isFailsafeCorner,
   isPointInBoardBbox,
+  loadBrainSoulState,
   normalizeFenKey,
   pickContextualBark,
+  recordOpponentWeakness,
   selectHumanFixMove,
   selectWorstMistakes,
   shouldSaltyPivotOpening,
+  updateAdaptiveGambitWeight,
   updateStabilityOnRehit,
   verifyVisionSanity,
 } from './brainSoulArm';
+import { computeMuscleMemoryCursorProfile } from './sigmaDriftCursor';
 import { isQueenTradeOffer, scoreGambitKingHuntBias } from './chessCore';
 
 test('Ebbinghaus retention decays over games and strengthens on re-hit', () => {
@@ -265,4 +277,94 @@ test('4-Layer Safety Locks catch corner (0,0), >25px drift, out-of-ROI clicks, a
   const res = verifyVisionSanity(bad, base);
   assert.equal(res.ok, false);
   assert.equal(res.mismatch, 6);
+});
+
+test('Unified Cognitive Loop: all 4 neural links, SigmaDrift muscle memory, and legacy 4.1 migration', () => {
+  // Link 1: bounded opponent exploit bias (<= 0.28)
+  let weak = createInitialOpponentWeaknesses();
+  weak = recordOpponentWeakness(weak, 'pin', 'kings_gambit', 3);
+  weak = recordOpponentWeakness(weak, 'pin', 'kings_gambit', 4);
+  weak = recordOpponentWeakness(weak, 'fork', 'smith_morra', 5);
+  const eb = computeOpponentExploitBias(weak, ['đòn ghim']);
+  assert.equal(eb.matchedMotif, 'pin');
+  assert.ok(eb.bias > 0 && eb.bias <= EXPLOIT_BIAS_MAX_CAP);
+  assert.equal(computeOpponentExploitBias(weak, ['back_rank']).bias, 0);
+
+  // Link 2: adaptive gambit weight drops & pouts after >= 3 heavy losses, then decays back
+  assert.equal(inferGambitBranchKey("King's Gambit · Muzio"), 'kings_gambit');
+  assert.equal(inferGambitBranchKey('Smith-Morra Gambit'), 'smith_morra');
+  assert.equal(inferGambitBranchKey('Stafford Gambit'), 'stafford');
+  assert.equal(inferGambitBranchKey('Budapest Gambit'), 'budapest');
+
+  let gw = createInitialGambitWeights(1).kings_gambit;
+  for (const gid of [1, 2, 3]) {
+    gw = updateAdaptiveGambitWeight(gw, 'loss', gid, true);
+  }
+  assert.equal(gw.isPouting, true);
+  assert.ok(gw.weightMult <= 0.45 && gw.weightMult >= 0.35);
+  const decayed = decayGambitWeights({ ...createInitialGambitWeights(1), kings_gambit: gw }, 25).kings_gambit;
+  assert.ok(decayed.weightMult > 0.85);
+  assert.equal(decayed.isPouting, false);
+
+  // Link 3: short milestone tag (~8-12 tokens)
+  const tagPin = buildMilestoneTag({ kind: 'EXPLOITED_WEAKNESS', motif: 'pin' });
+  assert.match(tagPin, /đòn ghim/);
+  assert.ok(tagPin.length <= 64);
+
+  // Link 4: muscle memory snap vs double-take pullback
+  const mmLearn = classifyMuscleMemory(1, 6.0, 0.4);
+  assert.equal(mmLearn.tier, 'LEARNING');
+  assert.equal(mmLearn.cursorStyle, 'memory_double_take');
+  const mmMaster = classifyMuscleMemory(4, 15.0, 0.75);
+  assert.equal(mmMaster.tier, 'MASTERED');
+  assert.equal(mmMaster.cursorStyle, 'muscle_memory_snap');
+
+  const cpLearn = computeMuscleMemoryCursorProfile(1, 6.0, 0.4);
+  const cpMaster = computeMuscleMemoryCursorProfile(4, 15.0, 0.75);
+  assert.equal(cpLearn.hesitatePullback, true);
+  assert.equal(cpMaster.hesitatePullback, false);
+  assert.ok(cpMaster.urgencyMult > cpLearn.urgencyMult);
+
+  const armSnap = buildArmCommand({
+    move: 'd2d3',
+    temptedBadMove: 'f3g5',
+    baseDelaySec: 1.4,
+    isMemoryAvoid: true,
+    memoryHitCount: 4,
+    memoryStability: 14,
+    memoryRetention: 0.7,
+    tilt: 2,
+    rng: () => 0.5,
+  });
+  assert.equal(armSnap.cursorStyle, 'muscle_memory_snap');
+  assert.ok(armSnap.preDelaySec <= 0.6);
+
+  // Legacy 4.1 localStorage backward-compatible migration
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const legacyPayload = JSON.stringify({
+    version: '4.1',
+    currentGameId: 9,
+    soul: { tilt: 2.5, confidence: 6.2, fatigue: 1.1, winStreak: 1, gamesInSession: 2, lastPlayedAt: 1000, recentAccs: [84], barkCooldowns: {} },
+    mistakes: [{ fenKey: 'old w - -', phase: 'middlegame', badMove: 'f3g5', humanFixMove: 'd2d3', motifTag: 'pin', epLoss: 0.14, hitCount: 2, stability: 8, lastSeenGameId: 7, lastTs: 999 }],
+    phaseFeedback: {},
+  });
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: () => legacyPayload,
+      setItem: () => undefined,
+    },
+  };
+  try {
+    const migrated = loadBrainSoulState();
+    assert.equal(migrated.currentGameId, 9);
+    assert.equal(migrated.mistakes.length, 1);
+    assert.equal(migrated.opponentWeaknesses.motifs.pin, 0);
+    assert.equal(migrated.gambitWeights.kings_gambit.weightMult, 1.0);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
 });

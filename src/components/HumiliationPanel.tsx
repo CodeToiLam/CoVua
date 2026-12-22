@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MoveClassification, PositionAnalysis } from '../engine/chessCore';
 import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
 import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
 import { BulletTelemetrySnapshot } from '../engine/bulletPredictor';
-import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap, Cloud, Send } from 'lucide-react';
+import { ShiroCognitiveMeta } from '../engine/shiroTalkEngine';
+import { FacetState } from '../engine/shiroFacetsPlan';
+import { PlayerReactionAction } from '../engine/brainSoulArm';
+import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap, Cloud, Globe, Send } from 'lucide-react';
 
 export interface ChatEntry {
   id: string;
@@ -12,6 +15,7 @@ export interface ChatEntry {
   text: string;
   moveNum: number;
   severity: 'smirk' | 'bite' | 'brutal' | 'info';
+  cognitive?: ShiroCognitiveMeta;
 }
 
 export interface MoveRecord {
@@ -66,8 +70,11 @@ interface HumiliationPanelProps {
   aiChatEnabled?: boolean;
   cloudShiroConfigured?: boolean;
   onToggleAiChat?: () => void;
+  onToggleChatLang?: () => void;
   onSendShiroChat?: (message: string) => void;
+  onPlayerReaction?: (action: PlayerReactionAction) => void;
   streamingThought?: string | null;
+  facetState?: FacetState;
 }
 
 export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
@@ -98,11 +105,21 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
   aiChatEnabled = true,
   cloudShiroConfigured = false,
   onToggleAiChat,
+  onToggleChatLang,
   onSendShiroChat,
+  onPlayerReaction,
   streamingThought = null,
+  facetState,
 }) => {
   const [activeTab, setActiveTab] = useState<'humiliate' | 'analysis' | 'mimicry'>('humiliate');
   const [chatDraft, setChatDraft] = useState<string>('');
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'humiliate') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [activeTab, chatMessages.length, isBotTypingChat, streamingThought]);
 
   const submitChatDraft = (e: React.FormEvent) => {
     e.preventDefault();
@@ -254,6 +271,14 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
               >
                 {cuteMoodLabel || emotion.moodLabelVi}
               </span>
+              {facetState && (
+                <span
+                  data-testid="arena-facet-badge"
+                  className="font-mono-num text-[9.5px] font-bold px-1.5 py-0.5 rounded border border-[#38BDF8]/40 bg-[#0F172A] text-[#7DD3FC]"
+                >
+                  {facetState.badgeLabel}
+                </span>
+              )}
               {isAutopilot && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -397,7 +422,60 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                           : 'bg-[#191E2A] border-[#EDEAE4]/10 text-[#EDEAE4]'
                   }`}
                 >
-                  {msg.text}
+                  <div>{msg.text}</div>
+                  {msg.cognitive &&
+                    (msg.cognitive.sweetTrapBadge ||
+                      msg.cognitive.memoryBadge ||
+                      msg.cognitive.milestoneTag ||
+                      msg.cognitive.flavorLabelVi ||
+                      msg.cognitive.tempoLabelVi ||
+                      msg.cognitive.boardFactLine) && (
+                      <div
+                        className="mt-1.5 pt-1.5 border-t border-[#EDEAE4]/10 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-num"
+                        data-testid="shiro-cognitive-chips"
+                      >
+                        {msg.cognitive.sweetTrapBadge && (
+                          <span className="text-[#FDA4AF] font-semibold">
+                            {msg.cognitive.sweetTrapBadge}
+                          </span>
+                        )}
+                        {msg.cognitive.memoryBadge && (
+                          <span
+                            className={`font-semibold ${
+                              msg.cognitive.memoryTier === 'CLEAR_MEMORY'
+                                ? 'text-[#6EE7B7]'
+                                : 'text-[#FCD34D]'
+                            }`}
+                          >
+                            {msg.cognitive.memoryBadge}
+                            {msg.cognitive.hasHesitate ? ' · khựng nhịp' : ''}
+                          </span>
+                        )}
+                        {msg.cognitive.milestoneTag && (
+                          <span className="text-[#E6C384] font-semibold">
+                            {msg.cognitive.milestoneTag}
+                          </span>
+                        )}
+                        {msg.cognitive.flavorLabelVi && (
+                          <span className="text-[#C4B5FD] font-semibold">
+                            {msg.cognitive.flavorLabelVi}
+                          </span>
+                        )}
+                        {msg.cognitive.tempoLabelVi && (
+                          <span className="text-[#67E8F9] font-semibold">
+                            {msg.cognitive.tempoLabelVi}
+                          </span>
+                        )}
+                        {msg.cognitive.boardFactLine && (
+                          <span
+                            className="text-[#94A3B8] truncate max-w-full"
+                            title={`Caïssa-Lite: ${msg.cognitive.boardFactLine}`}
+                          >
+                            Fact: {msg.cognitive.boardFactLine}
+                          </span>
+                        )}
+                      </div>
+                    )}
                 </div>
               </div>
             ))}
@@ -420,53 +498,107 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                 <span>{persona.name} đang gõ tin nhắn theo nhịp WPM người thật...</span>
               </div>
             )}
+            <div ref={chatEndRef} />
           </div>
 
-          {/* 2-Way Chat Input with Shiro + AI Chat Toggle */}
-          {onSendShiroChat && (
-            <form
-              onSubmit={submitChatDraft}
-              className="px-3 py-2 border-t border-[#EDEAE4]/8 bg-[#0C1018] flex items-center gap-1.5"
-              data-testid="arena-shiro-chat-form"
-            >
-              <input
-                type="text"
-                data-testid="shiro-chat-input"
-                value={chatDraft}
-                onChange={(e) => setChatDraft(e.target.value)}
-                placeholder="Nhắn cho Shiro..."
-                maxLength={240}
-                className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#131823] border border-[#EDEAE4]/12 text-xs text-[#EDEAE4] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70"
-              />
-              <button
-                type="submit"
-                data-testid="shiro-chat-send-btn"
-                className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg bg-[#BE185D] hover:bg-[#DB2777] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-              >
-                <Send className="w-3 h-3" />
-                <span>Gửi</span>
-              </button>
-              {onToggleAiChat && (
-                <button
-                  type="button"
-                  data-testid="ai-chat-toggle-btn"
-                  onClick={onToggleAiChat}
-                  title={
-                    cloudShiroConfigured
-                      ? 'Bật/Tắt cloud Qwen4-35B-A3B (NVIDIA NIM)'
-                      : 'Chưa cấu hình NVIDIA_API_KEY trên server — đang dùng Offline v4.1'
-                  }
-                  className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors ${
-                    aiChatEnabled
-                      ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
-                      : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
-                  }`}
-                >
-                  <Cloud className="w-3 h-3" />
-                  <span>{aiChatEnabled ? 'AI ON' : 'AI OFF'}</span>
-                </button>
+          {/* Shiro Quick Interaction Bar + 2-Way Chat Input */}
+          {(onPlayerReaction || onSendShiroChat) && (
+            <div className="border-t border-[#EDEAE4]/10 bg-[#0C1018] px-3 py-2 space-y-1.5">
+              {onPlayerReaction && (
+                <div className="flex items-center gap-1.5 overflow-x-auto" data-testid="soul-reaction-bar">
+                  <button
+                    type="button"
+                    data-testid="react-pat-btn"
+                    onClick={() => onPlayerReaction('pat')}
+                    title="Xoa đầu khen bé (-2.0 Cay cú, +2.2 Tự tin → Autopilot)"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/40 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">🍬</span>
+                    <span>Xoa đầu khen</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="react-tease-btn"
+                    onClick={() => onPlayerReaction('tease')}
+                    title="Chọc quê bé (+2.0 Cay cú → Yandere khô máu)"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/40 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">😜</span>
+                    <span>Chọc quê bé</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="react-draw-btn"
+                    onClick={() => onPlayerReaction('offer_draw')}
+                    title="Xin bé tha (Hòa)"
+                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#1C1F2B] hover:bg-[#172826] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <span aria-hidden="true">🏳️</span>
+                    <span>Xin bé tha (Hòa)</span>
+                  </button>
+                </div>
               )}
-            </form>
+
+              {onSendShiroChat && (
+                <form
+                  onSubmit={submitChatDraft}
+                  className="flex items-center gap-1.5"
+                  data-testid="arena-shiro-chat-form"
+                >
+                  <input
+                    type="text"
+                    data-testid="shiro-chat-input"
+                    value={chatDraft}
+                    onChange={(e) => setChatDraft(e.target.value)}
+                    placeholder="Nhắn cho Shiro..."
+                    maxLength={240}
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#131823] border border-[#EDEAE4]/14 text-xs text-[#EDEAE4] placeholder-[#64748B] focus:outline-none focus:border-[#F472B6]/70 focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="shiro-chat-send-btn"
+                    className="inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg bg-[#BE185D] hover:bg-[#DB2777] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#C89B54]"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>Gửi</span>
+                  </button>
+                  {onToggleAiChat && (
+                    <button
+                      type="button"
+                      data-testid="ai-chat-toggle-btn"
+                      onClick={onToggleAiChat}
+                      title={
+                        cloudShiroConfigured
+                          ? 'Bật/Tắt cloud Qwen4-35B-A3B (NVIDIA NIM)'
+                          : 'Chưa cấu hình NVIDIA_API_KEY trên server — đang dùng Offline v4.1'
+                      }
+                      className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
+                        aiChatEnabled
+                          ? 'bg-[#0C2D3E] border-[#38BDF8]/65 text-[#BAE6FD]'
+                          : 'bg-[#171C26] border-[#EDEAE4]/14 text-[#94A3B8]'
+                      }`}
+                    >
+                      <Cloud className="w-3 h-3" />
+                      <span>{aiChatEnabled ? 'AI ON' : 'AI OFF'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="chat-lang-toggle"
+                    onClick={() => (onToggleChatLang ? onToggleChatLang() : onChangeChatLang(chatLang === 'vi' ? 'en' : 'vi'))}
+                    title="Switch Shiro chat language (EN default / VI backup)"
+                    className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
+                      chatLang === 'vi'
+                        ? 'bg-[#3B2507] border-[#FBBF24]/60 text-[#FEF3C7]'
+                        : 'bg-[#3B0D25] border-[#F472B6]/60 text-[#FCE7F3]'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3" />
+                    <span>{chatLang === 'vi' ? 'VI' : 'EN'}</span>
+                  </button>
+                </form>
+              )}
+            </div>
           )}
 
           {/* Compact Live Move Strip at bottom of Tab 1 */}

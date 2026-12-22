@@ -970,6 +970,10 @@ def execute_arm_command(
     tempted_raw = payload.get("tempted_bad_move", "") or ""
     cursor_style = str(payload.get("cursor_style", "normal") or "normal")
     pre_delay_sec = max(0.0, float(payload.get("pre_delay_sec", 0.0) or 0.0))
+    vel_mult = max(0.80, min(1.35, float(payload.get("cursor_velocity_mult", 1.0) or 1.0)))
+    tremor_mult = max(0.75, min(1.65, float(payload.get("cursor_tremor_mult", 1.0) or 1.0)))
+    setattr(auto_player_cls, "_neural_vel_mult", vel_mult)
+    setattr(auto_player_cls, "_neural_tremor_mult", tremor_mult)
 
     if not move_raw:
         return False, "empty_move"
@@ -981,8 +985,10 @@ def execute_arm_command(
     # [SAFETY LOCK 2] Kiem tra abort & failsafe truoc khi ngu
     if abort_check and abort_check():
         return False, "aborted_before_delay"
-    if cursor_style == "tilted_flick" or cursor_style == "recapture_snap":
+    if cursor_style in ("tilted_flick", "recapture_snap"):
         pre_delay_sec = min(pre_delay_sec, 0.50)
+    elif cursor_style == "muscle_memory_snap":
+        pre_delay_sec = min(pre_delay_sec, 0.55)
 
     # Sleep co ngat nhanh < 15ms (Post-Blunder Shock 2.5-3.5s hoac delay binh thuong)
     if pre_delay_sec > 0.0:
@@ -992,7 +998,7 @@ def execute_arm_command(
                 return False, "aborted_during_delay"
             time.sleep(min(0.015, max(0.002, t_end - time.perf_counter())))
 
-    # Memory Double-Take: luot qua nuoc xau cu va khang lai 0.7..1.1s
+    # Memory Double-Take: luot qua nuoc xau cu va khang lai 0.7..1.1s (chi khi chua thuoc nam long)
     if cursor_style == "memory_double_take" and tempted_raw:
         execute_memory_double_take_hover(
             auto_player_cls=auto_player_cls,
@@ -1026,7 +1032,12 @@ def execute_arm_command(
             on_safety_trip("bbox_guard_out_of_board")
         return False, "bbox_guard_out_of_board"
 
-    urgency = 1.68 if cursor_style in ("tilted_flick", "recapture_snap") else 1.22
+    if cursor_style in ("tilted_flick", "recapture_snap"):
+        urgency = 1.68
+    elif cursor_style == "muscle_memory_snap":
+        urgency = 1.50
+    else:
+        urgency = 1.22
     if hasattr(auto_player_cls, "execute_human_move"):
         ok_mv = bool(
             auto_player_cls.execute_human_move(
@@ -1127,7 +1138,8 @@ def install_ballistic_mouse_upgrade(auto_player_cls):
         arc_amp = arc_dir * cls._rng.uniform(0.022, 0.068) * min(dist, 560.0) * (wind / 3.2)
         arc_skew = cls._rng.uniform(0.36, 0.58)
         ou_x = ou_y = 0.0
-        sigma_ou = min(1.35, dist * 0.0045)
+        tremor_mult = max(0.75, min(1.65, float(getattr(cls, "_neural_tremor_mult", 1.0) or 1.0)))
+        sigma_ou = min(2.0, dist * 0.0045 * tremor_mult)
         x, y = float(sx), float(sy)
         pts, end_vx, end_vy = [], 0.0, 0.0
         for i in range(1, n_steps + 1):

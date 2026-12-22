@@ -34,7 +34,24 @@ import {
   lookupRepertoire,
 } from './openingRepertoire';
 import { BulletPredictionEngine } from './bulletPredictor';
-import { generateUpgradedPythonSuite } from './pythonSuiteGenerator';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  PYTHON_SUITE_META,
+  type PythonSuiteConfig,
+  type PythonSuiteFilename,
+  buildPythonSuiteFromSources,
+} from './pythonSuiteGenerator';
+
+function generateUpgradedPythonSuite(config: PythonSuiteConfig = {}) {
+  const sources = Object.fromEntries(
+    PYTHON_SUITE_META.map((m) => [
+      m.filename,
+      fs.readFileSync(path.resolve(process.cwd(), m.filename), 'utf8'),
+    ])
+  ) as Record<PythonSuiteFilename, string>;
+  return buildPythonSuiteFromSources(sources, config);
+}
 import {
   buildSideBySideAscii,
   estimateFittsDurationMs,
@@ -301,13 +318,16 @@ test('humanMimicry v3.2: Fast-Path optimizes opening & forced moves with high mo
   assert.ok(forcedDec!.rawHumanSec <= 1.15);
 });
 
-test('pythonSuiteGenerator: generates all 4 local v4.1 files wired to Maia3-79M, Brain/Soul/Arm, Safety Locks, Stockfish Universal & .ico icon', () => {
+test('pythonSuiteGenerator: generates all 7 local files wired to Maia3-79M, Brain/Soul/Arm, 24N LTC+LIF, Facets/Plan, Lichess Gate, Safety Locks, Stockfish Universal & .ico icon', () => {
   const files = generateUpgradedPythonSuite({});
-  assert.equal(files.length, 4);
+  assert.equal(files.length, 7);
   assert.equal(files[0].filename, 'human_logic.py');
   assert.equal(files[1].filename, 'local_upgrade_bridge.py');
-  assert.equal(files[2].filename, 'generate_phantom_icon.py');
-  assert.equal(files[3].filename, 'build.bat');
+  assert.equal(files[2].filename, 'shiro_neural_core.py');
+  assert.equal(files[3].filename, 'shiro_facets_plan.py');
+  assert.equal(files[4].filename, 'shiro_lichess_gate.py');
+  assert.equal(files[5].filename, 'generate_phantom_icon.py');
+  assert.equal(files[6].filename, 'build.bat');
   assert.ok(files[0].code.includes('PERSONAL_OPENING_BOOK'));
   assert.ok(files[0].code.includes('SoulEngine'));
   assert.ok(files[0].code.includes('ArmCommand'));
@@ -318,9 +338,12 @@ test('pythonSuiteGenerator: generates all 4 local v4.1 files wired to Maia3-79M,
   assert.ok(files[1].code.includes('DEFAULT_AUTO_PLAY_ON_BOOT = False'));
   assert.ok(files[1].code.includes('HUMAN_TOUCH_INTERRUPT_PX = 25.0'));
   assert.ok(files[1].code.includes('apply_phantom_app_icon'));
-  assert.ok(files[2].code.includes('generate_phantom_ico'));
-  assert.ok(files[3].code.includes('--icon') && files[3].code.includes('phantom_chess.ico') && files[3].code.includes('--add-data'));
-  assert.ok(files[3].code.includes('local_upgrade_bridge'));
+  assert.ok(files[2].code.includes('ShiroNeuralCore') && files[2].code.includes('step_liquid_ode'));
+  assert.ok(files[3].code.includes('FacetController') && files[3].code.includes('build_greedy_short_plan'));
+  assert.ok(files[4].code.includes('ShiroLichessGate') && files[4].code.includes('ShiroLichessHomemade'));
+  assert.ok(files[5].code.includes('generate_phantom_ico'));
+  assert.ok(files[6].code.includes('--icon') && files[6].code.includes('phantom_chess.ico') && files[6].code.includes('--add-data'));
+  assert.ok(files[6].code.includes('local_upgrade_bridge'));
 });
 
 test('sigmaDriftCursor v3.2: Fitts Law scaling, 2nd-order ballistic inertia with velocity carry-over & release glide', () => {

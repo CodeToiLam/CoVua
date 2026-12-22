@@ -141,9 +141,18 @@ class TestBrainAntiStockfishLocks(unittest.TestCase):
 
     def test_maia_top_k_filter_rejects_low_prob_engine_move(self):
         chess_mod = sys.modules["chess"]
-        b = chess_mod.Board()
         legal_ucis = ["d2d3", "b1c3", "e1g1", "f3g5", "h2h3", "a2a4"]
-        b.legal_moves = [chess_mod.Move.from_uci(u) for u in legal_ucis]
+
+        class _MockBoard:
+            def __init__(self, moves):
+                self.legal_moves = moves
+                self.turn = True
+                self.move_stack = []
+
+            def copy(self, stack=False):
+                return _MockBoard(list(self.legal_moves))
+
+        b = _MockBoard([chess_mod.Move.from_uci(u) for u in legal_ucis])
 
         maia_logits = {
             "d2d3": 2.4,
@@ -434,6 +443,265 @@ class TestSQLiteSchemaCompatibility(unittest.TestCase):
             cnt = conn.execute("SELECT COUNT(*) FROM mistake_memory").fetchone()[0]
             conn.close()
             self.assertEqual(cnt, 500)
+
+
+class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
+    def test_four_neural_links_helpers(self):
+        # Link 1: opponent_weakness_profile exploit bias capped <= 0.28
+        weak = {"motifs": {"fork": 2, "pin": 5, "back_rank": 0, "king_safety": 1, "time_trouble_blunder": 0}}
+        bias_pin, motif_pin = hl.compute_opponent_exploit_bias(weak, ["đòn ghim"])
+        self.assertEqual(motif_pin, "pin")
+        self.assertGreater(bias_pin, 0.0)
+        self.assertLessEqual(bias_pin, hl.EXPLOIT_BIAS_MAX_CAP)
+        bias_zero, motif_zero = hl.compute_opponent_exploit_bias(weak, ["back_rank"])
+        self.assertEqual((bias_zero, motif_zero), (0.0, ""))
+
+        # Link 2: Adaptive Gambit Weight drops & pouts after >= 3 consecutive heavy losses, then decays back
+        st = {"wins": 0, "draws": 0, "losses": 0, "consecutiveHeavyLosses": 0, "weightMult": 1.0, "isPouting": False}
+        for gid in (1, 2, 3):
+            st = hl.update_adaptive_gambit_weight(st, "loss", game_id=gid, heavy_loss=True)
+        self.assertTrue(st["isPouting"])
+        self.assertLessEqual(st["weightMult"], 0.45)
+        self.assertGreaterEqual(st["weightMult"], 0.35)
+        recovered = hl.decay_gambit_weight(st, current_game_id=25)
+        self.assertGreater(recovered["weightMult"], 0.85)
+        self.assertFalse(recovered["isPouting"])
+
+        # Link 3: Milestone Tag ultra-short (~8-12 tokens)
+        t_dodge = hl.build_milestone_tag("DODGED_OLD_TRAP", is_first_dodge=False)
+        t_exploit = hl.build_milestone_tag("EXPLOITED_WEAKNESS", motif="pin")
+        self.assertIn("Vừa né được bẫy cũ", t_dodge)
+        self.assertIn("đòn ghim", t_exploit)
+        self.assertLessEqual(len(t_exploit), 64)
+
+        # Link 4: Muscle Memory tier classification
+        m_learn = hl.classify_muscle_memory(hit_count=1, stability=6.0, retention=0.40)
+        self.assertEqual(m_learn["tier"], "LEARNING")
+        self.assertEqual(m_learn["cursor_style"], "memory_double_take")
+        m_master = hl.classify_muscle_memory(hit_count=4, stability=15.0, retention=0.72)
+        self.assertEqual(m_master["tier"], "MASTERED")
+        self.assertEqual(m_master["cursor_style"], "muscle_memory_snap")
+
+    def test_execute_arm_command_muscle_memory_snap_vs_double_take(self):
+        calls = []
+
+        class _FakeAutoPlayer:
+            @staticmethod
+            def square_to_screen_xy(sq, roi, flipped, jitter=0.0):
+                f, r = sq % 8, sq // 8
+                return roi["left"] + 32 + f * 64, roi["top"] + 32 + r * 64
+
+            @staticmethod
+            def execute_human_move(mv, roi, flipped, urgency=1.0, abort_check=None):
+                calls.append(("move", mv.uci(), urgency))
+                return True
+
+        roi = {"left": 100, "top": 100, "width": 512, "height": 512}
+        orig_dt = lub.execute_memory_double_take_hover
+        lub.execute_memory_double_take_hover = lambda **kw: calls.append(("double_take", kw.get("bad_move"))) or True
+        try:
+            ok1, rsn1 = lub.execute_arm_command(
+                _FakeAutoPlayer,
+                {"move": "e2e4", "tempted_bad_move": "f3g5", "pre_delay_sec": 0.01, "cursor_style": "muscle_memory_snap"},
+                roi,
+                False,
+            )
+            self.assertTrue(ok1)
+            self.assertEqual(rsn1, "executed")
+            self.assertFalse(any(c[0] == "double_take" for c in calls))
+            self.assertAlmostEqual(calls[-1][2], 1.50, places=2)
+
+            calls.clear()
+            ok2, rsn2 = lub.execute_arm_command(
+                _FakeAutoPlayer,
+                {"move": "d2d3", "tempted_bad_move": "f3g5", "pre_delay_sec": 0.01, "cursor_style": "memory_double_take"},
+                roi,
+                False,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(rsn2, "executed")
+            self.assertTrue(any(c[0] == "double_take" for c in calls))
+        finally:
+            lub.execute_memory_double_take_hover = orig_dt
+
+    def test_adaptive_memory_v0_to_v2_wal_auto_migration_preserves_rows(self):
+        import ast
+        import shutil
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "memory.db")
+            legacy = sqlite3.connect(db_path)
+            legacy.execute("CREATE TABLE game_history (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, moves_cnt INTEGER, my_acc REAL, opp_acc REAL, note TEXT)")
+            legacy.execute("INSERT INTO game_history (ts, side, result, moves_cnt, my_acc, opp_acc, note) VALUES (1.0,'w','1-0',32,86.0,74.0,'legacy')")
+            legacy.execute("CREATE TABLE mistake_memory (fen_key TEXT PRIMARY KEY, phase TEXT, bad_move TEXT, human_fix_move TEXT, motif_tag TEXT, ep_loss REAL, last_ts REAL)")
+            legacy.execute("INSERT INTO mistake_memory VALUES ('legacy_fen w - -','middlegame','f3g5','d2d3','pin',0.15,10.0)")
+            legacy.commit()
+            legacy.close()
+
+            # Load AdaptiveMemory class AST directly from chess_assistant.py (avoids GUI/cv2 imports)
+            with open("chess_assistant.py", "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename="chess_assistant.py")
+            am_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AdaptiveMemory")
+            mod = ast.Module(body=[am_node], type_ignores=[])
+            import json
+            ns = {
+                "os": os,
+                "json": json,
+                "shutil": shutil,
+                "sqlite3": sqlite3,
+                "threading": threading,
+                "time": time,
+                "BASE_DIR": td,
+                "chess": sys.modules["chess"],
+            }
+            exec(compile(mod, "chess_assistant.py", "exec"), ns)
+            AdaptiveMemory = ns["AdaptiveMemory"]
+
+            mem = AdaptiveMemory(db_path=db_path)
+            try:
+                self.assertTrue(os.path.exists(f"{db_path}.bak"))
+                cur_ver = mem.conn.execute("PRAGMA user_version;").fetchone()[0]
+                self.assertEqual(cur_ver, 3)
+                jmode = str(mem.conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+                self.assertEqual(jmode, "wal")
+                # Legacy rows preserved intact
+                g_row = mem.conn.execute("SELECT note FROM game_history").fetchone()
+                self.assertEqual(g_row[0], "legacy")
+                # Legacy mistake_memory gained missing columns safely
+                cols = {r[1] for r in mem.conn.execute("PRAGMA table_info(mistake_memory)").fetchall()}
+                self.assertTrue({"hit_count", "stability", "last_seen_game_id"}.issubset(cols))
+                # New v4.2 tables functional
+                mem.record_opponent_weakness("pin", "kings_gambit", 5)
+                prof = mem.get_opponent_weakness_profile()
+                self.assertEqual(prof["motifs"]["pin"], 1)
+                for gid in (1, 2, 3):
+                    mem.update_gambit_branch_result("kings_gambit", "loss", gid, heavy_loss=True)
+                gw = mem.get_gambit_branch_weights()
+                self.assertTrue(gw["kings_gambit"]["isPouting"])
+                # New v4.4 neural_state table + sleep consolidation functional
+                mem.save_neural_state({"version": 1, "total_steps": 7, "v_liquid": [0.1] * 12})
+                loaded_ns = mem.load_neural_state()
+                self.assertEqual(loaded_ns.get("total_steps"), 7)
+                sleep_res = mem.consolidate_sleep_memory(100.0, now_ts=100.0 + 7 * 3600.0)
+                self.assertTrue(sleep_res["consolidated"])
+            finally:
+                if mem.conn:
+                    mem.conn.close()
+
+    def test_v43_shiro_flavor_and_tempo_overrides(self):
+        intent = hl.detect_shiro_intent_from_chat("đánh hổ báo nhanh lên em ơi")
+        self.assertEqual(intent["flavor"], "AGGRESSIVE")
+        self.assertEqual(intent["tempo_intent"], "TAUNT_OR_RUSH")
+
+        cands = [
+            {"uci": "e1g1", "san": "O-O", "piece": "k", "from_square": "e1", "to_square": "g1", "my_eval": 0.40, "my_mate": None, "ep_loss": 0.0, "leaves_hanging": False, "is_capture": False, "is_check": False, "is_castling": True, "is_queen_trade": False, "color": "w"},
+            {"uci": "h2h4", "san": "h4", "piece": "p", "from_square": "h2", "to_square": "h4", "my_eval": 0.30, "my_mate": None, "ep_loss": 0.012, "leaves_hanging": False, "is_capture": False, "is_check": False, "is_castling": False, "is_queen_trade": False, "color": "w"},
+        ]
+        res = hl.select_shiro_flavor_move(cands, 0.40, "e1g1", 90.0, False, False, False, "AGGRESSIVE", from_chat=True)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["selected_uci"], "h2h4")
+        self.assertLessEqual(res["eval_gap"], hl.SHIRO_FLAVOR_MAX_EVAL_GAP)
+
+        # Blocked under check, book, or low clock
+        self.assertFalse(hl.select_shiro_flavor_move(cands, 0.40, "e1g1", 15.0, False, False, False, "AGGRESSIVE")["applied"])
+        self.assertFalse(hl.select_shiro_flavor_move(cands, 0.40, "e1g1", 90.0, True, False, False, "AGGRESSIVE")["applied"])
+        self.assertFalse(hl.select_shiro_flavor_move(cands, 0.40, "e1g1", 90.0, False, False, True, "AGGRESSIVE")["applied"])
+
+        # Tempo modes & hard clock locks
+        taunt = hl.compute_shiro_tempo_override(1.2, 120.0, False, 2.0, 5.0, chat_tempo_intent="TAUNT_OR_RUSH", rng=lambda: 0.5)
+        self.assertEqual(taunt["mode"], "TAUNT_PAUSE")
+        self.assertGreater(taunt["multiplier"], 1.0)
+
+        rush = hl.compute_shiro_tempo_override(1.2, 120.0, False, 6.5, 5.0, chat_tempo_intent="TAUNT_OR_RUSH", rng=lambda: 0.5)
+        self.assertEqual(rush["mode"], "RUSH_SNAP")
+        self.assertLess(rush["multiplier"], 1.0)
+
+        bullet_lock = hl.compute_shiro_tempo_override(1.0, 25.0, True, 2.0, 5.0, is_sweet_trap=True)
+        self.assertTrue(bullet_lock["blocked_by_clock"])
+        self.assertEqual(bullet_lock["adjusted_delay_sec"], 1.0)
+
+        capped = hl.compute_shiro_tempo_override(4.0, 180.0, False, 2.0, 5.0, has_hesitate=True)
+        self.assertLessEqual(capped["adjusted_delay_sec"], hl.SHIRO_TEMPO_MAX_WAIT_SEC)
+
+    def test_v44_hybrid_liquid_spiking_24_neuron_core(self):
+        import math
+        import shiro_neural_core as snc
+
+        self.assertEqual(snc.N_SENSORY + snc.N_LIQUID + snc.N_MOTOR, 24)
+        core = snc.ShiroNeuralCore()
+        dts = [0.05, 0.25, 1.2, 8.5, 35.0, 120.0, 300.0]
+
+        # 1) 1,000-step extreme ODE stress test (raw un-clamped dt up to 300s)
+        for i in range(1000):
+            dt = dts[i % len(dts)]
+            s = snc.build_sensory_vector(
+                delta_eval=math.sin(i * 0.37) * 6.0,
+                secs_left=5.0 if i % 3 == 0 else 180.0,
+                memory_hit_retention=(i % 5) * 0.25,
+                sweet_trap_score=1.0 if i % 7 == 0 else 0.0,
+                reward_pulse=1.0 if i % 11 == 0 else 0.0,
+                provoke_pulse=1.0 if i % 4 == 0 else 0.0,
+                boredom_score=1.0 if i % 9 == 0 else 0.0,
+                opp_tempo_score=(i % 6) / 5.0,
+            )
+            ro = core.step(s, dt_seconds=dt, clamp_dt=False, now_ts=1000.0 + i * dt)
+            for k in ("dopamine", "cortisol", "adrenaline"):
+                self.assertTrue(math.isfinite(ro[k]) and 0.0 <= ro[k] <= 1.0)
+            for v in ro["liquid"]:
+                self.assertTrue(math.isfinite(v) and -1.0001 <= v <= 1.0001)
+            for u in ro["motor_u"]:
+                self.assertTrue(math.isfinite(u) and 0.0 <= u <= 3.0001)
+
+        # 2) LIF 2-step refractory lockout after Yandere spike
+        core.reset_factory()
+        prov = snc.build_sensory_vector(delta_eval=-3.5, secs_left=8.0, provoke_pulse=1.0, opp_tempo_score=0.9)
+        fired = False
+        for i in range(40):
+            ro = core.step(prov, dt_seconds=1.5, clamp_dt=True, now_ts=100.0 + i * 1.5)
+            if ro["yandere_spike"]:
+                fired = True
+                self.assertEqual(ro["motor_u"][0], 0.0)
+                self.assertEqual(ro["yandere_refractory_left"], snc.REFRACTORY_STEPS)
+                r1 = core.step(prov, dt_seconds=1.5, clamp_dt=True, now_ts=100.0 + (i + 1) * 1.5)
+                self.assertFalse(r1["yandere_spike"])
+                self.assertTrue(r1["yandere_refractory"])
+                self.assertEqual(r1["motor_u"][0], 0.0)
+                self.assertEqual(r1["yandere_refractory_left"], 1)
+                r2 = core.step(prov, dt_seconds=1.5, clamp_dt=True, now_ts=100.0 + (i + 2) * 1.5)
+                self.assertFalse(r2["yandere_spike"])
+                self.assertTrue(r2["yandere_refractory"])
+                self.assertEqual(r2["motor_u"][0], 0.0)
+                self.assertEqual(r2["yandere_refractory_left"], 0)
+                break
+        self.assertTrue(fired)
+
+        # 3) 200-game Oja plasticity convergence/boundedness
+        core.reset_factory()
+        s_win = snc.build_sensory_vector(delta_eval=3.0, reward_pulse=1.0, sweet_trap_score=1.0)
+        s_loss = snc.build_sensory_vector(delta_eval=-3.0, provoke_pulse=1.0, secs_left=12.0)
+        for game in range(200):
+            is_win = (game % 3 != 0)
+            s = s_win if is_win else s_loss
+            for ply in range(4):
+                core.step(s, dt_seconds=2.5, clamp_dt=True, now_ts=1000.0 + game * 60 + ply * 2.5)
+            core.apply_oja_plasticity(1.0 if is_win else -0.7)
+        snap = core.to_dict()
+        self.assertEqual(snap["oja_updates"], 200)
+        for w in snap["w_in"]:
+            self.assertTrue(math.isfinite(w) and abs(w) <= snc.WEIGHT_CLIP)
+        for w in snap["w_out"]:
+            self.assertTrue(math.isfinite(w) and abs(w) <= snc.WEIGHT_CLIP)
+
+        # 4) Offline Sleep Consolidation (>= 6h)
+        short_r = core.apply_sleep_consolidation(5000.0, now_ts=5000.0 + 3600.0)
+        self.assertFalse(short_r["consolidated"])
+        deep_r = core.apply_sleep_consolidation(5000.0, now_ts=5000.0 + 22000.0)
+        self.assertTrue(deep_r["consolidated"])
+        ro_after = core.get_readout()
+        self.assertEqual(ro_after["motor_u"], [0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(ro_after["refractory"], [0, 0, 0, 0])
 
 
 if __name__ == "__main__":

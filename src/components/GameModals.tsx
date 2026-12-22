@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { Check, Copy, Play, RotateCcw, Home } from 'lucide-react';
+import { Check, Copy, Play, RotateCcw, Home, Sparkles, Zap } from 'lucide-react';
+import type { PostGameReviewData } from '../engine/shiroCoachReactor';
+import { ShiroAvatarSvg } from './ShiroCoachBubble';
 
 interface PauseModalProps {
   open: boolean;
@@ -68,6 +70,7 @@ interface GameOverModalProps {
   blunderCount: number;
   humiliationScore: number;
   pgn: string;
+  miniReview?: PostGameReviewData | null;
   onPlayAgain: () => void;
   onReturnTitle: () => void;
 }
@@ -81,6 +84,7 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
   blunderCount,
   humiliationScore,
   pgn,
+  miniReview,
   onPlayAgain,
   onReturnTitle,
 }) => {
@@ -129,6 +133,60 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
             <div className="text-[11px] text-[#A39E93]">Trên thang 100</div>
           </div>
         </div>
+
+        {miniReview && (
+          <div
+            data-testid="post-game-mini-review"
+            className="rounded-xl bg-[#0E131D] border border-[#C89B54]/28 p-3.5 space-y-2.5"
+          >
+            <div className="flex items-center gap-2.5">
+              <ShiroAvatarSvg
+                mood={miniReview.outcome === 'win' ? 'impressed' : miniReview.outcome === 'loss' ? 'excited' : 'playful'}
+                facet={miniReview.facet}
+                size={38}
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#F6F2EA] truncate">Shiro Mini Review</span>
+                  <span className="text-[10px] font-bold text-[#E6C384] bg-[#241E14] border border-[#C89B54]/40 px-2 py-0.5 rounded-md whitespace-nowrap">
+                    {miniReview.ratingBadge}
+                  </span>
+                </div>
+                <div className="text-[10px] text-[#8E99AD] truncate">
+                  {miniReview.facet} · {miniReview.lang.toUpperCase()}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="rounded-lg bg-[#090D16] border border-[#10B981]/25 px-2.5 py-1.5 min-w-0">
+                <div className="inline-flex items-center gap-1 text-[10px] text-[#6EE7B7] font-semibold">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>{miniReview.lang === 'en' ? 'Best Moment' : 'Nước sáng nhất'}</span>
+                </div>
+                <div className="font-mono-num text-[#F6F2EA] font-bold truncate mt-0.5">
+                  {miniReview.bestMoment
+                    ? `${miniReview.bestMoment.moveNumber}.${miniReview.bestMoment.san} ${miniReview.bestMoment.sym}`
+                    : '—'}
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-[#090D16] border border-[#F59E0B]/25 px-2.5 py-1.5 min-w-0">
+                <div className="inline-flex items-center gap-1 text-[10px] text-[#FCD34D] font-semibold">
+                  <Zap className="w-3 h-3 shrink-0" />
+                  <span>{miniReview.lang === 'en' ? 'Turning Point' : 'Bước ngoặt'}</span>
+                </div>
+                <div className="font-mono-num text-[#F6F2EA] font-bold truncate mt-0.5">
+                  {miniReview.turningPoint
+                    ? `${miniReview.turningPoint.moveNumber}.${miniReview.turningPoint.san} ${miniReview.turningPoint.sym}`
+                    : '—'}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#E2E8F0]">{miniReview.summaryText}</p>
+          </div>
+        )}
 
         <div className="flex flex-col gap-2.5">
           <button

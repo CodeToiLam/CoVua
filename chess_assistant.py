@@ -61,7 +61,16 @@ try:
     import shiro_nim_client as _shiro_nim
 except Exception:
     _shiro_nim = None
-from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox, QTabWidget, QSlider, QFileDialog, QProgressBar
+try:
+    import shiro_facets_plan as _shiro_fp
+except Exception:
+    _shiro_fp = None
+try:
+    import shiro_lichess_gate as _lichess_gate
+except Exception:
+    _lichess_gate = None
+import webbrowser
+from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox, QTabWidget, QSlider, QFileDialog, QProgressBar, QFrame, QGridLayout
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPainterPath
 
@@ -114,13 +123,22 @@ def cleanup_orphaned_mei_temp():
 
 
 def load_config() -> dict:
+    cfg = {}
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    cfg = loaded
         except Exception:
             pass
-    return {}
+    cfg.setdefault("chat_language", "en")
+    cfg.setdefault("voice_enabled", False)
+    cfg.setdefault("lichess_gate_enabled", False)
+    cfg.setdefault("lichess_bot_token", "")
+    cfg.setdefault("lichess_auto_matchmaking", False)
+    cfg.setdefault("lichess_time_control", "3+2")
+    return cfg
 
 
 def save_config(data: dict):
@@ -394,7 +412,9 @@ class BrowserChessDetector:
 
 
 class AdaptiveMemory:
-    """Bo nho tu hoc sieu nhe (1 file SQLite memory.db < 200KB, tu don cu theo LRU)."""
+    """Bo nho tu hoc sieu nhe (1 file SQLite memory.db < 200KB, WAL + Auto-Migration user_version=3)."""
+    SCHEMA_VERSION = 3
+
     def __init__(self, db_path: str = None):
         self.db_path = db_path or os.path.join(BASE_DIR, "memory.db")
         self._lock = threading.Lock()
@@ -402,79 +422,250 @@ class AdaptiveMemory:
         try:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
             with self._lock:
+                self.migrate_schema()
+        except Exception:
+            self.conn = None
+
+    @staticmethod
+    def _ensure_column(cursor, table: str, column: str, col_ddl: str) -> bool:
+        """Chay ALTER TABLE idempotent neu cot chua ton tai."""
+        existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
+            return True
+        return False
+
+    def migrate_schema(self) -> int:
+        """
+        [ZERO-REGRESSION GUARDRAIL 1] Auto-migration theo PRAGMA user_version (WAL mode).
+        Tu dong sao luu nhe memory.db.bak truoc khi nang cap schema cu -> moi, KHONG mat du lieu.
+        """
+        if not self.conn:
+            return 0
+        c = self.conn.cursor()
+        c.execute("PRAGMA journal_mode=WAL;")
+        cur_ver = int(c.execute("PRAGMA user_version;").fetchone()[0] or 0)
+        has_existing_tables = bool(
+            c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone()
+        )
+        if has_existing_tables and cur_ver < self.SCHEMA_VERSION and os.path.exists(self.db_path):
+            try:
+                self.conn.commit()
+                shutil.copy2(self.db_path, f"{self.db_path}.bak")
+            except Exception:
+                pass
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS opening_stats ("
+            "fen_key TEXT, move_uci TEXT, plays INTEGER DEFAULT 0, "
+            "wins INTEGER DEFAULT 0, draws INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, "
+            "avg_eval REAL DEFAULT 0.0, last_ts REAL DEFAULT 0.0, "
+            "PRIMARY KEY (fen_key, move_uci))"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS game_history ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
+            "moves_cnt INTEGER, my_acc REAL, opp_acc REAL, note TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS vision_themes ("
+            "theme_key TEXT PRIMARY KEY, occ_thresh REAL, color_thresh REAL, "
+            "white_ref REAL, black_ref REAL, bg0 TEXT, bg1 TEXT, last_ts REAL)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS learned_games ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
+            "moves_cnt INTEGER, real_acc REAL, pgn TEXT, style_json TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS personal_style_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "games_learned INTEGER DEFAULT 0, moves_learned INTEGER DEFAULT 0, "
+            "forward_cnt INTEGER DEFAULT 0, check_cnt INTEGER DEFAULT 0, "
+            "capture_cnt INTEGER DEFAULT 0, sac_cnt INTEGER DEFAULT 0, "
+            "castle_cnt INTEGER DEFAULT 0, flank_pawn_cnt INTEGER DEFAULT 0, "
+            "knight_cnt INTEGER DEFAULT 0, bishop_cnt INTEGER DEFAULT 0, "
+            "q_trade_opps INTEGER DEFAULT 0, q_trade_taken INTEGER DEFAULT 0, "
+            "sum_acc REAL DEFAULT 0.0, updated_ts REAL DEFAULT 0.0)"
+        )
+        # [BRAIN v4.1] Bo nho sai lam co Ebbinghaus forgetting curve (LRU ~500 ban ghi)
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS mistake_memory ("
+            "fen_key TEXT PRIMARY KEY, "
+            "phase TEXT DEFAULT 'middlegame', "
+            "bad_move TEXT, "
+            "human_fix_move TEXT, "
+            "motif_tag TEXT, "
+            "ep_loss REAL DEFAULT 0.0, "
+            "hit_count INTEGER DEFAULT 1, "
+            "stability REAL DEFAULT 6.0, "
+            "last_seen_game_id INTEGER DEFAULT 0, "
+            "last_ts REAL DEFAULT 0.0)"
+        )
+        self._ensure_column(c, "mistake_memory", "hit_count", "INTEGER DEFAULT 1")
+        self._ensure_column(c, "mistake_memory", "stability", "REAL DEFAULT 6.0")
+        self._ensure_column(c, "mistake_memory", "last_seen_game_id", "INTEGER DEFAULT 0")
+        # [BRAIN v4.1] Thong ke sai lam theo giai doan van co
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS phase_feedback ("
+            "phase TEXT PRIMARY KEY, "
+            "plays INTEGER DEFAULT 0, "
+            "mistakes INTEGER DEFAULT 0, "
+            "sum_ep_loss REAL DEFAULT 0.0, "
+            "last_ts REAL DEFAULT 0.0)"
+        )
+        # [SOUL v4.1] Trang thai tam ly ben vung xuyen van
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS mood_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "tilt REAL DEFAULT 0.0, "
+            "confidence REAL DEFAULT 4.5, "
+            "fatigue REAL DEFAULT 0.0, "
+            "win_streak INTEGER DEFAULT 0, "
+            "games_in_session INTEGER DEFAULT 0, "
+            "last_played_at REAL DEFAULT 0.0, "
+            "recent_accs_json TEXT DEFAULT '[]', "
+            "bark_cooldowns_json TEXT DEFAULT '{}')"
+        )
+        # [LINK 1 v4.2] Ho so diem yeu chien thuat & khai cuoc cua nguoi choi
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS opponent_weakness_profile ("
+            "motif TEXT PRIMARY KEY, "
+            "hit_count INTEGER DEFAULT 0, "
+            "last_opening TEXT DEFAULT '', "
+            "last_game_id INTEGER DEFAULT 0, "
+            "last_ts REAL DEFAULT 0.0)"
+        )
+        # [LINK 2 v4.2] Trong so thich nghi cho 4 bai tu Gambit
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS gambit_branch_stats ("
+            "branch_key TEXT PRIMARY KEY, "
+            "wins INTEGER DEFAULT 0, "
+            "draws INTEGER DEFAULT 0, "
+            "losses INTEGER DEFAULT 0, "
+            "consecutive_heavy_losses INTEGER DEFAULT 0, "
+            "weight_mult REAL DEFAULT 1.0, "
+            "is_pouting INTEGER DEFAULT 0, "
+            "last_loss_game_id INTEGER DEFAULT 0, "
+            "last_updated_game_id INTEGER DEFAULT 0, "
+            "last_ts REAL DEFAULT 0.0)"
+        )
+        # [NEURAL v4.4] Vi mach Than kinh Lai 24 No-ron (Liquid-Spiking) + Offline Sleep Consolidation
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS neural_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "state_json TEXT DEFAULT '{}', "
+            "updated_ts REAL DEFAULT 0.0)"
+        )
+        c.execute(f"PRAGMA user_version = {int(self.SCHEMA_VERSION)};")
+        self.conn.commit()
+        return self.SCHEMA_VERSION
+
+    def record_opponent_weakness(self, motif: str, opening_key: str = "", game_id: int = 0) -> None:
+        if not self.conn or not motif:
+            return
+        now = time.time()
+        m_key = str(motif).strip().lower()
+        op_k = str(opening_key or "").strip().lower()[:32]
+        try:
+            with self._lock:
                 c = self.conn.cursor()
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS opening_stats ("
-                    "fen_key TEXT, move_uci TEXT, plays INTEGER DEFAULT 0, "
-                    "wins INTEGER DEFAULT 0, draws INTEGER DEFAULT 0, losses INTEGER DEFAULT 0, "
-                    "avg_eval REAL DEFAULT 0.0, last_ts REAL DEFAULT 0.0, "
-                    "PRIMARY KEY (fen_key, move_uci))"
+                row = c.execute("SELECT hit_count FROM opponent_weakness_profile WHERE motif=?", (m_key,)).fetchone()
+                if row:
+                    c.execute(
+                        "UPDATE opponent_weakness_profile SET hit_count=hit_count+1, last_opening=?, last_game_id=?, last_ts=? WHERE motif=?",
+                        (op_k, int(game_id), now, m_key),
+                    )
+                else:
+                    c.execute(
+                        "INSERT INTO opponent_weakness_profile (motif, hit_count, last_opening, last_game_id, last_ts) VALUES (?,?,?,?,?)",
+                        (m_key, 1, op_k, int(game_id), now),
+                    )
+                self.conn.commit()
+        except Exception:
+            pass
+
+    def get_opponent_weakness_profile(self) -> dict:
+        out = {
+            "motifs": {
+                "fork": 0,
+                "pin": 0,
+                "back_rank": 0,
+                "king_safety": 0,
+                "time_trouble_blunder": 0,
+            }
+        }
+        if not self.conn:
+            return out
+        try:
+            with self._lock:
+                rows = self.conn.execute("SELECT motif, hit_count FROM opponent_weakness_profile").fetchall()
+            for m, cnt in rows:
+                mk = str(m or "").lower()
+                if mk in out["motifs"]:
+                    out["motifs"][mk] = int(cnt or 0)
+        except Exception:
+            pass
+        return out
+
+    def update_gambit_branch_result(self, branch_key: str, outcome: str, game_id: int, heavy_loss: bool = False) -> None:
+        if not self.conn or not branch_key:
+            return
+        bk = str(branch_key).strip().lower()
+        try:
+            with self._lock:
+                row = self.conn.execute(
+                    "SELECT wins, draws, losses, consecutive_heavy_losses, weight_mult, is_pouting, last_loss_game_id "
+                    "FROM gambit_branch_stats WHERE branch_key=?",
+                    (bk,),
+                ).fetchone()
+                cur = (
+                    {
+                        "wins": row[0], "draws": row[1], "losses": row[2],
+                        "consecutiveHeavyLosses": row[3], "weightMult": row[4],
+                        "isPouting": bool(row[5]), "lastLossGameId": row[6],
+                    }
+                    if row else {}
                 )
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS game_history ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
-                    "moves_cnt INTEGER, my_acc REAL, opp_acc REAL, note TEXT)"
-                )
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS vision_themes ("
-                    "theme_key TEXT PRIMARY KEY, occ_thresh REAL, color_thresh REAL, "
-                    "white_ref REAL, black_ref REAL, bg0 TEXT, bg1 TEXT, last_ts REAL)"
-                )
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS learned_games ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, side TEXT, result TEXT, "
-                    "moves_cnt INTEGER, real_acc REAL, pgn TEXT, style_json TEXT)"
-                )
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS personal_style_state ("
-                    "id INTEGER PRIMARY KEY CHECK (id = 1), "
-                    "games_learned INTEGER DEFAULT 0, moves_learned INTEGER DEFAULT 0, "
-                    "forward_cnt INTEGER DEFAULT 0, check_cnt INTEGER DEFAULT 0, "
-                    "capture_cnt INTEGER DEFAULT 0, sac_cnt INTEGER DEFAULT 0, "
-                    "castle_cnt INTEGER DEFAULT 0, flank_pawn_cnt INTEGER DEFAULT 0, "
-                    "knight_cnt INTEGER DEFAULT 0, bishop_cnt INTEGER DEFAULT 0, "
-                    "q_trade_opps INTEGER DEFAULT 0, q_trade_taken INTEGER DEFAULT 0, "
-                    "sum_acc REAL DEFAULT 0.0, updated_ts REAL DEFAULT 0.0)"
-                )
-                # [BRAIN v4.1] Bo nho sai lam co Ebbinghaus forgetting curve (LRU ~500 ban ghi)
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS mistake_memory ("
-                    "fen_key TEXT PRIMARY KEY, "
-                    "phase TEXT DEFAULT 'middlegame', "
-                    "bad_move TEXT, "
-                    "human_fix_move TEXT, "
-                    "motif_tag TEXT, "
-                    "ep_loss REAL DEFAULT 0.0, "
-                    "hit_count INTEGER DEFAULT 1, "
-                    "stability REAL DEFAULT 6.0, "
-                    "last_seen_game_id INTEGER DEFAULT 0, "
-                    "last_ts REAL DEFAULT 0.0)"
-                )
-                # [BRAIN v4.1] Thong ke sai lam theo giai doan van co
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS phase_feedback ("
-                    "phase TEXT PRIMARY KEY, "
-                    "plays INTEGER DEFAULT 0, "
-                    "mistakes INTEGER DEFAULT 0, "
-                    "sum_ep_loss REAL DEFAULT 0.0, "
-                    "last_ts REAL DEFAULT 0.0)"
-                )
-                # [SOUL v4.1] Trang thai tam ly ben vung xuyen van
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS mood_state ("
-                    "id INTEGER PRIMARY KEY CHECK (id = 1), "
-                    "tilt REAL DEFAULT 0.0, "
-                    "confidence REAL DEFAULT 4.5, "
-                    "fatigue REAL DEFAULT 0.0, "
-                    "win_streak INTEGER DEFAULT 0, "
-                    "games_in_session INTEGER DEFAULT 0, "
-                    "last_played_at REAL DEFAULT 0.0, "
-                    "recent_accs_json TEXT DEFAULT '[]', "
-                    "bark_cooldowns_json TEXT DEFAULT '{}')"
+                from human_logic import update_adaptive_gambit_weight
+                nxt = update_adaptive_gambit_weight(cur, outcome, int(game_id), heavy_loss=bool(heavy_loss))
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO gambit_branch_stats "
+                    "(branch_key, wins, draws, losses, consecutive_heavy_losses, weight_mult, is_pouting, last_loss_game_id, last_updated_game_id, last_ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        bk, nxt["wins"], nxt["draws"], nxt["losses"], nxt["consecutiveHeavyLosses"],
+                        nxt["weightMult"], 1 if nxt["isPouting"] else 0, nxt["lastLossGameId"],
+                        nxt["lastUpdatedGameId"], time.time(),
+                    ),
                 )
                 self.conn.commit()
         except Exception:
-            self.conn = None
+            pass
+
+    def get_gambit_branch_weights(self) -> dict:
+        out = {}
+        if not self.conn:
+            return out
+        try:
+            with self._lock:
+                rows = self.conn.execute(
+                    "SELECT branch_key, wins, draws, losses, consecutive_heavy_losses, weight_mult, is_pouting, last_loss_game_id, last_updated_game_id "
+                    "FROM gambit_branch_stats"
+                ).fetchall()
+            for r in rows:
+                out[str(r[0])] = {
+                    "wins": int(r[1] or 0),
+                    "draws": int(r[2] or 0),
+                    "losses": int(r[3] or 0),
+                    "consecutiveHeavyLosses": int(r[4] or 0),
+                    "weightMult": float(r[5] if r[5] is not None else 1.0),
+                    "isPouting": bool(r[6]),
+                    "lastLossGameId": int(r[7] or 0),
+                    "lastUpdatedGameId": int(r[8] or 0),
+                }
+        except Exception:
+            pass
+        return out
 
     @staticmethod
     def _extract_style_counters(board: chess.Board, side_color: chess.Color) -> dict:
@@ -979,6 +1170,57 @@ class AdaptiveMemory:
         except Exception:
             pass
 
+    def load_neural_state(self) -> dict:
+        if not self.conn:
+            return {}
+        try:
+            with self._lock:
+                row = self.conn.execute("SELECT state_json FROM neural_state WHERE id=1").fetchone()
+            if not row or not row[0]:
+                return {}
+            return json.loads(row[0])
+        except Exception:
+            return {}
+
+    def save_neural_state(self, state: dict) -> None:
+        if not self.conn or not isinstance(state, dict):
+            return
+        try:
+            payload = json.dumps(state)
+            now = time.time()
+            with self._lock:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO neural_state (id, state_json, updated_ts) VALUES (1, ?, ?)",
+                    (payload, now),
+                )
+                self.conn.commit()
+        except Exception:
+            pass
+
+    def consolidate_sleep_memory(self, last_played_at: float, now_ts: float = None) -> dict:
+        """Offline Sleep Consolidation sau >= 6h: gia co stability cho 2 loi dat gia nhat."""
+        now_v = float(now_ts if now_ts is not None else time.time())
+        elapsed = max(0.0, now_v - float(last_played_at or 0.0))
+        if not self.conn or last_played_at <= 0.0 or elapsed < 6.0 * 3600.0:
+            return {"consolidated": False, "boosted": 0, "hours_slept": round(elapsed / 3600.0, 2)}
+        boosted = 0
+        try:
+            with self._lock:
+                rows = self.conn.execute(
+                    "SELECT fen_key, stability FROM mistake_memory ORDER BY ep_loss DESC, last_ts DESC LIMIT 2"
+                ).fetchall()
+                for fen_key, stab in rows:
+                    new_stab = min(48.0, float(stab or 6.0) * 1.25 + 1.5)
+                    self.conn.execute(
+                        "UPDATE mistake_memory SET stability=? WHERE fen_key=?",
+                        (round(new_stab, 2), fen_key),
+                    )
+                    boosted += 1
+                self.conn.commit()
+        except Exception:
+            pass
+        return {"consolidated": True, "boosted": boosted, "hours_slept": round(elapsed / 3600.0, 1)}
+
     def get_dashboard_text(self) -> str:
         if not self.conn:
             return "Chưa khởi tạo bộ nhớ memory.db."
@@ -1059,8 +1301,8 @@ class AdaptiveMemory:
                     f"• Form gần đây: {prof.recent_form:+.2f} | Win-rate 12 ván: {prof.win_rate * 100:.0f}% | "
                     f"EP sai số: {prof.avg_ep_tolerance:.3f}"
                 )
-                lines.append("• Trắng: Evans Gambit (1.e4) / Jobava London (1.d4)")
-                lines.append("• Đen  : Sicilian Najdorf (1.e4) / Benko & Benoni (1.d4)")
+                lines.append("• Trắng: King's Gambit (1.e4) / Smith-Morra Gambit (vs 1...c5)")
+                lines.append("• Đen  : Stafford Gambit (vs 1.e4) / Budapest Gambit (vs 1.d4)")
             except Exception:
                 pass
             return "\n".join(lines)
@@ -1081,6 +1323,8 @@ class AdaptiveMemory:
                 c.execute("DELETE FROM mistake_memory")
                 c.execute("DELETE FROM phase_feedback")
                 c.execute("DELETE FROM mood_state")
+                c.execute("DELETE FROM opponent_weakness_profile")
+                c.execute("DELETE FROM gambit_branch_stats")
                 self.conn.commit()
                 c.execute("VACUUM")
         except Exception:
@@ -2094,8 +2338,10 @@ class MaiaPolicy:
                 while b_c.move_stack and len(moves) < 8:
                     moves.append(b_c.pop().uci())
                 moves.reverse()
+                full_move_history_uci = [mv.uci() for mv in board.move_stack]
                 req = {
                     "id": req_id, "fen": b_c.fen(), "moves": moves,
+                    "move_history_uci": full_move_history_uci,
                     "elo": elo, "oppo_elo": oppo_elo,
                     "secs_left": secs_left, "total_secs": total_secs
                 }
@@ -2164,7 +2410,7 @@ class MaiaPolicy:
         fut.add_done_callback(lambda _f: setattr(self, "_infer_busy", False))
         return (cache_key, fut)
 
-    def collect_async(self, token, timeout: float = 0.85):
+    def collect_async(self, token, timeout: float = 0.65):
         if token is None:
             return {}, {}, None
         kind, payload = token
@@ -2198,7 +2444,7 @@ class MaiaPolicy:
 
     def predict(self, board: chess.Board, elo: int = 1950, secs_left: float = 180.0, total_secs: float = 180.0):
         tok = self.submit_async(board, elo, secs_left, total_secs)
-        return self.collect_async(tok, timeout=1.10)
+        return self.collect_async(tok, timeout=0.85)
 
     def close(self):
         if self.proc is not None:
@@ -3233,10 +3479,14 @@ class ChessBrain:
             phase_feedback_provider=ADAPTIVE_MEM.get_phase_feedback,
             mood_provider=ADAPTIVE_MEM.load_mood_state,
             mood_saver=ADAPTIVE_MEM.save_mood_state,
+            opponent_weakness_provider=ADAPTIVE_MEM.get_opponent_weakness_profile,
+            gambit_weight_provider=ADAPTIVE_MEM.get_gambit_branch_weights,
         )
         self.elo_limit = "PERSONAL"
         self._last_opp_sym = ""
         self._last_opp_ep_loss = 0.0
+        self._last_opp_eval_drop = 0.0
+        self._last_opp_maia_probs = {}
         self.last_blunder_double_take = False
         self.last_is_fast_reflex = False
         self.last_mouse_urgency = 1.15
@@ -3251,7 +3501,26 @@ class ChessBrain:
         self.last_is_post_blunder_shock = False
         self.last_memory_retention = 0.0
         self.last_memory_motif_tag = ""
+        self.last_milestone_tag = ""
+        self.last_muscle_memory_tier = "NONE"
         self.last_offer_draw = False
+        self.last_neural_tag_vi = ""
+        self._neural_sleep_note = ""
+        if getattr(self.human_logic, "neural", None) is not None:
+            try:
+                _saved_ns = ADAPTIVE_MEM.load_neural_state()
+                if _saved_ns:
+                    self.human_logic.neural.load_dict(_saved_ns)
+                    _last_ts = float(_saved_ns.get("last_played_at", 0.0) or 0.0)
+                    _sleep_nc = self.human_logic.neural.apply_sleep_consolidation(_last_ts)
+                    if _sleep_nc.get("consolidated"):
+                        _sleep_db = ADAPTIVE_MEM.consolidate_sleep_memory(_last_ts)
+                        self._neural_sleep_note = (
+                            f"Ngủ {_sleep_nc.get('hours_slept', 0):.1f}h · gia cố {_sleep_db.get('boosted', 0)} bẫy"
+                        )
+                        ADAPTIVE_MEM.save_neural_state(self.human_logic.neural.to_dict())
+            except Exception:
+                pass
         self._prefetch_cache = {}
         self._prefetch_lock = threading.Lock()
         self.maia.start_background_load()
@@ -3299,9 +3568,10 @@ class ChessBrain:
         ok = self.sf_core.load_engine(sf_path)
         return ok or self.maia.available
 
-    def set_last_opp_review(self, opp_sym: str = "", opp_acc: float = 100.0):
+    def set_last_opp_review(self, opp_sym: str = "", opp_acc: float = 100.0, opp_eval_drop: float = 0.0):
         self._last_opp_sym = str(opp_sym or "")
         self._last_opp_ep_loss = max(0.0, min(0.65, (100.0 - float(opp_acc)) / 260.0))
+        self._last_opp_eval_drop = max(0.0, float(opp_eval_drop or 0.0))
 
     def set_strength(self, mode_val):
         _mv = str(mode_val).upper()
@@ -3402,19 +3672,19 @@ class ChessBrain:
                     t_lim, d_lim, mpv = 0.36, 18, 3
             else:
                 if secs_left < 18.0 or is_reflex:
-                    t_lim, d_lim, mpv = 0.10, 12, 3
+                    t_lim, d_lim, mpv = 0.08, 11, 3
                 elif secs_left < 45.0:
-                    t_lim, d_lim, mpv = 0.20, 14, 5
+                    t_lim, d_lim, mpv = 0.16, 13, 4
                 elif is_sharp:
-                    t_lim, d_lim, mpv = 0.40, 17, 5
+                    t_lim, d_lim, mpv = 0.32, 16, 5
                 else:
-                    t_lim, d_lim, mpv = 0.28, 16, 5
+                    t_lim, d_lim, mpv = 0.24, 15, 5
 
             cands = self.sf_core.search_multipv(board, depth=d_lim, time_limit=t_lim, multipv=mpv, should_abort=should_abort)
             pv_moves = list(getattr(self.sf_core, "last_top_pv", []))
 
         if maia_token is not None:
-            m_to = 0.35 if secs_left < 20.0 else 1.85
+            m_to = 0.25 if secs_left < 20.0 else (0.60 if secs_left < 45.0 else 0.90)
             maia_probs, maia_logits, maia_ev = self.maia.collect_async(maia_token, timeout=m_to)
 
         if not cands:
@@ -3455,6 +3725,7 @@ class ChessBrain:
         if human_mode == 0:
             self._opp_turn_t0 = time.perf_counter()
             self._last_opp_cands = {c.move.uci(): rk for rk, c in enumerate(sorted_true[:4])}
+            self._last_opp_maia_probs = dict(maia_probs) if isinstance(maia_probs, dict) else {}
             ev1 = _clamp(t_best.eval_white, -10.0, 10.0)
             ev2 = _clamp(t_sec.eval_white, -10.0, 10.0)
             HumanMoveSelector.last_move_meta = {"sym": "★", "tag": "Dự đoán", "color": "#f87171"}
@@ -3480,9 +3751,14 @@ class ChessBrain:
                 if t_o0 is not None:
                     opp_think_s = max(0.3, min(45.0, time.perf_counter() - t_o0))
                 opp_map = getattr(self, "_last_opp_cands", None)
-                if opp_map:
-                    rk_o = opp_map.get(board.peek().uci())
+                opp_mp = getattr(self, "_last_opp_maia_probs", None)
+                _last_u = board.peek().uci()
+                if isinstance(opp_mp, dict) and _last_u in opp_mp:
+                    opp_prob = float(opp_mp[_last_u])
+                elif opp_map:
+                    rk_o = opp_map.get(_last_u)
                     opp_prob = {0: 0.55, 1: 0.25, 2: 0.12, 3: 0.08}.get(rk_o, 0.04)
+                self._last_opp_prob = float(opp_prob) if opp_prob is not None else 0.0
             _sign_h = 1.0 if board.turn == chess.WHITE else -1.0
             _sf_map_h = {c.move.uci(): (float(c.eval_white) * _sign_h, None if c.mate is None else int(c.mate * _sign_h)) for c in sorted_true}
             _sf_primary_ucis = set(_sf_map_h.keys())
@@ -3527,7 +3803,15 @@ class ChessBrain:
             self.last_is_post_blunder_shock = bool(getattr(h_dec, "is_post_blunder_shock", False)) if h_dec else False
             self.last_memory_retention = float(getattr(h_dec, "memory_retention", 0.0) or 0.0) if h_dec else 0.0
             self.last_memory_motif_tag = str(getattr(h_dec, "memory_motif_tag", "") or "") if h_dec else ""
+            self.last_milestone_tag = str(getattr(h_dec, "milestone_tag", "") or "") if h_dec else ""
+            self.last_muscle_memory_tier = str(getattr(h_dec, "muscle_memory_tier", "NONE") or "NONE") if h_dec else "NONE"
             self.last_offer_draw = bool(getattr(h_dec, "offer_draw", False)) if h_dec else False
+            self.last_neural_tag_vi = str(getattr(h_dec, "neural_tag_vi", "") or "") if h_dec else ""
+            if getattr(self.human_logic, "neural", None) is not None:
+                try:
+                    ADAPTIVE_MEM.save_neural_state(self.human_logic.neural.to_dict())
+                except Exception:
+                    pass
             if h_dec is not None:
                 cand_by_uci = {c.move.uci(): c for c in sorted_true}
                 chosen_eng = cand_by_uci.get(h_dec.move.uci())
@@ -4713,16 +4997,93 @@ class BoardVision:
             return False
 
         return self._score_board_candidate(g, 0, 0, side) > 7.5
-    def detect_king_resign_or_flag(self, board_img: np.ndarray, board: chess.Board, flipped: bool) -> tuple | None:
+    @staticmethod
+    def _red_badge_mask(patch_bgr: np.ndarray) -> tuple[int, int]:
         """
-        Nhan dien Huy hieu tron mau Do (Co trang dau hang / Dong ho het gio tren Chess.com)
-        nam o goc tren-ben phai cua o Vua Trang hoac Vua Den.
-        Tra ve: (loser_color, result_str, reason_vi) hoac None.
+        Return (red_pixel_count, white_glyph_count) using combined HSV + RGB crimson rules
+        so Dark Mode, Light Mode, DPI scaling, and desaturated red icons are detected reliably.
+        """
+        if patch_bgr is None or patch_bgr.size == 0:
+            return 0, 0
+        p16 = patch_bgr.astype(np.int16)
+        b_c, g_c, r_c = p16[:, :, 0], p16[:, :, 1], p16[:, :, 2]
+        rgb_red = (r_c > 148) & ((r_c - g_c) > 58) & ((r_c - b_c) > 58) & (g_c < 120)
+        try:
+            hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+            h_c, s_c, v_c = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            hsv_red = ((h_c <= 11) | (h_c >= 168)) & (s_c >= 105) & (v_c >= 105)
+            red_mask = rgb_red | hsv_red
+        except Exception:
+            red_mask = rgb_red
+        red_cnt = int(np.sum(red_mask))
+        # White flag / clock glyph pixels sitting inside the red badge help reject solid highlights
+        white_glyph = int(np.sum((r_c > 205) & (g_c > 205) & (b_c > 205)))
+        return red_cnt, white_glyph
+
+    @staticmethod
+    def _winner_badge_count(patch_bgr: np.ndarray) -> int:
+        """Detect Chess.com winning King crown badge (emerald green or gold circle) at TR corner."""
+        if patch_bgr is None or patch_bgr.size == 0:
+            return 0
+        try:
+            hsv = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2HSV)
+            h_c, s_c, v_c = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+            # Emerald/lime winner badge (Chess.com #81b64c / #5cb85c) or gold trophy/crown (#e5b842)
+            green_mask = (h_c >= 38) & (h_c <= 88) & (s_c >= 105) & (v_c >= 115)
+            gold_mask = (h_c >= 16) & (h_c <= 34) & (s_c >= 135) & (v_c >= 145)
+            return int(np.sum(green_mask)) + int(np.sum(gold_mask))
+        except Exception:
+            p16 = patch_bgr.astype(np.int16)
+            b_c, g_c, r_c = p16[:, :, 0], p16[:, :, 1], p16[:, :, 2]
+            green_rgb = (g_c > 145) & ((g_c - r_c) > 35) & ((g_c - b_c) > 45)
+            return int(np.sum(green_rgb))
+
+    def detect_game_over_overlay(self, res_512: np.ndarray) -> bool:
+        """
+        Detect dimmed board + centered Game-Over modal card (Chess.com 'You Won!/Resigned'
+        or Lichess result popup) by comparing corner board dimming against calibrated bg_0/bg_1
+        and checking for a compact centered modal card.
+        """
+        if res_512 is None or res_512.size == 0 or not self.is_calibrated:
+            return False
+        try:
+            ref_lum = 0.5 * (
+                float(np.mean(self.bg_0)) + float(np.mean(self.bg_1))
+            )
+            if ref_lum < 75.0:
+                return False
+            # Outer board ring (should be dimmed significantly when a modal overlay covers the board)
+            top_strip = res_512[8:36, 8:504]
+            bot_strip = res_512[476:504, 8:504]
+            outer_lum = 0.5 * (float(np.mean(top_strip)) + float(np.mean(bot_strip)))
+            # Center modal box tends to be brighter/more uniform than the dimmed outer board
+            center_box = res_512[150:362, 136:376]
+            center_gray = cv2.cvtColor(center_box, cv2.COLOR_BGR2GRAY)
+            center_std = float(np.std(center_gray))
+            center_lum = float(np.mean(center_box))
+            dim_ratio = outer_lum / max(1.0, ref_lum)
+            # Guard: outer dimmed to <=62% of calibrated board AND center box distinct modal card
+            if dim_ratio <= 0.62 and (center_lum - outer_lum) >= 28.0 and 12.0 <= center_std <= 78.0:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def detect_king_resign_or_flag_ex(self, board_img: np.ndarray, board: chess.Board, flipped: bool) -> dict | None:
+        """
+        Enhanced multi-signal resignation / timeout / game-over detector:
+          1. Dual-king badge (loser red HSV+RGB icon + winner green/gold crown) -> confidence='high' (1-frame confirm)
+          2. Single-king HSV+RGB red badge (handles Dark Mode, DPI scaling, edge ranks/files,
+             and white flag glyph inside badge; rejects right-click full-square red highlights) -> confidence='medium'
+          3. Calibrated board-dimming + centered Game-Over modal overlay -> confidence='overlay' (3-frame confirm)
         """
         if board_img is None or board_img.size == 0 or not board:
             return None
         try:
             res = cv2.resize(board_img, (BOARD_SIZE_PX, BOARD_SIZE_PX), interpolation=cv2.INTER_AREA)
+            red_scores: dict[bool, tuple[int, int]] = {}
+            win_scores: dict[bool, int] = {}
+
             for color in (chess.WHITE, chess.BLACK):
                 ksq = board.king(color)
                 if ksq is None:
@@ -4732,35 +5093,90 @@ class BoardVision:
                 row = rk if flipped else (7 - rk)
                 x0, y0 = col * 64, row * 64
 
-                # Vung goc tren-phai cua o Vua (noi Chess.com ve icon tron mau do khi dau hang / het gio)
-                tr_x1 = max(0, x0 + 34)
+                # Top-right corner patch (expanded slightly inward for edge rank 8 / file h clipping)
+                tr_x1 = max(0, x0 + 30)
                 tr_x2 = min(BOARD_SIZE_PX, x0 + 70)
                 tr_y1 = max(0, y0 - 8)
-                tr_y2 = min(BOARD_SIZE_PX, y0 + 30)
-                patch_tr = res[tr_y1:tr_y2, tr_x1:tr_x2].astype(np.int16)
-                if patch_tr.size == 0:
-                    continue
+                tr_y2 = min(BOARD_SIZE_PX, y0 + 32)
+                patch_tr = res[tr_y1:tr_y2, tr_x1:tr_x2]
 
-                # Vung goc duoi-trai cua cung o Vua (de phan biet voi o co bi to do toan bo khi chuot phai)
-                bl_patch = res[min(BOARD_SIZE_PX - 1, y0 + 34):min(BOARD_SIZE_PX, y0 + 58), max(0, x0 + 6):min(BOARD_SIZE_PX, x0 + 30)].astype(np.int16)
+                # Opposite corners (BL & CL) to reject full-square right-click red highlight / check glow
+                bl_patch = res[
+                    min(BOARD_SIZE_PX - 1, y0 + 34):min(BOARD_SIZE_PX, y0 + 58),
+                    max(0, x0 + 6):min(BOARD_SIZE_PX, x0 + 30),
+                ]
+                cl_patch = res[
+                    max(0, y0 + 18):min(BOARD_SIZE_PX, y0 + 42),
+                    max(0, x0 + 4):min(BOARD_SIZE_PX, x0 + 26),
+                ]
 
-                b_tr, g_tr, r_tr = patch_tr[:, :, 0], patch_tr[:, :, 1], patch_tr[:, :, 2]
-                red_mask_tr = (r_tr > 172) & ((r_tr - g_tr) > 85) & ((r_tr - b_tr) > 85) & (g_tr < 95)
-                red_cnt_tr = int(np.sum(red_mask_tr))
+                red_tr, glyph_tr = self._red_badge_mask(patch_tr)
+                red_bl, _ = self._red_badge_mask(bl_patch)
+                red_cl, _ = self._red_badge_mask(cl_patch)
+                opp_red = max(red_bl, red_cl)
+                win_tr = self._winner_badge_count(patch_tr)
 
-                b_bl, g_bl, r_bl = bl_patch[:, :, 0], bl_patch[:, :, 1], bl_patch[:, :, 2]
-                red_mask_bl = (r_bl > 172) & ((r_bl - g_bl) > 85) & ((r_bl - b_bl) > 85)
-                red_cnt_bl = int(np.sum(red_mask_bl))
+                red_scores[color] = (red_tr, glyph_tr if opp_red <= 18 else -1)
+                win_scores[color] = win_tr
 
-                # Icon dau hang / het gio la 1 hinh tron do co 40..650 pixel o goc tren-phai, trong khi goc duoi-trai khong do
-                if 42 <= red_cnt_tr <= 680 and red_cnt_bl <= 12:
-                    if color == chess.WHITE:
-                        return (chess.WHITE, "0-1", "Trắng đầu hàng / Hết giờ (0-1)")
-                    else:
-                        return (chess.BLACK, "1-0", "Đen đầu hàng / Hết giờ (1-0)")
+                # Dual check: top-right must have red circular icon while bottom-left/center-left stays clean
+                if 32 <= red_tr <= 760 and opp_red <= 18:
+                    # Prefer clear icon signal (either substantial red area or red + inner white flag glyph)
+                    if red_tr >= 52 or (red_tr >= 32 and glyph_tr >= 8):
+                        opp_col = not color
+                        has_dual_crown = win_scores.get(opp_col, 0) >= 45
+                        # Compute opposite king win badge lazily if not yet visited
+                        if not has_dual_crown and opp_col not in win_scores:
+                            oksq = board.king(opp_col)
+                            if oksq is not None:
+                                of, ork = chess.square_file(oksq), chess.square_rank(oksq)
+                                ocol = (7 - of) if flipped else of
+                                orow = ork if flipped else (7 - ork)
+                                ox0, oy0 = ocol * 64, orow * 64
+                                op_tr = res[max(0, oy0 - 8):min(BOARD_SIZE_PX, oy0 + 32), max(0, ox0 + 30):min(BOARD_SIZE_PX, ox0 + 70)]
+                                win_scores[opp_col] = self._winner_badge_count(op_tr)
+                                has_dual_crown = win_scores[opp_col] >= 45
+                        if color == chess.WHITE:
+                            return {
+                                "loser": chess.WHITE,
+                                "result": "0-1",
+                                "reason": "Trắng đầu hàng / Hết giờ (0-1)",
+                                "confidence": "high" if has_dual_crown else "medium",
+                                "signal": "dual_king_badge" if has_dual_crown else "hsv_red_badge",
+                                "red_px": red_tr,
+                                "glyph_px": glyph_tr,
+                                "winner_px": win_scores.get(opp_col, 0),
+                            }
+                        return {
+                            "loser": chess.BLACK,
+                            "result": "1-0",
+                            "reason": "Đen đầu hàng / Hết giờ (1-0)",
+                            "confidence": "high" if has_dual_crown else "medium",
+                            "signal": "dual_king_badge" if has_dual_crown else "hsv_red_badge",
+                            "red_px": red_tr,
+                            "glyph_px": glyph_tr,
+                            "winner_px": win_scores.get(opp_col, 0),
+                        }
+
+            # Fallback Signal 3: Dimmed board + centered Game-Over modal overlay (Lichess / Chess.com)
+            if self.detect_game_over_overlay(res):
+                return {
+                    "loser": None,
+                    "result": "*",
+                    "reason": "Ván đấu kết thúc (Đầu hàng / Hết giờ / Hộp thoại kết quả)",
+                    "confidence": "overlay",
+                    "signal": "modal_overlay",
+                }
         except Exception:
             pass
         return None
+
+    def detect_king_resign_or_flag(self, board_img: np.ndarray, board: chess.Board, flipped: bool) -> tuple | None:
+        """Backwards-compatible wrapper returning (loser_color, result_str, reason_vi) or None."""
+        info = self.detect_king_resign_or_flag_ex(board_img, board, flipped)
+        if info is None:
+            return None
+        return (info["loser"], info["result"], info["reason"])
 
     def calibrate_from_board(self, img: np.ndarray, force_flipped=None):
         occ, br, bgs, _, _ = self._grid_features(img)
@@ -5421,23 +5837,181 @@ class BoardVision:
         return float(np.mean(ar)) * 2.5 + min(float(ar[0]), float(ar[7])) * 4.0 + int(np.sum(ar > 3.0)) * 6.0 + ge * 0.5
 
     @classmethod
+    def _refine_axis_grid_1d(cls, profile: np.ndarray, approx_start: float, approx_side: float) -> tuple | None:
+        """
+        Tim chinh xac (start, side) cua 8 o vuong bang cach fit 7 duong luoi noi bo (k = 1..7)
+        tren profile bien doc/ngang da khu nhieu quan co.
+        Tra ve (start_px, side_px, score) hoac None neu khong du tin hieu.
+        """
+        n = int(profile.shape[0])
+        if n < 64 or approx_side < 64:
+            return None
+
+        # Lam muot rat nhe (chi kernel 1D [0.25, 0.5, 0.25] + giu dinh sac net)
+        sm = profile.astype(np.float32)
+        if n >= 3:
+            sm_blur = np.empty_like(sm)
+            sm_blur[0] = 0.75 * sm[0] + 0.25 * sm[1]
+            sm_blur[-1] = 0.75 * sm[-1] + 0.25 * sm[-2]
+            sm_blur[1:-1] = 0.25 * sm[:-2] + 0.5 * sm[1:-1] + 0.25 * sm[2:]
+            sm = sm_blur
+
+        # Nguong nen cuc bo de phat hien dung 7 vach noi bo (tranh an vao vien eval bar / bong do)
+        base_med = float(np.median(sm))
+        base_mad = float(np.median(np.abs(sm - base_med))) + 1e-3
+
+        def _grid_energy(st: float, sd: float) -> float:
+            step = sd / 8.0
+            if step < 12.0:
+                return -1e9
+            # 7 vach noi bo: k = 1..7 (phai nam gon trong profile)
+            ks = np.arange(1, 8, dtype=np.float32)
+            pos = st + ks * step
+            if pos[0] < 1.0 or pos[-1] >= n - 2.0:
+                return -1e9
+            # Lay max trong cua so +-1px (xu ly sub-pixel) cho tung vach noi bo
+            p_int = np.rint(pos).astype(np.int32)
+            v_int = np.maximum(
+                sm[np.clip(p_int, 0, n - 1)],
+                np.maximum(sm[np.clip(p_int - 1, 0, n - 1)], sm[np.clip(p_int + 1, 0, n - 1)]),
+            )
+            # Nua o (diem giua o co): khong duoc co duong bien lon
+            mid_pos = st + (np.arange(8, dtype=np.float32) + 0.5) * step
+            mid_int = np.clip(np.rint(mid_pos).astype(np.int32), 0, n - 1)
+            v_mid = sm[mid_int]
+            # 2 bien ngoai (k=0, k=8): cong diem nhe neu co bien ro (khong ep buoc vi Light Mode / vien bo tron)
+            e0 = sm[int(np.clip(round(st), 0, n - 1))] if 0 <= round(st) < n else base_med
+            e8 = sm[int(np.clip(round(st + sd), 0, n - 1))] if 0 <= round(st + sd) < n else base_med
+            # Uu tien manh neu CA 7 vach deu noi bat (dung min/percentile thap de chong lech 1 hang/cot)
+            peak_score = float(np.mean(v_int)) + 0.35 * float(np.min(v_int))
+            return peak_score - 0.85 * float(np.mean(v_mid)) + 0.10 * (e0 + e8)
+
+        # Buoc 1: Tim tho voi luoi buoc rong quanh (approx_start, approx_side)
+        max_shift = max(12.0, approx_side * 0.08)
+        ds_max = max(16.0, approx_side * 0.08)
+        best_st, best_sd, best_e = approx_start, approx_side, -1e9
+
+        s_step = max(2.0, round(approx_side * 0.008))
+        p_step = max(2.0, round(approx_side * 0.006))
+        for sd in np.arange(approx_side - ds_max, approx_side + ds_max + 0.1, s_step):
+            for st in np.arange(approx_start - max_shift, approx_start + max_shift + 0.1, p_step):
+                e = _grid_energy(float(st), float(sd))
+                if e > best_e:
+                    best_e, best_st, best_sd = e, float(st), float(sd)
+
+        if best_e <= -1e8:
+            return None
+
+        # Buoc 2: Tinh chinh den 0.5px quanh vi tri tot nhat
+        cur_st, cur_sd = best_st, best_sd
+        for sd in np.arange(cur_sd - max(6.0, s_step * 1.5), cur_sd + max(6.0, s_step * 1.5) + 0.1, 1.0):
+            for st in np.arange(cur_st - max(6.0, p_step * 1.5), cur_st + max(6.0, p_step * 1.5) + 0.1, 1.0):
+                e = _grid_energy(float(st), float(sd))
+                if e > best_e:
+                    best_e, best_st, best_sd = e, float(st), float(sd)
+
+        # Buoc 3: Linear regression tren vi tri dinh thuc te cua 7 vach noi bo (k = 1..7) de dat do chinh xac sub-pixel
+        step_est = best_sd / 8.0
+        win = max(3, int(round(step_est * 0.14)))
+        ks_ok, xs_ok = [], []
+        for k in range(1, 8):
+            est = best_st + k * step_est
+            lo = max(0, int(round(est)) - win)
+            hi = min(n, int(round(est)) + win + 1)
+            if hi <= lo:
+                continue
+            seg = sm[lo:hi]
+            rel = int(np.argmax(seg))
+            pk_val = float(seg[rel])
+            if pk_val > base_med + max(1.5, 1.2 * base_mad):
+                pk_idx = lo + rel
+                # Noi suy parabol 3 diem cho do chinh xac sub-pixel
+                sub = float(pk_idx)
+                if 0 < pk_idx < n - 1:
+                    y0, y1, y2 = float(sm[pk_idx - 1]), float(sm[pk_idx]), float(sm[pk_idx + 1])
+                    den = (y0 - 2.0 * y1 + y2)
+                    if abs(den) > 1e-4:
+                        delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / den))
+                        sub += delta
+                ks_ok.append(float(k))
+                xs_ok.append(sub)
+
+        if len(ks_ok) >= 5:
+            k_arr = np.asarray(ks_ok, dtype=np.float64)
+            x_arr = np.asarray(xs_ok, dtype=np.float64)
+            # Fit x = st + k * step bang least-squares (chong nhieu neu 1-2 vach bi quan co che)
+            A = np.column_stack([np.ones_like(k_arr), k_arr])
+            sol, *_ = np.linalg.lstsq(A, x_arr, rcond=None)
+            fit_st, fit_step = float(sol[0]), float(sol[1])
+            # Kiem tra outlier: loai bo vach lech > 2.5px roi refit 1 lan
+            resid = np.abs(x_arr - (fit_st + fit_step * k_arr))
+            keep = resid <= 2.5
+            if int(np.sum(keep)) >= 5 and not np.all(keep):
+                A2 = np.column_stack([np.ones(int(np.sum(keep))), k_arr[keep]])
+                sol2, *_ = np.linalg.lstsq(A2, x_arr[keep], rcond=None)
+                fit_st, fit_step = float(sol2[0]), float(sol2[1])
+            fit_sd = fit_step * 8.0
+            if 0.90 * approx_side <= fit_sd <= 1.10 * approx_side and abs(fit_st - approx_start) <= max(18.0, approx_side * 0.10):
+                # +0.5 vi np.diff(I)[i] = |I[i+1] - I[i]| nam giua pixel i va i+1
+                return fit_st + 0.5, fit_sd, best_e
+
+        return best_st + 0.5, best_sd, best_e
+
+    @classmethod
     def _snap_edges_to_board_border(cls, full_gray: np.ndarray, x0: int, y0: int, side0: int) -> tuple:
         """
         Can chinh xac 4 canh (Left, Top, Side) den tung pixel tren anh full-resolution:
-        Ban co 8x8 co do sang 85th-percentile cao (> 145) tren tat ca cac dong va cot,
-        trong khi nen web ben ngoai ban co co mau toi (< 75).
+        Uu tien fit 7 duong luoi noi bo (k = 1..7) cua ban co 8x8 bang trimmed/clipped gradient profile
+        (mien nhiem voi Light/Dark mode, Eval Bar, vien bo tron, bong do va toa do/quan co).
+        Fallback ve brightness snap cu neu khong bat duoc luoi ro rang.
         """
         fh, fw = full_gray.shape[:2]
-        pad = max(16, int(side0 * 0.06))
+        if side0 < 64 or fh < 64 or fw < 64:
+            return x0, y0, side0
+        pad = max(20, int(round(side0 * 0.08)))
         xa = max(0, x0 - pad)
         xb = min(fw, x0 + side0 + pad)
         ya = max(0, y0 - pad)
         yb = min(fh, y0 + side0 + pad)
-        roi = full_gray[ya:yb, xa:xb]
-        if roi.size == 0:
+        roi = full_gray[ya:yb, xa:xb].astype(np.float32)
+        if roi.size == 0 or roi.shape[0] < 64 or roi.shape[1] < 64:
             return x0, y0, side0
 
-        # Tinh do sang 80th percentile theo tung cot (ngang) va tung hang (doc) trong vung trung tam
+        # Lay vung loi ben trong de tinh gradient theo hang/cot (tranh eval bar tren/duoi va khung tieu de)
+        in_y0 = max(0, min(roi.shape[0] - 8, (y0 - ya) + int(side0 * 0.06)))
+        in_y1 = max(in_y0 + 8, min(roi.shape[0], (y0 - ya) + int(side0 * 0.94)))
+        in_x0 = max(0, min(roi.shape[1] - 8, (x0 - xa) + int(side0 * 0.06)))
+        in_x1 = max(in_x0 + 8, min(roi.shape[1], (x0 - xa) + int(side0 * 0.94)))
+
+        # Clip gradient o 45.0 va lay trung vi/trung binh cat ngon -> xoa quan co, giu thang tắp 7 vach ban co
+        gx_abs = np.minimum(np.abs(np.diff(roi[in_y0:in_y1, :], axis=1)), 45.0)
+        gy_abs = np.minimum(np.abs(np.diff(roi[:, in_x0:in_x1], axis=0)), 45.0)
+        gx_prof = 0.65 * np.mean(gx_abs, axis=0) + 0.35 * np.percentile(gx_abs, 60, axis=0)
+        gy_prof = 0.65 * np.mean(gy_abs, axis=1) + 0.35 * np.percentile(gy_abs, 60, axis=1)
+
+        rx = cls._refine_axis_grid_1d(gx_prof, float(x0 - xa), float(side0))
+        ry = cls._refine_axis_grid_1d(gy_prof, float(y0 - ya), float(side0))
+
+        if rx is not None and ry is not None:
+            lx_f, sx_f, _ = rx
+            ty_f, sy_f, _ = ry
+            # Neu 2 truc cho ra kich thuoc nhat quan (ban co hinh vuong) -> khoa chinh xac tung pixel
+            if abs(sx_f - sy_f) <= max(6.0, side0 * 0.025):
+                s_exact = int(round(0.5 * (sx_f + sy_f)))
+                cx_f = xa + lx_f + 0.5 * sx_f
+                cy_f = ya + ty_f + 0.5 * sy_f
+                l_exact = int(round(cx_f - 0.5 * s_exact))
+                t_exact = int(round(cy_f - 0.5 * s_exact))
+                l_exact = max(0, min(fw - s_exact, l_exact))
+                t_exact = max(0, min(fh - s_exact, t_exact))
+                # Verify checkerboard polarity va do lech voi goc thuc (chong nhay nguyen 1 o co)
+                if 64 <= s_exact and l_exact + s_exact <= fw and t_exact + s_exact <= fh:
+                    sc_new = cls._score_board_candidate(full_gray, l_exact, t_exact, s_exact)
+                    sc_old = cls._score_board_candidate(full_gray, x0, y0, side0)
+                    if sc_new >= sc_old - 2.0 and sc_new > 7.5:
+                        return l_exact, t_exact, s_exact
+
+        # Fallback: brightness snap goc (giu tuong thich nguoc cho board co vien toi dac biet)
         h_roi, w_roi = roi.shape[:2]
         col_p80 = np.percentile(roi[int(h_roi*0.15):int(h_roi*0.85), :], 80, axis=0)
         row_p80 = np.percentile(roi[:, int(w_roi*0.15):int(w_roi*0.85)], 80, axis=1)
@@ -5448,7 +6022,6 @@ class BoardVision:
         valid_cols = np.where(col_p80 >= max(85.0, th_x))[0]
         valid_rows = np.where(row_p80 >= max(85.0, th_y))[0]
 
-        # Neu nen web la Light Mode (valid_cols tran ra sat mep pad), giu nguyen khung Canny Goc (x0, y0, side0)
         if valid_cols.size >= (w_roi - 4) or valid_rows.size >= (h_roi - 4):
             return x0, y0, side0
 
@@ -5463,7 +6036,6 @@ class BoardVision:
                 s_new = int(round(0.5 * (w_new + h_new)))
                 return true_l, true_t, s_new
             if w_new > h_new and abs(h_new - side0) <= int(side0 * 0.06):
-                # Kiem tra xem Eval Bar nam ben trai hay ben phai so voi x0 ban dau
                 if abs(true_l - x0) > abs(true_r - (x0 + side0)):
                     return true_r - h_new + 1, true_t, h_new
                 else:
@@ -5488,34 +6060,141 @@ class BoardVision:
                 edges = cv2.Canny(gray, 35, 120)
                 edges = cv2.dilate(edges, np.ones((2, 2), np.uint8), iterations=1)
                 cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                cands = []
                 for cnt in cnts:
                     x, y, w, h = cv2.boundingRect(cnt)
-                    if w < 110 or h < 110 or w > int(hs * sc * 0.98) or not (0.88 <= w / float(h) <= 1.12):
+                    if w < 110 or h < 110 or w > int(hs * sc * 0.98) or not (0.85 <= w / float(h) <= 1.15):
                         continue
-                    side_half = int(round(0.5 * (w + h)))
-                    p128 = cv2.resize(gray[y:y+h, x:x+w], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
-                    gx = np.mean(np.abs(np.diff(p128[32:96, :], axis=1)), 0)
-                    gy = np.mean(np.abs(np.diff(p128, axis=0)), 1)
-                    rs = (np.mean([np.max(gx[k-1:k+2]) for k in gl]) / (np.mean([gx[k] for k in ngl]) + 1.0)) + (np.mean([np.max(gy[k-1:k+2]) for k in gl]) / (np.mean([gy[k] for k in ngl]) + 1.0))
-                    cand_sc = cls._score_board_candidate(gray, x, y, side_half)
-                    tot = rs + max(0.0, cand_sc) * 0.04 + 1.2 * ((w * h) / float((hs * sc) ** 2))
-                    if rs > 2.2 and cand_sc > 7.5 and tot > best_s:
-                        best_s = tot
-                        fx0, fy0, fside0 = int(round(x / sc)), int(round(y / sc)), int(round(side_half / sc))
-                        tx, ty, tside = cls._snap_edges_to_board_border(full_gray, fx0, fy0, fside0)
+                    # Thu ca min(w, h) can giua/phai neu contour dinh Eval Bar + trung binh w, h
+                    if abs(w - h) <= max(4, int(0.03 * min(w, h))):
+                        boxes = ((x, y, int(round(0.5 * (w + h)))),)
+                    elif w > h:
+                        boxes = (
+                            (x + (w - h), y, h),
+                            (x, y, h),
+                            (x + (w - h) // 2, y, h),
+                        )
+                    else:
+                        boxes = (
+                            (x, y + (h - w) // 2, w),
+                            (x, y, w),
+                        )
+                    for bx, by, side_half in boxes:
+                        if bx < 0 or by < 0 or bx + side_half > gray.shape[1] or by + side_half > gray.shape[0]:
+                            continue
+                        p128 = cv2.resize(gray[by:by+side_half, bx:bx+side_half], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+                        gx = np.mean(np.abs(np.diff(p128[32:96, :], axis=1)), 0)
+                        gy = np.mean(np.abs(np.diff(p128, axis=0)), 1)
+                        rs = (np.mean([np.max(gx[k-1:k+2]) for k in gl]) / (np.mean([gx[k] for k in ngl]) + 1.0)) + (np.mean([np.max(gy[k-1:k+2]) for k in gl]) / (np.mean([gy[k] for k in ngl]) + 1.0))
+                        cand_sc = cls._score_board_candidate(gray, bx, by, side_half)
+                        tot = rs + max(0.0, cand_sc) * 0.04 + 1.2 * ((side_half * side_half) / float((hs * sc) ** 2))
+                        if rs > 2.2 and cand_sc > 7.5:
+                            cands.append((tot, bx, by, side_half))
+
+                if not cands:
+                    continue
+                cands.sort(key=lambda t: t[0], reverse=True)
+                # Deduplicate & tinh chinh tren full-resolution cho toi da 4 ung vien tot nhat
+                picked = []
+                for tot, bx, by, side_half in cands:
+                    cx, cy = bx + 0.5 * side_half, by + 0.5 * side_half
+                    if any(abs(cx - px) < side_half * 0.25 and abs(cy - py) < side_half * 0.25 and abs(side_half - ps) < side_half * 0.25 for px, py, ps in picked):
+                        continue
+                    picked.append((cx, cy, side_half))
+                    fx0, fy0, fside0 = int(round(bx / sc)), int(round(by / sc)), int(round(side_half / sc))
+                    tx, ty, tside = cls._snap_edges_to_board_border(full_gray, fx0, fy0, fside0)
+                    # Cham diem lai tren full-res sau khi snap chinh xac 7 duong luoi
+                    fp128 = cv2.resize(full_gray[ty:ty+tside, tx:tx+tside], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+                    fgx = np.mean(np.abs(np.diff(fp128[24:104, :], axis=1)), 0)
+                    fgy = np.mean(np.abs(np.diff(fp128[:, 24:104], axis=0)), 1)
+                    frs = (np.mean([np.max(fgx[k-1:k+2]) for k in gl]) / (np.mean([fgx[k] for k in ngl]) + 1.0)) + (np.mean([np.max(fgy[k-1:k+2]) for k in gl]) / (np.mean([fgy[k] for k in ngl]) + 1.0))
+                    fsc = cls._score_board_candidate(full_gray, tx, ty, tside)
+                    ftot = frs + max(0.0, fsc) * 0.04 + 1.2 * ((tside * tside) / float(hs * hs))
+                    if ftot > best_s:
+                        best_s = ftot
                         best_r = {"left": tx + mon["left"], "top": ty + mon["top"], "width": tside, "height": tside}
+                    if len(picked) >= 4:
+                        break
         return best_r
+
+
+class LichessMiniBoardWidget(QWidget):
+    """Compact live chessboard widget for the Lichess Bot Live Spectator Mirror."""
+
+    _GLYPHS = {
+        "P": "♙", "N": "♘", "B": "♗", "R": "♖", "Q": "♕", "K": "♔",
+        "p": "♟", "n": "♞", "b": "♝", "r": "♜", "q": "♛", "k": "♚",
+    }
+
+    def __init__(self, size: int = 128, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self._fen: str = chess.STARTING_FEN
+        self._last_move: str = ""
+        self._flipped: bool = False
+
+    def set_position(self, fen: str, last_move_uci: str = "", flipped: bool = False):
+        if fen:
+            self._fen = str(fen)
+        self._last_move = str(last_move_uci or "").strip().lower()
+        self._flipped = bool(flipped)
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        sq = w / 8.0
+        hl_from, hl_to = -1, -1
+        if len(self._last_move) >= 4:
+            try:
+                hl_from = chess.parse_square(self._last_move[:2])
+                hl_to = chess.parse_square(self._last_move[2:4])
+            except Exception:
+                hl_from, hl_to = -1, -1
+        try:
+            b = chess.Board(self._fen)
+        except Exception:
+            b = chess.Board()
+        fnt = QFont("Segoe UI Symbol", max(9, int(sq * 0.72)))
+        p.setFont(fnt)
+        for dr in range(8):
+            for df in range(8):
+                r = dr if self._flipped else (7 - dr)
+                f = (7 - df) if self._flipped else df
+                idx = chess.square(f, r)
+                is_light = ((r + f) % 2) == 1
+                col = QColor("#2f3e52") if not is_light else QColor("#6b7f99")
+                if idx in (hl_from, hl_to):
+                    col = QColor("#b45309") if not is_light else QColor("#d97706")
+                rect = QRectF(df * sq, dr * sq, sq, sq)
+                p.fillRect(rect, col)
+                pc = b.piece_at(idx)
+                if pc is not None:
+                    sym = pc.symbol()
+                    p.setPen(QColor("#f8fafc") if pc.color == chess.WHITE else QColor("#0f172a"))
+                    p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._GLYPHS.get(sym, sym))
+        p.setPen(QPen(QColor(56, 189, 248, 120), 1.0))
+        p.drawRect(QRectF(0.5, 0.5, w - 1.0, w - 1.0))
 
 
 # ==============================================================================
 class LogDrawerWindow(QWidget):
     request_user_chat = pyqtSignal(str)
     request_toggle_ai_chat = pyqtSignal()
+    request_player_reaction = pyqtSignal(str)
+    request_toggle_chat_lang = pyqtSignal()
+    request_toggle_lichess_gate = pyqtSignal()
+    request_toggle_lichess_matchmaking = pyqtSignal()
+    request_select_lichess_tc = pyqtSignal(str)
+    request_challenge_lichess_user = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.resize(490, 660)
         self.paused = False
         self.current_fen = chess.STARTING_FEN
@@ -5718,6 +6397,70 @@ class LogDrawerWindow(QWidget):
         self.pb_mood_fatigue = _make_mood_bar("🥺 Mệt mỏi", "#f59e0b")
         vl3.addLayout(mood_box)
 
+        # [NEURAL v4.4] Vi mach Than kinh Lai 24 No-ron (8 Sensory -> 12 LTC Liquid -> 4 LIF Spiking)
+        neural_frame = QFrame()
+        neural_frame.setStyleSheet(
+            "QFrame { background: rgba(9, 14, 24, 235); border: 1px solid rgba(56, 189, 248, 0.30); border-radius: 8px; }"
+        )
+        nf_lay = QVBoxLayout(neural_frame)
+        nf_lay.setContentsMargins(7, 6, 7, 6)
+        nf_lay.setSpacing(4)
+
+        nf_hdr = QHBoxLayout()
+        lbl_nf_title = QLabel("🧬 Vi mạch 24 Nơ-ron (LTC + LIF)")
+        lbl_nf_title.setStyleSheet("color: #7dd3fc; font-size: 10px; font-weight: 800; border: none; background: transparent;")
+        self.lbl_neural_spike = QLabel("Ổn định")
+        self.lbl_neural_spike.setStyleSheet("color: #cbd5e1; font-size: 9px; font-weight: 700; border: none; background: transparent;")
+        self.btn_reset_neural = QPushButton("Reset Nơ-ron gốc")
+        self.btn_reset_neural.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_neural.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.38); "
+            "color: #e2e8f0; border-radius: 6px; padding: 2px 7px; font-size: 9px; font-weight: 700; }"
+        )
+        self.btn_reset_neural.clicked.connect(self._reset_neural_clicked)
+        nf_hdr.addWidget(lbl_nf_title)
+        nf_hdr.addStretch(1)
+        nf_hdr.addWidget(self.lbl_neural_spike)
+        nf_hdr.addWidget(self.btn_reset_neural)
+        nf_lay.addLayout(nf_hdr)
+
+        def _make_chem_bar(label_txt: str, bar_color: str):
+            r = QHBoxLayout()
+            r.setSpacing(6)
+            lb = QLabel(label_txt)
+            lb.setFixedWidth(68)
+            lb.setStyleSheet("color: #cbd5e1; font-size: 9px; font-weight: 700; border: none; background: transparent;")
+            pb = QProgressBar()
+            pb.setRange(0, 100)
+            pb.setValue(50)
+            pb.setFixedHeight(10)
+            pb.setFormat("%v%")
+            pb.setStyleSheet(
+                "QProgressBar { background: rgba(15, 23, 42, 230); border: 1px solid rgba(148, 163, 184, 0.22); "
+                "border-radius: 4px; color: #f8fafc; font-size: 8px; font-weight: 700; text-align: center; } "
+                f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}"
+            )
+            r.addWidget(lb)
+            r.addWidget(pb, stretch=1)
+            nf_lay.addLayout(r)
+            return pb
+
+        self.pb_neural_dopamine = _make_chem_bar("Dopamine", "#ec4899")
+        self.pb_neural_cortisol = _make_chem_bar("Cortisol", "#ef4444")
+        self.pb_neural_adrenaline = _make_chem_bar("Adrenaline", "#06b6d4")
+
+        self._neural_cells = []
+        grid_n = QGridLayout()
+        grid_n.setSpacing(2)
+        for _i in range(24):
+            _lbl_c = QLabel("")
+            _lbl_c.setFixedHeight(10)
+            _lbl_c.setStyleSheet("background: #1e293b; border-radius: 2px; border: 1px solid rgba(148,163,184,0.18);")
+            self._neural_cells.append(_lbl_c)
+            grid_n.addWidget(_lbl_c, _i // 8, _i % 8)
+        nf_lay.addLayout(grid_n)
+        vl3.addWidget(neural_frame)
+
         lbl_traps_hdr = QLabel("🧠 Bẫy & Bài học đã nhớ (Ebbinghaus LRU 500):")
         lbl_traps_hdr.setStyleSheet("color: #93c5fd; font-size: 10px; font-weight: 700; border: none; background: transparent;")
         vl3.addWidget(lbl_traps_hdr)
@@ -5743,6 +6486,11 @@ class LogDrawerWindow(QWidget):
             "background-color: rgba(131, 24, 67, 130); border: 1px solid rgba(244, 114, 182, 0.45); "
             "border-radius: 8px; padding: 3px 8px; color: #fce7f3; font-size: 11px; font-weight: 800;"
         )
+        self.lbl_shiro_facet = QLabel("🎭 TRICKSTER")
+        self.lbl_shiro_facet.setStyleSheet(
+            "background-color: rgba(31, 26, 18, 225); border: 1px solid rgba(245, 158, 11, 0.5); "
+            "border-radius: 6px; padding: 2px 6px; color: #fde68a; font-size: 9px; font-weight: 800;"
+        )
         self.lbl_shiro_state = QLabel("☁️ Sẵn sàng")
         self.lbl_shiro_state.setStyleSheet(
             "background-color: rgba(15, 23, 42, 220); border: 1px solid rgba(103, 232, 249, 0.35); "
@@ -5751,19 +6499,135 @@ class LogDrawerWindow(QWidget):
         self.btn_ai_chat_tab = QPushButton("☁️ AI: ON")
         self.btn_ai_chat_tab.setFixedHeight(25)
         self.btn_ai_chat_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_ai_chat_tab.setToolTip("Bật/Tắt cloud Qwen4-35B-A3B qua NVIDIA NIM (tự fallback Offline nếu thiếu key/mạng)")
+        self.btn_ai_chat_tab.setToolTip("Bật/Tắt chế độ trò chuyện trực tuyến (tự chuyển Offline nếu mất mạng)")
         self.btn_ai_chat_tab.clicked.connect(self.request_toggle_ai_chat.emit)
+        self.btn_chat_lang_tab = QPushButton("🌐 EN")
+        self.btn_chat_lang_tab.setFixedHeight(25)
+        self.btn_chat_lang_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_chat_lang_tab.setToolTip("Switch Shiro chat language: EN (default VTuber) / VI (backup)")
+        self.btn_chat_lang_tab.clicked.connect(self.request_toggle_chat_lang.emit)
         btn_clr_chat = QPushButton("🗑")
         btn_clr_chat.setFixedSize(28, 25)
         btn_clr_chat.setToolTip("Xóa lịch sử chat Shiro")
         btn_clr_chat.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clr_chat.clicked.connect(self.clear_shiro_chat)
         shiro_hdr.addWidget(self.lbl_shiro_mood)
+        shiro_hdr.addWidget(self.lbl_shiro_facet)
         shiro_hdr.addStretch(1)
         shiro_hdr.addWidget(self.lbl_shiro_state)
         shiro_hdr.addWidget(self.btn_ai_chat_tab)
+        shiro_hdr.addWidget(self.btn_chat_lang_tab)
         shiro_hdr.addWidget(btn_clr_chat)
         vl4.addLayout(shiro_hdr)
+
+        # Official Lichess Bot Gate + Live Spectator Mirror Control Bar
+        self._active_lichess_game_url = ""
+        lichess_row = QHBoxLayout()
+        lichess_row.setSpacing(6)
+        self.btn_lichess_gate_tab = QPushButton("♞ Lichess Bot Gate: OFF")
+        self.btn_lichess_gate_tab.setFixedHeight(23)
+        self.btn_lichess_gate_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_gate_tab.setToolTip("Chế độ BOT chính thức qua Lichess API (ND-JSON). Khi ON sẽ khóa cứng Auto-Click màn hình ở OFF.")
+        self.btn_lichess_gate_tab.clicked.connect(self.request_toggle_lichess_gate.emit)
+        self.btn_open_lichess = QPushButton("🌐 Mở xem trên Lichess")
+        self.btn_open_lichess.setFixedHeight(23)
+        self.btn_open_lichess.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_lichess.setEnabled(False)
+        self.btn_open_lichess.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 58, 138, 210); border: 1px solid rgba(96, 165, 250, 0.55); "
+            "border-radius: 7px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #dbeafe; } "
+            "QPushButton:disabled { background-color: rgba(15, 23, 42, 160); border-color: rgba(100, 116, 139, 0.3); color: #64748b; }"
+        )
+        self.btn_open_lichess.clicked.connect(self._open_active_lichess_game)
+        self.lbl_lichess_status = QLabel("OFF · Auto-Click độc lập")
+        self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
+        lichess_row.addWidget(self.btn_lichess_gate_tab)
+        lichess_row.addWidget(self.btn_open_lichess)
+        lichess_row.addWidget(self.lbl_lichess_status, stretch=1)
+        vl4.addLayout(lichess_row)
+
+        # Auto-Matchmaking (BOT-only polite) + Manual Username Challenge row
+        mm_row = QHBoxLayout()
+        mm_row.setSpacing(5)
+        self.btn_lichess_auto_match = QPushButton("🎯 Auto-Match: OFF")
+        self.btn_lichess_auto_match.setFixedHeight(22)
+        self.btn_lichess_auto_match.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_auto_match.setToolTip("Tự động thách đấu các tài khoản BOT online (có cooldown lịch sự, không spam người thật).")
+        self.btn_lichess_auto_match.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 41, 59, 210); border: 1px solid rgba(148, 163, 184, 0.35); "
+            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #cbd5e1; }"
+        )
+        self.btn_lichess_auto_match.clicked.connect(self.request_toggle_lichess_matchmaking.emit)
+        self.cmb_lichess_tc = QComboBox()
+        self.cmb_lichess_tc.addItems(["3+2", "5+3"])
+        self.cmb_lichess_tc.setFixedSize(56, 22)
+        self.cmb_lichess_tc.setStyleSheet(
+            "QComboBox { background-color: rgba(15, 23, 42, 230); border: 1px solid rgba(100, 116, 139, 0.45); "
+            "border-radius: 6px; padding: 1px 4px; color: #e2e8f0; font-size: 9.5px; font-weight: 700; }"
+        )
+        self.cmb_lichess_tc.currentTextChanged.connect(self.request_select_lichess_tc.emit)
+        self.txt_lichess_target = QLineEdit()
+        self.txt_lichess_target.setFixedHeight(22)
+        self.txt_lichess_target.setPlaceholderText("username...")
+        self.txt_lichess_target.setStyleSheet(
+            "QLineEdit { background-color: rgba(15, 23, 42, 235); border: 1px solid rgba(100, 116, 139, 0.45); "
+            "border-radius: 6px; padding: 0px 6px; color: #f8fafc; font-size: 10px; }"
+        )
+        self.btn_lichess_challenge = QPushButton("⚔️ Thách đấu")
+        self.btn_lichess_challenge.setFixedHeight(22)
+        self.btn_lichess_challenge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_challenge.setStyleSheet(
+            "QPushButton { background-color: rgba(120, 53, 15, 220); border: 1px solid rgba(251, 191, 36, 0.55); "
+            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #fef3c7; }"
+        )
+        self.btn_lichess_challenge.clicked.connect(
+            lambda: self.request_challenge_lichess_user.emit(self.txt_lichess_target.text().strip())
+        )
+        mm_row.addWidget(self.btn_lichess_auto_match)
+        mm_row.addWidget(self.cmb_lichess_tc)
+        mm_row.addWidget(self.txt_lichess_target, stretch=1)
+        mm_row.addWidget(self.btn_lichess_challenge)
+        vl4.addLayout(mm_row)
+
+        # Compact Live Spectator Mirror Card (visible during active Lichess games)
+        self.lichess_mirror_frame = QFrame()
+        self.lichess_mirror_frame.setVisible(False)
+        self.lichess_mirror_frame.setStyleSheet(
+            "QFrame { background-color: rgba(9, 14, 26, 240); border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; }"
+        )
+        mir_lay = QHBoxLayout(self.lichess_mirror_frame)
+        mir_lay.setContentsMargins(6, 6, 8, 6)
+        mir_lay.setSpacing(8)
+        self.lichess_mini_board = LichessMiniBoardWidget(size=104)
+        mir_lay.addWidget(self.lichess_mini_board)
+        mir_info = QVBoxLayout()
+        mir_info.setSpacing(3)
+        self.lbl_lichess_opponent = QLabel("Opponent: —")
+        self.lbl_lichess_opponent.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 800; border: none; background: transparent;")
+        clocks_row = QHBoxLayout()
+        clocks_row.setSpacing(8)
+        self.lbl_lichess_clock_w = QLabel("♔ --:--")
+        self.lbl_lichess_clock_w.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        self.lbl_lichess_clock_b = QLabel("♚ --:--")
+        self.lbl_lichess_clock_b.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        clocks_row.addWidget(self.lbl_lichess_clock_w)
+        clocks_row.addWidget(self.lbl_lichess_clock_b)
+        clocks_row.addStretch(1)
+        bub_row = QHBoxLayout()
+        bub_row.setSpacing(5)
+        self.lbl_lichess_badge = QLabel("")
+        self.lbl_lichess_badge.setStyleSheet("color: #fde68a; font-size: 11px; font-weight: 900; border: none; background: transparent;")
+        self.lbl_lichess_bubble = QLabel("Waiting for game stream...")
+        self.lbl_lichess_bubble.setWordWrap(True)
+        self.lbl_lichess_bubble.setStyleSheet("color: #cbd5e1; font-size: 10px; border: none; background: transparent;")
+        bub_row.addWidget(self.lbl_lichess_badge)
+        bub_row.addWidget(self.lbl_lichess_bubble, stretch=1)
+        mir_info.addWidget(self.lbl_lichess_opponent)
+        mir_info.addLayout(clocks_row)
+        mir_info.addLayout(bub_row)
+        mir_info.addStretch(1)
+        mir_lay.addLayout(mir_info, stretch=1)
+        vl4.addWidget(self.lichess_mirror_frame)
 
         self.txt_shiro_log = QTextBrowser()
         self.txt_shiro_log.setOpenExternalLinks(False)
@@ -5773,10 +6637,47 @@ class LogDrawerWindow(QWidget):
         )
         vl4.addWidget(self.txt_shiro_log, stretch=1)
 
+        # 3 Nut Tuong Tac Nhanh (Soul) nam ngay trong khung chat rieng cua Shiro
+        shiro_react = QHBoxLayout()
+        shiro_react.setContentsMargins(0, 0, 0, 0)
+        shiro_react.setSpacing(5)
+        btn_style_react = (
+            "QPushButton { background-color: rgba(30, 41, 59, 225); border: 1px solid rgba(244, 114, 182, 0.35); "
+            "border-radius: 8px; padding: 3px 8px; font-size: 11px; font-weight: 700; color: #f8fafc; } "
+            "QPushButton:hover { background-color: rgba(131, 24, 67, 200); border-color: #f472b6; color: #fff1f2; }"
+        )
+        self.btn_react_pat = QPushButton("🍬 Xoa đầu")
+        self.btn_react_pat.setFixedHeight(26)
+        self.btn_react_pat.setToolTip("Giảm cay cú, tăng tự tin → dễ vào Autopilot chủ quan")
+        self.btn_react_pat.setStyleSheet(btn_style_react)
+        self.btn_react_pat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_react_pat.clicked.connect(lambda: self.request_player_reaction.emit("pat"))
+
+        self.btn_react_tease = QPushButton("😜 Chọc quê")
+        self.btn_react_tease.setFixedHeight(26)
+        self.btn_react_tease.setToolTip("Tăng +2.0 Cay cú (+0.5 nếu vừa đi hớ), dễ kích hoạt Yandere khô máu")
+        self.btn_react_tease.setStyleSheet(btn_style_react)
+        self.btn_react_tease.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_react_tease.clicked.connect(lambda: self.request_player_reaction.emit("tease"))
+
+        self.btn_react_draw = QPushButton("🏳️ Xin hòa")
+        self.btn_react_draw.setFixedHeight(26)
+        self.btn_react_draw.setToolTip("Ưu thế/Yandere → từ chối thẳng; mệt/lép → miễn cưỡng đồng ý")
+        self.btn_react_draw.setStyleSheet(btn_style_react)
+        self.btn_react_draw.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_react_draw.clicked.connect(lambda: self.request_player_reaction.emit("offer_draw"))
+
+        shiro_react.addWidget(self.btn_react_pat, stretch=1)
+        shiro_react.addWidget(self.btn_react_tease, stretch=1)
+        shiro_react.addWidget(self.btn_react_draw, stretch=1)
+        vl4.addLayout(shiro_react)
+
         shiro_comp = QHBoxLayout()
         shiro_comp.setSpacing(5)
         self.txt_shiro_chat = QLineEdit()
         self.txt_shiro_chat.setFixedHeight(32)
+        self.txt_shiro_chat.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.txt_shiro_chat.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         self.txt_shiro_chat.setPlaceholderText("Nhắn cho Shiro... (Enter gửi · Talk-Then-Move)")
         self.txt_shiro_chat.setStyleSheet(
             "QLineEdit { background-color: rgba(15, 23, 42, 240); border: 1px solid rgba(148, 163, 184, 0.35); "
@@ -5784,6 +6685,7 @@ class LogDrawerWindow(QWidget):
             "QLineEdit:focus { border: 1.5px solid #f472b6; }"
         )
         self.txt_shiro_chat.returnPressed.connect(self._emit_user_chat)
+        self.txt_shiro_chat.installEventFilter(self)
         self.btn_shiro_send = QPushButton("Gửi ➤")
         self.btn_shiro_send.setFixedHeight(32)
         self.btn_shiro_send.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -5804,9 +6706,33 @@ class LogDrawerWindow(QWidget):
         self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 2 else None)
         vbox.addWidget(self.tabs, stretch=1)
         self._on_personal_profile_updated = None
-        self.set_ai_chat_enabled(bool(load_config().get("ai_chat_enabled", True)))
+        self._on_reset_neural_core = None
+        self._neural_readout_provider = None
+        _init_cfg = load_config()
+        self.set_ai_chat_enabled(bool(_init_cfg.get("ai_chat_enabled", True)))
+        self.set_chat_language(str(_init_cfg.get("chat_language", "en") or "en"))
         self._render_shiro_chat()
         self.refresh_memory_tab()
+
+    def eventFilter(self, obj, event):
+        try:
+            if obj is getattr(self, "txt_shiro_chat", None) and event.type() == event.Type.MouseButtonPress:
+                self.container.setVisible(True)
+                set_window_click_through(self, False)
+                self.raise_()
+                self.activateWindow()
+                self.txt_shiro_chat.setFocus(Qt.FocusReason.MouseFocusReason)
+        except Exception:
+            pass
+        return super().eventFilter(obj, event)
+
+    def mousePressEvent(self, e):
+        try:
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        super().mousePressEvent(e)
 
     def _emit_user_chat(self):
         msg = self.txt_shiro_chat.text().strip()
@@ -5816,9 +6742,13 @@ class LogDrawerWindow(QWidget):
         self.request_user_chat.emit(msg)
 
     def open_shiro_tab(self):
+        self.container.setVisible(True)
+        set_window_click_through(self, False)
         self.tabs.setCurrentIndex(3)
+        self.raise_()
+        self.activateWindow()
         if hasattr(self, "txt_shiro_chat"):
-            self.txt_shiro_chat.setFocus()
+            QTimer.singleShot(25, lambda: self.txt_shiro_chat.setFocus(Qt.FocusReason.ActiveWindowFocusReason))
 
     def set_ai_chat_enabled(self, enabled: bool):
         if not hasattr(self, "btn_ai_chat_tab"):
@@ -5837,9 +6767,126 @@ class LogDrawerWindow(QWidget):
         else:
             self.set_shiro_status("☁️ Sẵn sàng", "idle")
 
+    def set_chat_language(self, lang: str):
+        if not hasattr(self, "btn_chat_lang_tab"):
+            return
+        is_en = str(lang or "en").strip().lower() != "vi"
+        self.btn_chat_lang_tab.setText("🌐 EN" if is_en else "🌐 VI")
+        self.btn_chat_lang_tab.setStyleSheet(
+            "QPushButton { background-color: rgba(131, 24, 67, 215); border: 1px solid #f472b6; "
+            "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; }"
+            if is_en
+            else "QPushButton { background-color: rgba(120, 53, 15, 215); border: 1px solid #fbbf24; "
+                 "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 800; color: #fef3c7; }"
+        )
+        if hasattr(self, "txt_shiro_chat"):
+            self.txt_shiro_chat.setPlaceholderText(
+                "Message Shiro... (Enter to send · English VTuber)"
+                if is_en
+                else "Nhắn cho Shiro... (Enter gửi · Talk-Then-Move)"
+            )
+
     def set_shiro_mood(self, mood_label: str):
         if hasattr(self, "lbl_shiro_mood") and str(mood_label or "").strip():
             self.lbl_shiro_mood.setText(str(mood_label).strip())
+
+    def set_shiro_facet(self, badge_label: str, facet_name: str = "TRICKSTER"):
+        if not hasattr(self, "lbl_shiro_facet"):
+            return
+        fn = str(facet_name or "TRICKSTER").upper()
+        colors = {
+            "COLD_PRODIGY": ("rgba(15, 23, 42, 235)", "rgba(56, 189, 248, 0.55)", "#7dd3fc"),
+            "YANDERE_BERSERK": ("rgba(42, 18, 25, 235)", "rgba(244, 63, 94, 0.65)", "#fda4af"),
+            "SLEEPY_DEREDERE": ("rgba(30, 27, 46, 230)", "rgba(167, 139, 250, 0.5)", "#ddd6fe"),
+            "TRICKSTER": ("rgba(31, 26, 18, 225)", "rgba(245, 158, 11, 0.5)", "#fde68a"),
+        }
+        bg, bd, fg = colors.get(fn, colors["TRICKSTER"])
+        self.lbl_shiro_facet.setText(str(badge_label or fn).strip())
+        self.lbl_shiro_facet.setStyleSheet(
+            f"background-color: {bg}; border: 1px solid {bd}; "
+            f"border-radius: 6px; padding: 2px 6px; color: {fg}; font-size: 9px; font-weight: 800;"
+        )
+
+    def _open_active_lichess_game(self):
+        url = str(getattr(self, "_active_lichess_game_url", "") or "").strip()
+        if url:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+    def set_lichess_gate_state(self, enabled: bool, status_text: str = "", opponent_name: str = "", game_url: str = ""):
+        if not hasattr(self, "btn_lichess_gate_tab"):
+            return
+        on = bool(enabled)
+        self.btn_lichess_gate_tab.setText("♞ Lichess Bot Gate: ON" if on else "♞ Lichess Bot Gate: OFF")
+        self.btn_lichess_gate_tab.setStyleSheet(
+            "QPushButton { background-color: rgba(6, 78, 59, 230); border: 1px solid #34d399; "
+            "border-radius: 7px; padding: 2px 9px; font-size: 10px; font-weight: 800; color: #d1fae5; }"
+            if on
+            else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
+                 "border-radius: 7px; padding: 2px 9px; font-size: 10px; font-weight: 700; color: #94a3b8; }"
+        )
+        if game_url:
+            self._active_lichess_game_url = str(game_url)
+        elif not on:
+            self._active_lichess_game_url = ""
+        if hasattr(self, "btn_open_lichess"):
+            self.btn_open_lichess.setEnabled(bool(self._active_lichess_game_url))
+        if hasattr(self, "lbl_lichess_status"):
+            if on:
+                opp_txt = f" · vs @{opponent_name}" if opponent_name else ""
+                self.lbl_lichess_status.setText(f"{status_text or 'Connected'}{opp_txt} · Auto-Click LOCKED")
+                self.lbl_lichess_status.setStyleSheet("color: #6ee7b7; font-size: 10px; font-weight: 700;")
+            else:
+                self.lbl_lichess_status.setText(status_text or "OFF · Auto-Click độc lập")
+                self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
+        if hasattr(self, "lichess_mirror_frame") and not on:
+            self.lichess_mirror_frame.setVisible(False)
+
+    def update_lichess_spectator(self, snap: dict):
+        """Sync live Lichess game board, clocks, opponent chat, bubble, badge, facet & 24N readout."""
+        if not isinstance(snap, dict):
+            return
+        gid = str(snap.get("game_id") or "").strip()
+        url = str(snap.get("game_url") or (f"https://lichess.org/{gid}" if gid else "")).strip()
+        if url:
+            self._active_lichess_game_url = url
+        if hasattr(self, "btn_open_lichess"):
+            self.btn_open_lichess.setEnabled(bool(self._active_lichess_game_url))
+        if hasattr(self, "lichess_mirror_frame"):
+            self.lichess_mirror_frame.setVisible(bool(gid))
+        opp = str(snap.get("opponent_username") or "").strip()
+        if hasattr(self, "lbl_lichess_opponent") and opp:
+            side_txt = "Shiro White" if snap.get("bot_is_white", True) else "Shiro Black"
+            self.lbl_lichess_opponent.setText(f"vs @{opp} · {side_txt}")
+        if hasattr(self, "lbl_lichess_clock_w") and snap.get("wtime_text"):
+            self.lbl_lichess_clock_w.setText(f"♔ {snap['wtime_text']}")
+        if hasattr(self, "lbl_lichess_clock_b") and snap.get("btime_text"):
+            self.lbl_lichess_clock_b.setText(f"♚ {snap['btime_text']}")
+        if hasattr(self, "lichess_mini_board") and snap.get("fen"):
+            self.lichess_mini_board.set_position(
+                str(snap["fen"]),
+                last_move_uci=str(snap.get("last_move_uci") or ""),
+                flipped=(not bool(snap.get("bot_is_white", True))),
+            )
+        if hasattr(self, "lbl_lichess_badge"):
+            self.lbl_lichess_badge.setText(str(snap.get("move_badge") or ""))
+        if hasattr(self, "lbl_lichess_bubble") and snap.get("bubble_text"):
+            self.lbl_lichess_bubble.setText(str(snap["bubble_text"]))
+        if snap.get("facet"):
+            self.set_shiro_facet(str(snap["facet"]), str(snap["facet"]))
+        ce = snap.get("chat_entry")
+        if isinstance(ce, dict) and ce.get("text"):
+            role = "user" if ce.get("role") == "opponent" else "assistant"
+            sender = str(ce.get("sender") or ("Opponent" if role == "user" else "Shiro"))
+            meta = f"[Opponent @{sender}]" if role == "user" else "[Shiro · Lichess]"
+            self.add_shiro_message(role, str(ce["text"]), meta)
+        if snap.get("neural_readout") and hasattr(self, "_refresh_personal_profile_ui"):
+            try:
+                self._refresh_personal_profile_ui()
+            except Exception:
+                pass
 
     def set_shiro_status(self, label: str, tone: str = "idle"):
         if not hasattr(self, "lbl_shiro_state"):
@@ -5890,7 +6937,7 @@ class LogDrawerWindow(QWidget):
             self.txt_shiro_log.setHtml(
                 "<div style='color:#94a3b8; font-size:11px; text-align:center; padding:18px 12px;'>"
                 "<div style='color:#f9a8d4; font-weight:800; font-size:13px; margin-bottom:6px;'>♡ Kurogane Shiro</div>"
-                "<div>Khung chat riêng biệt cho chế độ <b>Shiro von Muzio</b> (Qwen4-35B-A3B · Talk-Then-Move).</div>"
+                "<div>Khung chat riêng biệt cho chế độ <b>Shiro von Muzio</b>.</div>"
                 "<div style='margin-top:6px; color:#64748b;'>Nhắn gì bên dưới hoặc bấm 3 nút tương tác trên thanh overlay nhé~</div>"
                 "</div>"
             )
@@ -5963,6 +7010,12 @@ class LogDrawerWindow(QWidget):
         except Exception as e:
             self.append_log_lines([f"[PERSONAL] Lỗi nạp PGN: {e}"], force=True)
 
+    def _reset_neural_clicked(self):
+        if callable(getattr(self, "_on_reset_neural_core", None)):
+            self._on_reset_neural_core()
+        self.refresh_memory_tab()
+        self.append_log_lines(["[NEURAL] Đã đặt lại vi mạch 24 nơ-ron về trọng số gốc!"], force=True)
+
     def refresh_memory_tab(self):
         if hasattr(self, "txt_memory_view"):
             self.txt_memory_view.setPlainText(ADAPTIVE_MEM.get_dashboard_text())
@@ -5977,6 +7030,56 @@ class LogDrawerWindow(QWidget):
             if hasattr(self, "pb_mood_fatigue"):
                 self.pb_mood_fatigue.setValue(int(round(mood.get("fatigue", 0.0) * 10.0)))
                 self.pb_mood_fatigue.setFormat(f"{mood.get('fatigue', 0.0):.1f}/10")
+        except Exception:
+            pass
+        try:
+            ro = {}
+            if callable(getattr(self, "_neural_readout_provider", None)):
+                ro = self._neural_readout_provider() or {}
+            if not ro:
+                ns = ADAPTIVE_MEM.load_neural_state()
+                v = ns.get("v_liquid") or [0.0] * 12
+                u = ns.get("u_m") or [0.0] * 4
+                ro = {
+                    "dopamine": max(0.0, min(1.0, (sum(v[0:4]) / 4.0 + 1.0) * 0.5)),
+                    "cortisol": max(0.0, min(1.0, (sum(v[4:8]) / 4.0 + 1.0) * 0.5)),
+                    "adrenaline": max(0.0, min(1.0, (sum(v[8:12]) / 4.0 + 1.0) * 0.5)),
+                    "yandere_spike": bool((ns.get("last_spikes") or [0.0])[0] >= 0.5),
+                    "yandere_refractory_left": int((ns.get("refractory_left") or [0])[0]),
+                    "sensory": [0.0] * 8,
+                    "liquid": list(v[:12]),
+                    "motor_u": list(u[:4]),
+                }
+            if hasattr(self, "pb_neural_dopamine"):
+                self.pb_neural_dopamine.setValue(int(round(float(ro.get("dopamine", 0.5)) * 100)))
+            if hasattr(self, "pb_neural_cortisol"):
+                self.pb_neural_cortisol.setValue(int(round(float(ro.get("cortisol", 0.5)) * 100)))
+            if hasattr(self, "pb_neural_adrenaline"):
+                self.pb_neural_adrenaline.setValue(int(round(float(ro.get("adrenaline", 0.5)) * 100)))
+            if hasattr(self, "lbl_neural_spike"):
+                ref_left = int(ro.get("yandere_refractory_left", 0) or 0)
+                if ro.get("yandere_spike"):
+                    self.lbl_neural_spike.setText("⚡ Bùng nổ Yandere")
+                    self.lbl_neural_spike.setStyleSheet("color: #fda4af; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+                elif ref_left > 0:
+                    self.lbl_neural_spike.setText(f"💤 Kỳ trơ ({ref_left}n)")
+                    self.lbl_neural_spike.setStyleSheet("color: #fcd34d; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+                else:
+                    self.lbl_neural_spike.setText("Ổn định")
+                    self.lbl_neural_spike.setStyleSheet("color: #6ee7b7; font-size: 9px; font-weight: 700; border: none; background: transparent;")
+            n24 = list(ro.get("sensory") or [0.0] * 8)[:8] + list(ro.get("liquid") or [0.0] * 12)[:12] + list(ro.get("motor_u") or [0.0] * 4)[:4]
+            if hasattr(self, "_neural_cells") and len(n24) >= 24:
+                for _i, _cell in enumerate(self._neural_cells):
+                    val = float(n24[_i])
+                    mag = max(0.0, min(1.0, abs(val)))
+                    if _i < 8:
+                        col = f"rgba(56, 189, 248, {0.18 + mag * 0.72:.2f})"
+                    elif _i < 20:
+                        base_rgb = "236, 72, 153" if val >= 0 else "239, 68, 68"
+                        col = f"rgba({base_rgb}, {0.18 + mag * 0.75:.2f})"
+                    else:
+                        col = f"rgba(251, 191, 36, {0.22 + mag * 0.78:.2f})"
+                    _cell.setStyleSheet(f"background: {col}; border-radius: 2px; border: 1px solid rgba(255,255,255,0.16);")
         except Exception:
             pass
 
@@ -6241,7 +7344,6 @@ class GlassFrameWindow(QWidget):
     request_autosnap = pyqtSignal()
     request_select_tc = pyqtSignal(int)
     request_select_elo = pyqtSignal(int)
-    request_player_reaction = pyqtSignal(str)
 
     def __init__(self, canvas: BoardCanvasOverlay, log_drawer: LogDrawerWindow):
         super().__init__()
@@ -6250,7 +7352,7 @@ class GlassFrameWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         self.PAD = 6
-        self.HEADER_H = 108
+        self.HEADER_H = 78
         self.FOOTER_H = 24
         self.LEFT_BAR_W = 14
         self.BORDER_W = 8
@@ -6437,7 +7539,7 @@ class GlassFrameWindow(QWidget):
         row2.addWidget(self.lbl_threat_pill)
 
         self.lbl_eval_pill = QLabel("⚖️ 0.00 | 03:00")
-        self.lbl_eval_pill.setFixedHeight(34)
+        self.lbl_eval_pill.setFixedHeight(32)
         self.lbl_eval_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_eval_pill.setStyleSheet(
             "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.3); "
@@ -6445,72 +7547,55 @@ class GlassFrameWindow(QWidget):
         )
         row2.addWidget(self.lbl_eval_pill)
 
-        # TANG 3: 3 Nut Tuong Tac Nhanh (Soul) + Canh Bao Khoa An Toan 4 Lop
-        row3 = QHBoxLayout()
-        row3.setContentsMargins(0, 0, 0, 0)
-        row3.setSpacing(5)
-
-        btn_style_quick = (
-            "QPushButton { background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.35); "
-            "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #e2e8f0; } "
-            "QPushButton:hover { background-color: rgba(51, 65, 85, 245); border-color: #fbbf24; color: #fef3c7; }"
-        )
-        self.btn_react_pat = QPushButton("🍬 Xoa đầu khen")
-        self.btn_react_pat.setFixedHeight(23)
-        self.btn_react_pat.setToolTip("Giảm cay cú, tăng mạnh tự tin → bé dễ vào chế độ Autopilot chủ quan~")
-        self.btn_react_pat.setStyleSheet(btn_style_quick)
-        self.btn_react_pat.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_pat.clicked.connect(lambda: self.request_player_reaction.emit("pat"))
-
-        self.btn_react_tease = QPushButton("😜 Chọc quê bé")
-        self.btn_react_tease.setFixedHeight(23)
-        self.btn_react_tease.setToolTip("Tăng +2.0 Cay cú (+0.5 nếu bé vừa đi hớ), kích hoạt Yandere khô máu~")
-        self.btn_react_tease.setStyleSheet(btn_style_quick)
-        self.btn_react_tease.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_tease.clicked.connect(lambda: self.request_player_reaction.emit("tease"))
-
-        self.btn_react_draw = QPushButton("🏳️ Xin bé tha (Hòa)")
-        self.btn_react_draw.setFixedHeight(23)
-        self.btn_react_draw.setToolTip("Ưu thế/Yandere → từ chối phũ phàng dễ thương; mệt/lép → miễn cưỡng tha")
-        self.btn_react_draw.setStyleSheet(btn_style_quick)
-        self.btn_react_draw.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_draw.clicked.connect(lambda: self.request_player_reaction.emit("offer_draw"))
-
-        self.btn_open_shiro = QPushButton("💬 Chat")
-        self.btn_open_shiro.setFixedHeight(23)
+        # Nut mo nhanh khung chat rieng cua Shiro + chi bao Khoa An Toan 4 Lop ngay tren dong 2 (header sieu gon 78px)
+        self.btn_open_shiro = QPushButton("💬 Chat ●")
+        self.btn_open_shiro.setFixedHeight(32)
         self.btn_open_shiro.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_shiro.setToolTip("Mở ô chat riêng của Shiro trong Bảng điều khiển & phân tích")
+        self.btn_open_shiro.setToolTip("Mở ô chat riêng & 3 nút tương tác Shiro trong Bảng điều khiển")
         self.btn_open_shiro.setStyleSheet(
-            "QPushButton { background-color: rgba(131, 24, 67, 200); border: 1px solid #f472b6; "
-            "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; } "
+            "QPushButton { background-color: rgba(131, 24, 67, 205); border: 1px solid #f472b6; "
+            "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; } "
             "QPushButton:hover { background-color: rgba(190, 24, 93, 235); }"
         )
         self.btn_open_shiro.clicked.connect(self._open_shiro_chat)
+        row2.addWidget(self.btn_open_shiro)
 
-        self.lbl_safety_alert = QLabel("🛡️ ESC·F12·(0,0)")
-        self.lbl_safety_alert.setFixedHeight(23)
+        self.lbl_safety_alert = QLabel("🛡️ ESC·F12")
+        self.lbl_safety_alert.setFixedHeight(32)
+        self.lbl_safety_alert.setToolTip("Khóa An Toàn 4 Lớp: ESC / F12 / góc (0,0) / chuột lệch >25px")
         self.lbl_safety_alert.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_safety_alert.setStyleSheet(
             "background-color: rgba(15, 23, 42, 210); border: 1px solid rgba(16, 185, 129, 0.35); "
-            "border-radius: 8px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;"
+            "border-radius: 9px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;"
         )
-
-        row3.addWidget(self.btn_react_pat)
-        row3.addWidget(self.btn_react_tease)
-        row3.addWidget(self.btn_react_draw)
-        row3.addStretch(1)
-        row3.addWidget(self.btn_open_shiro)
-        row3.addWidget(self.lbl_safety_alert)
+        row2.addWidget(self.lbl_safety_alert)
 
         vbox.addLayout(row1)
         vbox.addLayout(row2)
-        vbox.addLayout(row3)
         self.canvas.show()
         self._sync_canvas_and_hole(update_mask=True)
+
+    def _position_log_drawer(self):
+        fg = self.frameGeometry()
+        dw, dh = self.log_drawer.width(), self.log_drawer.height()
+        scr = QApplication.screenAt(fg.center()) or QApplication.primaryScreen()
+        if scr is not None:
+            ag = scr.availableGeometry()
+            x = fg.right() + 8
+            if x + dw > ag.right():
+                x = fg.left() - dw - 8
+            if x < ag.left():
+                x = max(ag.left(), ag.right() - dw)
+            y = max(ag.top(), min(fg.top(), ag.bottom() - dh))
+        else:
+            x, y = fg.right() + 8, fg.top()
+        self.log_drawer.move(x, y)
 
     def _open_shiro_chat(self):
         if not self.log_drawer.isVisible():
             self._toggle_log()
+        else:
+            self._position_log_drawer()
         if hasattr(self.log_drawer, "open_shiro_tab"):
             self.log_drawer.open_shiro_tab()
 
@@ -6522,8 +7607,12 @@ class GlassFrameWindow(QWidget):
                 "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #94a3b8; }"
             )
         else:
-            self.log_drawer.move(self.frameGeometry().right() + 8, self.frameGeometry().top())
+            self._position_log_drawer()
+            self.log_drawer.container.setVisible(True)
+            set_window_click_through(self.log_drawer, False)
             self.log_drawer.show()
+            self.log_drawer.raise_()
+            self.log_drawer.activateWindow()
             self.btn_log.setStyleSheet(
                 "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #0ea5e9); "
                 "border: 1px solid #7dd3fc; color: #ffffff; border-radius: 11px; }"
@@ -6536,11 +7625,28 @@ class GlassFrameWindow(QWidget):
         return self.locked
 
     def snap_to_physical_board(self, r: dict):
-        dpr = max(1.0, self.devicePixelRatioF())
         p = self.PAD
+        phys_l = int(r["left"])
+        phys_t = int(r["top"])
         phys_side = int(round(0.5 * (r["width"] + r["height"])))
-        bx = int(round(r["left"] / dpr))
-        by = int(round(r["top"] / dpr))
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        try:
+            cx_phys = phys_l + phys_side * 0.5
+            cy_phys = phys_t + phys_side * 0.5
+            best_scr = None
+            for scr in QApplication.screens():
+                sg = scr.geometry()
+                sd = max(1.0, float(scr.devicePixelRatio()))
+                if sg.left() * sd <= cx_phys <= (sg.left() + sg.width()) * sd and sg.top() * sd <= cy_phys <= (sg.top() + sg.height()) * sd:
+                    best_scr = scr
+                    break
+            if best_scr is not None:
+                dpr = max(1.0, float(best_scr.devicePixelRatio()))
+        except Exception:
+            pass
+
+        bx = int(round(phys_l / dpr))
+        by = int(round(phys_t / dpr))
         b_side = int(round(phys_side / dpr))
 
         win_w = b_side + self.LEFT_BAR_W + self.BORDER_W + 2 * p
@@ -6549,13 +7655,34 @@ class GlassFrameWindow(QWidget):
         self._sync_canvas_and_hole(update_mask=True)
         QApplication.processEvents()
 
-        act = get_physical_window_rect(self.canvas)
-        dx = int(round((r["left"] - act["left"]) / dpr))
-        dy = int(round((r["top"] - act["top"]) / dpr))
-        ds = int(round((phys_side - act["width"]) / dpr))
-        if max(abs(dx), abs(dy), abs(ds)) >= 1:
+        # Lap toi da 2 lan de hoi tu chinh xac tren man hinh DPI le (125%/150%) ma khong dao dong +-1px
+        min_step_err = max(1, int(math.ceil(dpr * 0.6)))
+        for _ in range(2):
+            act = get_physical_window_rect(self.canvas)
+            err_l = phys_l - act["left"]
+            err_t = phys_t - act["top"]
+            err_s = phys_side - act["width"]
+            if max(abs(err_l), abs(err_t), abs(err_s)) < min_step_err:
+                break
+            dx = int(round(err_l / dpr))
+            dy = int(round(err_t / dpr))
+            ds = int(round(err_s / dpr))
+            if dx == 0 and dy == 0 and ds == 0:
+                break
             self.setGeometry(self.x() + dx, self.y() + dy, self.width() + ds, self.height() + ds)
             self._sync_canvas_and_hole(update_mask=True)
+            QApplication.processEvents()
+
+        # Khoa sat pixel vat ly cuoi cung cho canvas (tranh lech 1px do lam tron logical DPI)
+        if os.name == "nt":
+            try:
+                hwnd = int(self.canvas.winId())
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, 0, phys_l, phys_t, phys_side, phys_side, 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
+                )
+            except Exception:
+                pass
+        self.screen_roi = get_physical_window_rect(self.canvas)
         save_config({"win_x": self.x(), "win_y": self.y(), "win_w": self.width(), "win_h": self.height()})
 
     def get_board_local_rect(self) -> QRect:
@@ -6587,7 +7714,7 @@ class GlassFrameWindow(QWidget):
             self.canvas.move(tl.x(), tl.y())
         self.screen_roi = get_physical_window_rect(self.canvas)
         if self.log_drawer.isVisible():
-            self.log_drawer.move(self.frameGeometry().right() + 8, self.frameGeometry().top())
+            self._position_log_drawer()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -6703,6 +7830,23 @@ class GlassFrameWindow(QWidget):
                     else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
                          "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 700; color: #94a3b8; }"
                 )
+        if "chat_language" in data and hasattr(self.log_drawer, "set_chat_language"):
+            self.log_drawer.set_chat_language(str(data["chat_language"] or "en"))
+        if "shiro_facet" in data and hasattr(self.log_drawer, "set_shiro_facet"):
+            bl_f, fn_f = data["shiro_facet"]
+            self.log_drawer.set_shiro_facet(bl_f, fn_f)
+        if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
+            lg = data["lichess_gate_state"]
+            if isinstance(lg, dict):
+                self.log_drawer.set_lichess_gate_state(
+                    bool(lg.get("enabled", False)),
+                    str(lg.get("status_text", "")),
+                    str(lg.get("opponent_username", "")),
+                    str(lg.get("game_url", "")),
+                )
+        if "lichess_mirror" in data and hasattr(self.log_drawer, "update_lichess_spectator"):
+            if isinstance(data["lichess_mirror"], dict):
+                self.log_drawer.update_lichess_spectator(data["lichess_mirror"])
         if "shiro_mood" in data and hasattr(self.log_drawer, "set_shiro_mood"):
             self.log_drawer.set_shiro_mood(data["shiro_mood"])
         if "shiro_status" in data and hasattr(self.log_drawer, "set_shiro_status"):
@@ -6843,13 +7987,38 @@ class AssistantController:
         self.frame.request_autosnap.connect(lambda: setattr(self, "need_autosnap", True))
         self.frame.request_select_tc.connect(self.on_select_tc_idx)
         self.frame.request_select_elo.connect(self.on_select_elo_idx)
-        self.frame.request_player_reaction.connect(self.on_player_reaction)
+        self.log_drawer.request_player_reaction.connect(self.on_player_reaction)
         self.log_drawer.request_toggle_ai_chat.connect(self.on_toggle_ai_chat)
+        self.log_drawer.request_toggle_chat_lang.connect(self.on_toggle_chat_lang)
         self.log_drawer.request_user_chat.connect(self.on_user_chat_send)
+        self.log_drawer.request_toggle_lichess_gate.connect(self.on_toggle_lichess_gate)
+        self.log_drawer.request_toggle_lichess_matchmaking.connect(self.on_toggle_lichess_matchmaking)
+        self.log_drawer.request_select_lichess_tc.connect(self.on_select_lichess_time_control)
+        self.log_drawer.request_challenge_lichess_user.connect(self.on_challenge_lichess_user)
 
         cfg = load_config()
         self.ai_chat_enabled = bool(cfg.get("ai_chat_enabled", True))
-        self.frame.update_ui_data({"ai_chat_enabled": self.ai_chat_enabled})
+        self.chat_language = (
+            _shiro_nim.normalize_chat_language(cfg.get("chat_language", "en"))
+            if _shiro_nim is not None
+            else ("vi" if str(cfg.get("chat_language", "en")).strip().lower() == "vi" else "en")
+        )
+        # Non-destructive: keep voice/TTS config flag defaulted OFF (text-chat only on boot)
+        self.voice_enabled = bool(cfg.get("voice_enabled", False))
+        # Official Lichess Bot API Gate always defaults OFF on boot
+        self.lichess_gate_enabled = False
+        self.lichess_auto_matchmaking = bool(cfg.get("lichess_auto_matchmaking", False))
+        _tc_cfg = str(cfg.get("lichess_time_control", "3+2") or "3+2").strip()
+        self.lichess_time_control = _tc_cfg if _tc_cfg in ("3+2", "5+3") else "3+2"
+        self._lichess_gate = None
+        self._lichess_live_neural_readout = None
+        self.active_plan = None
+        self.facet_controller = _shiro_fp.FacetController("TRICKSTER") if _shiro_fp is not None else None
+        self.frame.update_ui_data({
+            "ai_chat_enabled": self.ai_chat_enabled,
+            "chat_language": self.chat_language,
+            "lichess_gate_state": {"enabled": False, "status_text": "OFF · Auto-Click độc lập", "opponent_username": ""},
+        })
         self.shiro_quota = _shiro_nim.ShiroQuotaGuard() if _shiro_nim is not None else None
         self._pending_user_chat = ""
         self._shiro_chat_history = deque(maxlen=6)
@@ -6887,6 +8056,8 @@ class AssistantController:
         self.analyzer.set_strength(ELO_PRESETS[self.elo_idx])
         if hasattr(self, "log_drawer") and self.log_drawer is not None:
             self.log_drawer._on_personal_profile_updated = self._reload_personal_profile_live
+            self.log_drawer._on_reset_neural_core = self._reset_neural_core_live
+            self.log_drawer._neural_readout_provider = self._get_neural_readout_live
 
         # [SAFETY LOCK 2 & 3] Khoa an toan ngat click < 10ms (ESC / F12 / goc (0,0) / drift > 25px)
         HumanAutoPlayer.set_safety_hooks(on_safety_trip=self._trip_safety_lock)
@@ -7194,15 +8365,50 @@ class AssistantController:
             res = self.analyzer.human_logic.handle_player_reaction(
                 action, eval_white=eval_white, my_color=my_color, move_num=move_num
             )
-            bark = str(res.get("bark_text", "") or "")
-            mood_lbl = self.analyzer.human_logic.soul.mood_label_vi()
+            soul = self.analyzer.human_logic.soul
+            lang_now = (
+                _shiro_nim.normalize_chat_language(getattr(self, "chat_language", "en"))
+                if _shiro_nim is not None
+                else ("vi" if str(getattr(self, "chat_language", "en")).strip().lower() == "vi" else "en")
+            )
+            if lang_now == "en" and _shiro_nim is not None:
+                act_low = str(action or "").strip().lower()
+                if act_low == "pat":
+                    ev_key = "pat"
+                elif act_low == "tease":
+                    ev_key = "yandere_tilt" if soul.tilt >= 6.5 else "tease"
+                elif act_low == "offer_draw":
+                    ev_key = "draw"
+                else:
+                    ev_key = "tease"
+                bark = _shiro_nim.build_offline_shiro_reply(
+                    tilt=soul.tilt,
+                    confidence=soul.confidence,
+                    fatigue=soul.fatigue,
+                    event_key=ev_key,
+                    chat_language="en",
+                )
+                mood_lbl = soul.mood_label_en() if hasattr(soul, "mood_label_en") else "🌸 Sweet Gambit Hunter"
+            else:
+                bark = str(res.get("bark_text", "") or "")
+                mood_lbl = soul.mood_label_vi()
             self.log("SOUL", f"Tương tác [{action}] · {mood_lbl} | {bark}")
             payload = {"refresh_memory": True, "shiro_mood": mood_lbl}
             if bark:
                 payload["bark_text"] = bark
-                payload["shiro_msg"] = {"role": "assistant", "text": bark, "meta": f"Tương tác ({action})"}
+                meta_lbl = f"Action ({action})" if lang_now == "en" else f"Tương tác ({action})"
+                payload["shiro_msg"] = {"role": "assistant", "text": bark, "meta": meta_lbl}
             else:
-                payload["status_text"] = f"{mood_lbl} · Cay cú {res['mood']['tilt']:.1f} | Tự tin {res['mood']['confidence']:.1f}"
+                payload["status_text"] = (
+                    f"{mood_lbl} · Tilt {res['mood']['tilt']:.1f} | Conf {res['mood']['confidence']:.1f}"
+                    if lang_now == "en"
+                    else f"{mood_lbl} · Cay cú {res['mood']['tilt']:.1f} | Tự tin {res['mood']['confidence']:.1f}"
+                )
+            if getattr(self.analyzer.human_logic, "neural", None) is not None:
+                try:
+                    ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
+                except Exception:
+                    pass
             self.signals.update_ui.emit(payload)
         except Exception as e:
             self.log("SOUL", f"Lỗi xử lý tương tác: {e}")
@@ -7210,31 +8416,353 @@ class AssistantController:
     def on_toggle_ai_chat(self):
         self.ai_chat_enabled = not bool(getattr(self, "ai_chat_enabled", True))
         save_config({"ai_chat_enabled": self.ai_chat_enabled})
-        st = "BẬT (Qwen4-35B-A3B Cloud)" if self.ai_chat_enabled else "TẮT (Offline v4.1)"
+        st = "BẬT (Trực tuyến)" if self.ai_chat_enabled else "TẮT (Offline)"
         self.log("AI-CHAT", f"Chế độ thoại Shiro: {st}")
         self.signals.update_ui.emit({"ai_chat_enabled": self.ai_chat_enabled, "status_text": f"☁️ AI Chat: {st}"})
 
-    def _run_shiro_talk_stream(self, *, event_desc: str, decided_move_desc: str, user_message: str, offline_fallback: str, secs_left: float, abort_check=None, timeout_override: float = 0.0, retries: int = 0) -> str:
-        """Goi Qwen4-35B-A3B stream tung chu vao o chat rieng Shiro (co cooldown + fallback Offline v4.1)."""
+    def on_toggle_chat_lang(self):
+        cur = str(getattr(self, "chat_language", "en") or "en").strip().lower()
+        self.chat_language = "vi" if cur == "en" else "en"
+        save_config({"chat_language": self.chat_language})
+        lbl = "EN (English VTuber)" if self.chat_language == "en" else "VI (Tiếng Việt)"
+        self.log("AI-CHAT", f"Shiro chat_language -> {lbl}")
+        self.signals.update_ui.emit({"chat_language": self.chat_language, "status_text": f"🌐 Chat: {lbl}"})
+
+    def _lichess_make_move_decision(self, ctx: dict):
+        """
+        Full pipeline for Lichess Bot API Gate:
+        Maia3-79M + Stockfish -> memory.db (opponent_username) -> 24 Neurons & 4 Masks -> Short-Horizon Plan.
+        """
+        board = ctx.get("board")
+        secs_left = float(ctx.get("secs_left", 180.0) or 180.0)
+        opp_name = str(ctx.get("opponent_username") or "").strip()
+        is_first_move = bool(ctx.get("is_first_move", False))
+        if board is None or _lichess_gate is None:
+            return _lichess_gate.ShiroGateDecision(uci="") if _lichess_gate is not None else None
+
+        best_uci = ""
+        fallback_ucis: list[str] = []
+        eval_cp = 0.0
+        move_badge = ""
+        comment = ""
+        bubble_text = ""
+        planned_wait = 0.0
+        offer_draw = False
+        facet_now = "TRICKSTER"
+        plan_status_now = "NONE"
+        neural_ro = None
+
+        try:
+            # Run Stockfish + Maia3-79M analyzer pipeline (real method: analyzer.analyze)
+            _w_ms = ctx.get("wtime_ms")
+            _b_ms = ctx.get("btime_ms")
+            _tot_s = max(secs_left, float(_w_ms or _b_ms or 180000) / 1000.0) if (_w_ms or _b_ms) else 180.0
+            res = self.analyzer.analyze(
+                board,
+                human_mode=1,
+                secs_left=secs_left,
+                match_total_secs=_tot_s,
+            )
+            if res is not None:
+                bm = getattr(res, "best_move", None)
+                if bm is not None:
+                    best_uci = bm.uci()
+                if getattr(res, "eval_score", None) is not None:
+                    eval_cp = float(res.eval_score)
+                pvs = getattr(res, "candidates", None) or getattr(res, "top_moves", None) or []
+                for cand in pvs:
+                    mv_c = getattr(cand, "move", None)
+                    cu = mv_c.uci() if mv_c is not None else getattr(cand, "uci", None)
+                    if callable(cu):
+                        cu = cu()
+                    if cu and str(cu) != best_uci:
+                        fallback_ucis.append(str(cu))
+        except Exception:
+            best_uci = ""
+
+        # Anti-AFK legality repair & backup candidate pool
+        best_uci, _ = _lichess_gate.ensure_legal_move_uci(board, best_uci, fallback_ucis=fallback_ucis)
+        if not best_uci:
+            return _lichess_gate.ShiroGateDecision(uci="")
+
+        # Feed opponent profile & 24-Neuron Core & 4 Masks & Short-Horizon Plan
+        try:
+            hl = self.analyzer.human_logic
+            if hasattr(hl, "neural"):
+                try:
+                    neural_ro = hl.neural.get_readout() or {}
+                    self._lichess_live_neural_readout = neural_ro
+                except Exception:
+                    neural_ro = None
+            if opp_name:
+                try:
+                    self.log("LICHESS-GATE", f"Turn vs @{opp_name} · {secs_left:.1f}s -> {best_uci} (eval {eval_cp:+.2f})")
+                except Exception:
+                    pass
+                # Record opponent weakness profile reference in memory.db
+                try:
+                    if hasattr(ADAPTIVE_MEM, "record_opponent_weakness"):
+                        ADAPTIVE_MEM.record_opponent_weakness(opp_name, motif="opening", cp_loss=0.0)
+                except Exception:
+                    pass
+
+            if _shiro_fp is not None and getattr(self, "facet_controller", None) is not None:
+                nr = neural_ro or {}
+                _pieces_left = sum(
+                    1 for sq in chess.SQUARES
+                    if (pt := board.piece_type_at(sq)) and pt not in (chess.PAWN, chess.KING)
+                )
+                f_state = self.facet_controller.update(
+                    dopamine=float(nr.get("dopamine", 0.5)),
+                    cortisol=float(nr.get("cortisol", 0.2)),
+                    adrenaline=float(nr.get("adrenaline", 0.3)),
+                    yandere_spike=bool(nr.get("yandere_spike", False)),
+                    yandere_refractory=bool(nr.get("yandere_refractory", False)),
+                    plan_status=plan_status_now,
+                    is_endgame=(_pieces_left <= 6),
+                    eval_abs=abs(eval_cp),
+                )
+                facet_now = str(f_state.get("facet", "TRICKSTER"))
+                self.signals.update_ui.emit({"shiro_facet": (str(f_state.get("badge_label", facet_now)), facet_now)})
+                mv_obj = chess.Move.from_uci(best_uci)
+                if mv_obj in board.legal_moves:
+                    hist_uci = [mv.uci() for mv in board.move_stack]
+                    self.active_plan = _shiro_fp.build_greedy_short_plan(
+                        board, mv_obj, max_ply=_shiro_fp.MAX_PLAN_PLY, current_eval=eval_cp, move_history_uci=hist_uci
+                    )
+                    plan_status_now = "SNAP"
+
+            # Move badge indicator for Live Spectator Mirror
+            try:
+                mv_obj = chess.Move.from_uci(best_uci)
+                if board.gives_check(mv_obj):
+                    move_badge = "!"
+                elif board.is_capture(mv_obj):
+                    move_badge = "!!" if abs(eval_cp) >= 2.5 else "!"
+            except Exception:
+                move_badge = ""
+
+            if not is_first_move and secs_left >= 25.0:
+                planned_wait = 0.85
+            if secs_left >= 20.0 and _shiro_nim is not None and getattr(hl, "soul", None) is not None:
+                comment = _shiro_nim.build_offline_shiro_reply(
+                    is_move_context=True,
+                    facet=facet_now,
+                    plan_status=plan_status_now,
+                    tilt=hl.soul.tilt,
+                    confidence=hl.soul.confidence,
+                    fatigue=hl.soul.fatigue,
+                    chat_language=getattr(self, "chat_language", "en"),
+                )
+                bubble_text = comment
+            if facet_now == "SLEEPY_DEREDERE" and ctx.get("draw_offered"):
+                offer_draw = True
+        except Exception:
+            pass
+
+        return _lichess_gate.ShiroGateDecision(
+            uci=best_uci,
+            comment=comment,
+            planned_wait_s=planned_wait,
+            offer_draw=offer_draw,
+            facet=facet_now,
+            plan_status=plan_status_now,
+            bubble_text=bubble_text or comment,
+            move_badge=move_badge,
+            neural_readout=neural_ro,
+            fallback_ucis=fallback_ucis,
+        )
+
+    def _lichess_make_chat_reply(self, ctx: dict) -> str:
+        msg = str(ctx.get("user_message") or "").strip()
+        if not msg:
+            return ""
+        fallback = (
+            _shiro_nim.build_offline_shiro_reply(
+                user_message=msg,
+                chat_language=getattr(self, "chat_language", "en"),
+            )
+            if _shiro_nim is not None
+            else "Gotcha! Watch my next move~"
+        )
+        try:
+            return self._run_shiro_talk_stream(
+                event_desc=f"Lichess chat from @{ctx.get('opponent_username', 'opponent')}",
+                decided_move_desc="",
+                user_message=msg,
+                offline_fallback=fallback,
+                secs_left=60.0,
+            )
+        except Exception:
+            return fallback
+
+    def on_toggle_lichess_matchmaking(self):
+        self.lichess_auto_matchmaking = not bool(getattr(self, "lichess_auto_matchmaking", False))
+        save_config({"lichess_auto_matchmaking": self.lichess_auto_matchmaking})
+        if self._lichess_gate is not None:
+            self._lichess_gate.set_auto_matchmaking(self.lichess_auto_matchmaking)
+        if hasattr(self.log_drawer, "btn_lichess_auto_match"):
+            on = self.lichess_auto_matchmaking
+            self.log_drawer.btn_lichess_auto_match.setText("🎯 Auto-Match: ON" if on else "🎯 Auto-Match: OFF")
+        state_lbl = "ON (BOT only)" if self.lichess_auto_matchmaking else "OFF"
+        self.log("LICHESS-MATCH", f"Auto-Matchmaking -> {state_lbl} ({getattr(self, 'lichess_time_control', '3+2')})")
+
+    def on_select_lichess_time_control(self, label: str):
+        tc = str(label or "3+2").strip()
+        if tc not in ("3+2", "5+3"):
+            tc = "3+2"
+        self.lichess_time_control = tc
+        save_config({"lichess_time_control": tc})
+        if self._lichess_gate is not None:
+            self._lichess_gate.set_time_control(tc)
+        self.log("LICHESS-MATCH", f"Time control -> {tc}")
+
+    def on_challenge_lichess_user(self, username: str):
+        if _lichess_gate is None:
+            return
+        clean = _lichess_gate.validate_lichess_username(username)
+        if not clean:
+            self.signals.update_ui.emit({"status_text": "⚠️ Username Lichess không hợp lệ"})
+            return
+        if self._lichess_gate is None or not self.lichess_gate_enabled:
+            self.signals.update_ui.emit({"status_text": "⚠️ Hãy bật Lichess Bot Gate trước khi thách đấu"})
+            return
+        res = self._lichess_gate.challenge_player(clean, is_auto=False)
+        if res.get("ok"):
+            self.log("LICHESS-MATCH", f"Đã gửi lời thách đấu tới {clean} ({getattr(self, 'lichess_time_control', '3+2')})")
+            self.signals.update_ui.emit({"status_text": f"⚔️ Đang thách đấu {clean}..."})
+        else:
+            err = str(res.get("error") or "failed")
+            self.log("LICHESS-MATCH", f"Thách đấu {clean} thất bại: {err}")
+            self.signals.update_ui.emit({"status_text": f"⚠️ Thách đấu {clean} lỗi: {err}"})
+
+    def on_toggle_lichess_gate(self):
+        if _lichess_gate is None:
+            self.signals.update_ui.emit({
+                "lichess_gate_state": {"enabled": False, "status_text": "Thiếu shiro_lichess_gate.py", "opponent_username": ""},
+            })
+            return
+        if self.lichess_gate_enabled:
+            if self._lichess_gate is not None:
+                self._lichess_gate.stop()
+                self._lichess_gate = None
+            self.lichess_gate_enabled = False
+            self._lichess_live_neural_readout = None
+            self.log("LICHESS-GATE", "Đã TẮT Lichess Bot Gate.")
+            self.signals.update_ui.emit({
+                "lichess_gate_state": {"enabled": False, "status_text": "OFF · Auto-Click độc lập", "opponent_username": ""},
+                "status_text": "♞ Lichess Bot Gate: OFF",
+            })
+            return
+
+        cfg = load_config()
+        token = _lichess_gate.resolve_lichess_token(cfg)
+        if not token:
+            self.log("LICHESS-GATE", "Thiếu LICHESS_BOT_TOKEN trong biến môi trường hoặc chess_overlay_config.json.")
+            self.signals.update_ui.emit({
+                "lichess_gate_state": {"enabled": False, "status_text": "Thiếu LICHESS_BOT_TOKEN", "opponent_username": ""},
+                "status_text": "♞ Lichess Gate: Cần LICHESS_BOT_TOKEN",
+            })
+            return
+
+        # Strict interlock: screen Auto-Click MUST stay OFF while running via Lichess API Gate
+        self.auto_play = False
+        self.lichess_gate_enabled = True
+        self._lichess_gate = _lichess_gate.ShiroLichessGate(
+            token=token,
+            chat_language=getattr(self, "chat_language", "en"),
+            auto_matchmaking=bool(getattr(self, "lichess_auto_matchmaking", False)),
+            time_control=str(getattr(self, "lichess_time_control", "3+2")),
+            move_callback=self._lichess_make_move_decision,
+            chat_callback=self._lichess_make_chat_reply,
+            status_callback=lambda snap: self.signals.update_ui.emit({"lichess_gate_state": snap}),
+            mirror_callback=lambda snap: self.signals.update_ui.emit({"lichess_mirror": snap}),
+        )
+        ok = self._lichess_gate.start()
+        if not ok:
+            self.lichess_gate_enabled = False
+            return
+        self.log("LICHESS-GATE", "Đã BẬT Lichess Bot Gate (ND-JSON + 4 Chốt Chống AFK). Auto-Click màn hình đã khóa OFF.")
+        self.signals.update_ui.emit({
+            "auto_play": False,
+            "lichess_gate_state": {"enabled": True, "status_text": "Connecting...", "opponent_username": ""},
+            "status_text": "♞ Lichess Bot Gate: ON (Auto-Click LOCKED OFF)",
+        })
+
+    def _run_shiro_talk_stream(
+        self,
+        *,
+        event_desc: str,
+        decided_move_desc: str,
+        user_message: str,
+        offline_fallback: str,
+        secs_left: float,
+        abort_check=None,
+        timeout_override: float = 0.0,
+        retries: int = 0,
+        event_flag: str = "",
+        maia_trap_prob: float = 0.0,
+        eval_drop: float = 0.0,
+        memory_tier: str = "NONE",
+        memory_retention: float = 0.0,
+        memory_motif_label: str = "",
+        king_zone_summary: str = "",
+        board_fact: str = "",
+        milestone_tag: str = "",
+        neural_tag: str = "",
+        facet: str = "TRICKSTER",
+        if_line: str = "",
+        plan_status: str = "NONE",
+        player_trigger_tag: str = "",
+    ) -> str:
+        """Goi Qwen4-35B-A3B stream tung chu vao o chat rieng Shiro (co Cognitive Streamer grounding + fallback Offline v4.1)."""
         if _shiro_nim is None or not getattr(self, "ai_chat_enabled", True):
             return offline_fallback
         cfg = load_config()
         api_key = _shiro_nim.resolve_nvidia_api_key(cfg)
+        lang_now = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", cfg.get("chat_language", "en")))
         soul = self.analyzer.human_logic.soul
-        mood_lbl = soul.mood_label_vi()
+        mood_lbl = (
+            (soul.mood_label_en() if hasattr(soul, "mood_label_en") else "🌸 Sweet Gambit Hunter")
+            if lang_now == "en"
+            else soul.mood_label_vi()
+        )
+        if not neural_tag and hasattr(self.analyzer.human_logic, "neural"):
+            try:
+                nr = self.analyzer.human_logic.neural.get_readout()
+                neural_tag = str(nr.get("neural_tag_en" if lang_now == "en" else "neural_tag_vi", "") or "")
+            except Exception:
+                neural_tag = ""
         eval_w = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
         msg_id = f"shiro-{int(time.time() * 1000)}-{random.randint(100, 999)}"
+        dyn_temp = 0.76 if memory_tier == "FADING_MEMORY" else (0.90 if soul.tilt >= 6.5 else 0.84)
         payload = _shiro_nim.build_shiro_payload(
             tilt=soul.tilt,
             confidence=soul.confidence,
             fatigue=soul.fatigue,
             mood_label=mood_lbl,
             event_desc=event_desc,
+            event_flag=event_flag,
+            maia_trap_prob=maia_trap_prob,
+            eval_drop=eval_drop,
+            memory_tier=memory_tier,
+            memory_retention=memory_retention,
+            memory_motif_label=memory_motif_label,
+            king_zone_summary=king_zone_summary,
+            board_fact=board_fact,
+            milestone_tag=milestone_tag,
+            neural_tag=neural_tag,
             decided_move_desc=decided_move_desc,
             user_message=user_message,
             eval_text=f"{eval_w:+.2f}",
+            facet=facet,
+            if_line=if_line,
+            plan_status=plan_status,
+            player_trigger_tag=player_trigger_tag,
             recent_history=list(getattr(self, "_shiro_chat_history", ())),
+            chat_language=lang_now,
             stream=True,
+            temperature=dyn_temp,
         )
         if self.shiro_quota is not None:
             self.shiro_quota.record()
@@ -7250,14 +8778,36 @@ class AssistantController:
             abort_check=abort_check,
             offline_fallback_text=offline_fallback,
             retries=retries,
+            facet=facet,
             on_delta=lambda _d, full_txt, mid=msg_id: self.signals.update_ui.emit({
                 "bark_text": full_txt,
-                "shiro_msg": {"role": "assistant", "text": full_txt, "meta": "Qwen4 · đang gõ...", "id": mid},
+                "shiro_msg": {"role": "assistant", "text": full_txt, "meta": "đang gõ...", "id": mid},
             }),
         )
         reply_txt = str(res.get("text") or offline_fallback).strip()
         used_llm = bool(res.get("used_llm"))
         elapsed = float(res.get("elapsed_sec", 0.0) or 0.0)
+        # Safety net: neu mode EN ma model van lo tra tieng Viet -> fallback sang cau tieng Anh chuan
+        if lang_now == "en" and used_llm and _shiro_nim.contains_vietnamese_text(reply_txt):
+            self.log("AI-CHAT", f"Filtered Vietnamese drift in EN mode -> using EN fallback")
+            if offline_fallback and not _shiro_nim.contains_vietnamese_text(offline_fallback):
+                reply_txt = offline_fallback
+            else:
+                reply_txt = _shiro_nim.build_offline_shiro_reply(
+                    user_message=user_message,
+                    tilt=soul.tilt,
+                    confidence=soul.confidence,
+                    fatigue=soul.fatigue,
+                    is_move_context=bool(decided_move_desc),
+                    event_flag=event_flag,
+                    memory_tier=memory_tier,
+                    memory_motif_label=memory_motif_label,
+                    milestone_tag=milestone_tag,
+                    neural_tag=neural_tag,
+                    chat_language="en",
+                )
+            used_llm = False
+            res["fallback_reason"] = "en_lang_guard"
         if used_llm:
             if self.shiro_quota is not None:
                 self.shiro_quota.record_success()
@@ -7265,14 +8815,14 @@ class AssistantController:
             if reply_txt:
                 self.signals.update_ui.emit({
                     "bark_text": reply_txt,
-                    "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"Qwen4 · {elapsed:.1f}s{trunc_tag}", "id": msg_id},
-                    "shiro_status": (f"☁️ Qwen4 · {elapsed:.1f}s", "ok"),
+                    "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"{elapsed:.1f}s{trunc_tag}", "id": msg_id},
+                    "shiro_status": (f"● Trực tuyến · {elapsed:.1f}s", "ok"),
                 })
                 if hasattr(self, "_shiro_chat_history"):
                     if user_message.strip():
                         self._shiro_chat_history.append({"role": "user", "content": user_message.strip()[:180]})
                     self._shiro_chat_history.append({"role": "assistant", "content": reply_txt[:180]})
-            self.log("AI-CHAT", f"Qwen4 ({elapsed:.2f}s{trunc_tag}): {reply_txt}")
+            self.log("AI-CHAT", f"Shiro ({elapsed:.2f}s{trunc_tag}): {reply_txt}")
         else:
             rsn = str(res.get("fallback_reason", "local"))
             tripped_cd = False
@@ -7293,7 +8843,7 @@ class AssistantController:
             else:
                 self.signals.update_ui.emit({"shiro_status": (st_lbl, "warn")})
                 if tripped_cd:
-                    self.log("AI-CHAT", f"Mạng NIM chậm ({rsn}) -> tạm nghỉ bình luận tự động {int(_shiro_nim.FAILURE_COOLDOWN_SEC)}s (chat tay vẫn gọi ngay).")
+                    self.log("AI-CHAT", f"Kết nối chậm ({rsn}) -> tạm nghỉ bình luận tự động {int(_shiro_nim.FAILURE_COOLDOWN_SEC)}s (chat tay vẫn gọi ngay).")
         return reply_txt
 
     def on_user_chat_send(self, message: str):
@@ -7305,9 +8855,19 @@ class AssistantController:
         self.log("YOU", msg)
         secs_left = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
         soul = self.analyzer.human_logic.soul
-        offline_reply, _ = soul.pick_bark("pat_reply" if any(k in msg.lower() for k in ("khen", "giỏi", "gioi", "ngoan", "thương", "thuong")) else "teased_reply", secs_left=secs_left, force=True)
+        lang_now = str(getattr(self, "chat_language", "en") or "en")
+        if _shiro_nim is not None and _shiro_nim.normalize_chat_language(lang_now) == "en":
+            offline_reply = _shiro_nim.build_offline_shiro_reply(
+                user_message=msg,
+                tilt=soul.tilt,
+                confidence=soul.confidence,
+                fatigue=soul.fatigue,
+                chat_language="en",
+            )
+        else:
+            offline_reply, _ = soul.pick_bark("pat_reply" if any(k in msg.lower() for k in ("khen", "giỏi", "gioi", "ngoan", "thương", "thuong")) else "teased_reply", secs_left=secs_left, force=True)
 
-        def _chat_worker(user_msg=msg, fb=offline_reply, sl=secs_left):
+        def _chat_worker(user_msg=msg, fb=offline_reply, sl=secs_left, lang_c=lang_now):
             cfg = load_config()
             api_key = _shiro_nim.resolve_nvidia_api_key(cfg) if _shiro_nim is not None else ""
             ok_llm = False
@@ -7320,8 +8880,14 @@ class AssistantController:
                     quota_guard=self.shiro_quota,
                 )
             if ok_llm:
+                is_en_c = _shiro_nim.normalize_chat_language(lang_c) == "en"
+                ev_txt = (
+                    "Player sent a chat message mid-game"
+                    if is_en_c
+                    else "Anh vừa chủ động trò chuyện với em trong lúc chơi cờ"
+                )
                 self._run_shiro_talk_stream(
-                    event_desc="Anh vừa chủ động trò chuyện với em trong lúc chơi cờ",
+                    event_desc=ev_txt,
                     decided_move_desc="",
                     user_message=user_msg,
                     offline_fallback=fb,
@@ -7373,6 +8939,15 @@ class AssistantController:
             return False, 64, f"vision_err:{e}"
 
     def trigger_toggle_autoplay(self):
+        if (not self.auto_play) and getattr(self, "lichess_gate_enabled", False):
+            self.auto_play = False
+            self.log("SAFETY", "Khóa an toàn: Không thể bật Auto-Click màn hình khi Lichess Bot Gate đang ON.")
+            self.signals.update_ui.emit({
+                "auto_play": False,
+                "safety_alert": "Lichess Gate ON → Auto-Click LOCKED OFF",
+                "status_text": "🛡️ Đang chạy Lichess Bot Gate — Auto-Click bị khóa OFF!",
+            })
+            return
         self.auto_play = not self.auto_play
         self.last_auto_fen = ""
         if self.auto_play:
@@ -7552,6 +9127,8 @@ class AssistantController:
             is_loss = (res_code == "0-1" and my_side_s == "WHITE") or (res_code == "1-0" and my_side_s == "BLACK")
             outcome_str = "win" if is_win else ("loss" if is_loss else "draw")
             self.analyzer.human_logic.notify_game_finished(outcome_str, my_acc_real, cur_gid)
+            if getattr(self.analyzer.human_logic, "neural", None) is not None:
+                ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
         except Exception:
             pass
         try:
@@ -7568,6 +9145,26 @@ class AssistantController:
             "show_log_drawer": True,
             "status_text": f"🏁 KẾT THÚC ({reason_str}) • Acc ~{my_acc_real:.1f}% • Đã tự học vào DB!"
         })
+
+    def _reset_neural_core_live(self):
+        try:
+            self.analyzer.human_logic.reset_neural_core()
+            if getattr(self.analyzer.human_logic, "neural", None) is not None:
+                ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
+            self.log("NEURAL", "Đã reset vi mạch 24 nơ-ron về trọng số gốc.")
+        except Exception:
+            pass
+
+    def _get_neural_readout_live(self) -> dict:
+        if getattr(self, "lichess_gate_enabled", False) and getattr(self, "_lichess_live_neural_readout", None):
+            return dict(self._lichess_live_neural_readout)
+        try:
+            hl = self.analyzer.human_logic
+            if getattr(hl, "neural", None) is not None:
+                return hl.neural.get_readout()
+        except Exception:
+            pass
+        return {}
 
     def _reload_personal_profile_live(self):
         try:
@@ -7992,8 +9589,10 @@ class AssistantController:
                     cur_q = self.analyzer.sf_core.quick_eval_details(b_an)
                     if cur_q is not None:
                         _pre_opp_tuple = HumanMoveSelector.evaluate_opponent_last_move(b_an, prev_info_pre, cur_q[0], cur_q[3])
+                        _opp_sign_pre = 1.0 if b_prev_pre.turn == chess.WHITE else -1.0
+                        _opp_drop_pre = max(0.0, (float(prev_info_pre[0]) - float(cur_q[0])) * _opp_sign_pre)
                         if hasattr(self.analyzer, "set_last_opp_review"):
-                            self.analyzer.set_last_opp_review(_pre_opp_tuple[2], _pre_opp_tuple[4])
+                            self.analyzer.set_last_opp_review(_pre_opp_tuple[2], _pre_opp_tuple[4], _opp_drop_pre)
                         _pre_opp_done = True
 
             res = self.analyzer.analyze(
@@ -8038,8 +9637,10 @@ class AssistantController:
                 opp_tag, opp_mv_obj, opp_sym, opp_col, opp_acc = HumanMoveSelector.evaluate_opponent_last_move(
                     b_an, prev_info, true_white_ev, mate_in
                 )
+                _opp_sign_now = 1.0 if b_prev.turn == chess.WHITE else -1.0
+                _opp_drop_now = max(0.0, (float(prev_info[0]) - float(true_white_ev)) * _opp_sign_now) if prev_info is not None else 0.0
                 if hasattr(self.analyzer, "set_last_opp_review"):
-                    self.analyzer.set_last_opp_review(opp_sym, opp_acc)
+                    self.analyzer.set_last_opp_review(opp_sym, opp_acc, _opp_drop_now)
                 self.move_review_history[len(b_an.move_stack)] = {
                     "sym": opp_sym,
                     "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt",
@@ -8242,7 +9843,15 @@ class AssistantController:
                     cursor_style_now = str(getattr(self.analyzer, "last_cursor_style", "normal") or "normal")
                     tempted_bad_now = str(getattr(self.analyzer, "last_tempted_bad_move", "") or "")
                     bark_now = str(getattr(self.analyzer, "last_bark_text", "") or "")
-                    if bark_now:
+                    _lang_bark = (
+                        _shiro_nim.normalize_chat_language(getattr(self, "chat_language", "en"))
+                        if _shiro_nim is not None
+                        else ("vi" if str(getattr(self, "chat_language", "en")).strip().lower() == "vi" else "en")
+                    )
+                    if _lang_bark == "en":
+                        if bark_now and _shiro_nim is not None and not _shiro_nim.contains_vietnamese_text(bark_now):
+                            self.signals.update_ui.emit({"bark_text": bark_now})
+                    elif bark_now:
                         self.signals.update_ui.emit({"bark_text": bark_now})
 
                     def _auto(
@@ -8264,7 +9873,89 @@ class AssistantController:
                         if _shiro_nim is not None and getattr(self, "ai_chat_enabled", True):
                             cfg_now = load_config()
                             api_k_now = _shiro_nim.resolve_nvidia_api_key(cfg_now)
-                            is_peak_now = bool(dbl_tk or bark_now or c_style in ("memory_double_take", "post_blunder_shock"))
+                            opp_prob_now = float(getattr(self.analyzer, "_last_opp_prob", 0.0) or 0.0)
+                            opp_drop_now = float(getattr(self.analyzer, "_last_opp_eval_drop", 0.0) or 0.0)
+                            trap_info = _shiro_nim.detect_sweet_trap(opp_prob_now, opp_drop_now)
+                            mem_ret_now = float(getattr(self.analyzer, "last_memory_retention", 0.0) or 0.0)
+                            mem_motif_now = str(getattr(self.analyzer, "last_memory_motif_tag", "") or "")
+                            with self.board_lock:
+                                _b_cog = self.board.copy(stack=False)
+                                _full_hist_uci = [mv.uci() for mv in self.board.move_stack]
+                            kz_info = _shiro_nim.extract_king_zone_chunk(_b_cog)
+                            mem_cue = _shiro_nim.classify_fading_memory(
+                                mem_ret_now,
+                                motif_label=mem_motif_now,
+                                is_king_zone_chunk=bool(kz_info.get("danger_score", 0.0) >= 4.2 and mem_motif_now in ("king_safety", "back_rank")),
+                            )
+                            if mem_cue.get("extra_pause_s", 0.0) > 0.0:
+                                rw = rw + float(mem_cue["extra_pause_s"])
+                            facet_name_now = "TRICKSTER"
+                            plan_status_now = "NONE"
+                            if_line_now = ""
+                            if _shiro_fp is not None:
+                                _opp_uci_plan = _full_hist_uci[-1] if _full_hist_uci else ""
+                                _prev_plan = getattr(self, "active_plan", None)
+                                _fu_uci = getattr(_prev_plan, "followup_bot_uci", "") if _prev_plan is not None else ""
+                                _fu_legal = False
+                                if _fu_uci:
+                                    try:
+                                        _fu_legal = chess.Move.from_uci(_fu_uci) in _b_cog.legal_moves
+                                    except Exception:
+                                        _fu_legal = False
+                                _eval_now = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
+                                _p_cont = _shiro_fp.evaluate_plan_continuity(
+                                    _prev_plan,
+                                    opp_move_uci=_opp_uci_plan,
+                                    is_followup_legal=_fu_legal,
+                                    followup_eval=_eval_now,
+                                    opp_eval_jump=opp_drop_now,
+                                    opp_hung_major=(opp_drop_now >= 3.0),
+                                )
+                                plan_status_now = str(_p_cont.get("status", "NONE"))
+                                rw = max(0.18, rw * float(_p_cont.get("tempo_mult", 1.0)) + float(_p_cont.get("extra_pause_s", 0.0)))
+                                _nr_f = {}
+                                if hasattr(self.analyzer.human_logic, "neural"):
+                                    try:
+                                        _nr_f = self.analyzer.human_logic.neural.get_readout() or {}
+                                    except Exception:
+                                        _nr_f = {}
+                                _pieces_left = sum(
+                                    1 for sq in chess.SQUARES
+                                    if (pt := _b_cog.piece_type_at(sq)) and pt not in (chess.PAWN, chess.KING)
+                                )
+                                if getattr(self, "facet_controller", None) is not None:
+                                    _f_state = self.facet_controller.update(
+                                        dopamine=float(_nr_f.get("dopamine", 0.5)),
+                                        cortisol=float(_nr_f.get("cortisol", 0.2)),
+                                        adrenaline=float(_nr_f.get("adrenaline", 0.3)),
+                                        yandere_spike=bool(_nr_f.get("yandere_spike", False)),
+                                        yandere_refractory=bool(_nr_f.get("yandere_refractory", False)),
+                                        plan_status=plan_status_now,
+                                        is_endgame=(_pieces_left <= 6),
+                                        eval_abs=abs(_eval_now),
+                                    )
+                                    facet_name_now = str(_f_state.get("facet", "TRICKSTER"))
+                                    rw = max(0.18, rw * float(_f_state.get("tempo_mult", 1.0)))
+                                    self.signals.update_ui.emit({
+                                        "shiro_facet": (str(_f_state.get("badge_label", facet_name_now)), facet_name_now),
+                                    })
+                                self.active_plan = _shiro_fp.build_greedy_short_plan(
+                                    _b_cog,
+                                    m,
+                                    max_ply=_shiro_fp.MAX_PLAN_PLY,
+                                    current_eval=_eval_now,
+                                    move_history_uci=_full_hist_uci,
+                                )
+                            milestone_tag_now = str(getattr(self.analyzer, "last_milestone_tag", "") or "")
+                            is_peak_now = bool(
+                                trap_info.get("is_sweet_trap")
+                                or mem_cue.get("tier") != "NONE"
+                                or bool(milestone_tag_now)
+                                or plan_status_now in ("DISRUPTED", "OPPORTUNITY_OVERRIDE")
+                                or dbl_tk
+                                or bark_now
+                                or c_style in ("memory_double_take", "muscle_memory_snap", "post_blunder_shock")
+                            )
                             should_talk, _talk_rsn = _shiro_nim.should_invoke_shiro_llm(
                                 ai_chat_enabled=True,
                                 has_api_key=bool(api_k_now),
@@ -8276,27 +9967,79 @@ class AssistantController:
                                 quota_guard=self.shiro_quota,
                             )
                             if should_talk:
-                                with self.board_lock:
-                                    try:
-                                        san_now = self.board.san(m)
-                                        is_cap_now = self.board.is_capture(m)
-                                        is_chk_now = self.board.gives_check(m)
-                                        is_cst_now = self.board.is_castling(m)
-                                    except Exception:
-                                        san_now, is_cap_now, is_chk_now, is_cst_now = m.uci(), False, False, False
-                                mv_desc = _shiro_nim.describe_move_natural_vi(
+                                try:
+                                    san_now = _b_cog.san(m)
+                                    is_cap_now = _b_cog.is_capture(m)
+                                    is_chk_now = _b_cog.gives_check(m)
+                                    is_cst_now = _b_cog.is_castling(m)
+                                except Exception:
+                                    san_now, is_cap_now, is_chk_now, is_cst_now = m.uci(), False, False, False
+                                lang_now = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", cfg_now.get("chat_language", "en")))
+                                board_fact_now = _shiro_nim.extract_caissa_lite_fact(_b_cog, m, lang=lang_now)
+                                if _shiro_fp is not None and lang_now == "en":
+                                    if_line_now = _shiro_fp.translate_if_line_en(board_fact_now, getattr(self, "active_plan", None))
+                                mv_desc = _shiro_nim.describe_move_natural(
                                     san=san_now,
                                     uci=m.uci(),
                                     is_capture=is_cap_now,
                                     is_check=is_chk_now,
                                     is_castling=is_cst_now,
+                                    lang=lang_now,
                                 )
-                                ev_desc = "Phát hiện bẫy/lỗi đắt giá" if (dbl_tk or c_style == "memory_double_take") else "Cao trào ván đấu"
+                                if lang_now == "en":
+                                    if trap_info.get("is_sweet_trap"):
+                                        ev_desc = "Player fell for a natural-looking trap (SWEET_TRAP)"
+                                        self.log("COGNITIVE", f"SWEET_TRAP: Maia3={opp_prob_now:.2f}, drop=-{opp_drop_now:.1f}")
+                                    elif mem_cue.get("tier") == "FADING_MEMORY":
+                                        ev_desc = "Fading memory of a similar trap"
+                                    elif mem_cue.get("tier") == "CLEAR_MEMORY":
+                                        ev_desc = "Clear memory of an old trap"
+                                    else:
+                                        ev_desc = "Sharp trap/blunder spotted" if (dbl_tk or c_style == "memory_double_take") else "Peak game moment"
+                                    kz_sum_now = str(kz_info.get("summary_en", kz_info.get("summary_vi", "")))
+                                    fb_now = _shiro_nim.build_offline_shiro_reply(
+                                        user_message=user_msg_now,
+                                        tilt=self.analyzer.human_logic.soul.tilt,
+                                        confidence=self.analyzer.human_logic.soul.confidence,
+                                        fatigue=self.analyzer.human_logic.soul.fatigue,
+                                        is_move_context=True,
+                                        event_flag=str(trap_info.get("event_flag", "")),
+                                        memory_tier=str(mem_cue.get("tier", "NONE")),
+                                        memory_motif_label=str(mem_cue.get("motif_label", "")),
+                                        milestone_tag=milestone_tag_now,
+                                        facet=facet_name_now,
+                                        plan_status=plan_status_now,
+                                        chat_language="en",
+                                    )
+                                else:
+                                    if trap_info.get("is_sweet_trap"):
+                                        ev_desc = "Anh vừa dính bẫy tâm lý người thật (SWEET_TRAP)"
+                                        self.log("COGNITIVE", f"SWEET_TRAP: Maia3={opp_prob_now:.2f}, drop=-{opp_drop_now:.1f}")
+                                    elif mem_cue.get("tier") == "FADING_MEMORY":
+                                        ev_desc = "Ký ức mờ nhạt về thế cờ cũ"
+                                    elif mem_cue.get("tier") == "CLEAR_MEMORY":
+                                        ev_desc = "Nhớ rất rõ bẫy cũ này"
+                                    else:
+                                        ev_desc = "Phát hiện bẫy/lỗi đắt giá" if (dbl_tk or c_style == "memory_double_take") else "Cao trào ván đấu"
+                                    kz_sum_now = str(kz_info.get("summary_vi", ""))
+                                    fb_now = bark_now
                                 self._run_shiro_talk_stream(
                                     event_desc=ev_desc,
+                                    event_flag=str(trap_info.get("event_flag", "")),
+                                    maia_trap_prob=float(trap_info.get("maia_prob", 0.0)),
+                                    eval_drop=float(trap_info.get("eval_drop", 0.0)),
+                                    memory_tier=str(mem_cue.get("tier", "NONE")),
+                                    memory_retention=float(mem_cue.get("retention", 0.0)),
+                                    memory_motif_label=str(mem_cue.get("motif_label", "")),
+                                    king_zone_summary=kz_sum_now,
+                                    board_fact=board_fact_now,
+                                    milestone_tag=milestone_tag_now,
                                     decided_move_desc=mv_desc,
+                                    facet=facet_name_now,
+                                    if_line=if_line_now,
+                                    plan_status=plan_status_now,
                                     user_message=user_msg_now,
-                                    offline_fallback=bark_now,
+                                    offline_fallback=fb_now,
                                     secs_left=secs_left_now,
                                     abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
                                 )
@@ -8305,7 +10048,14 @@ class AssistantController:
                                     rw, stream_elapsed_s, min_natural_s=_shiro_nim.MIN_NATURAL_TIME_SEC
                                 )
                                 t_start = time.perf_counter()
-                                rw = min(rem_after_stream, 2.2)
+                                if secs_left_now < 20.0:
+                                    rw = 0.0
+                                elif secs_left_now < 45.0:
+                                    rw = min(rem_after_stream, 0.55)
+                                elif secs_left_now < 90.0:
+                                    rw = min(rem_after_stream, 1.25)
+                                else:
+                                    rw = min(rem_after_stream, 2.2)
                         te = t_start + rw
                         did_hover = False
                         did_alt_fidget = False
@@ -8624,14 +10374,16 @@ class AssistantController:
                     continue
                 last_obs_t = now
 
-                if not self.game_finished_reported and len(snap_now.move_stack) >= 2 and (now - last_resign_chk_t) >= 0.45:
+                if not self.game_finished_reported and len(snap_now.move_stack) >= 2 and (now - last_resign_chk_t) >= 0.30:
                     last_resign_chk_t = now
-                    resign_info = self.vision.detect_king_resign_or_flag(frame_bgr, snap_now, self.flipped)
+                    resign_info = self.vision.detect_king_resign_or_flag_ex(frame_bgr, snap_now, self.flipped)
                     if resign_info is not None:
+                        conf_lvl = resign_info.get("confidence", "medium")
+                        req_streak = 1 if conf_lvl == "high" else (3 if conf_lvl == "overlay" else 2)
                         self.resign_streak += 1
-                        if self.resign_streak >= 2:
+                        if self.resign_streak >= req_streak:
                             self.analysis_version += 1
-                            self._report_game_over_history(snap_now.copy(), resign_info[2])
+                            self._report_game_over_history(snap_now.copy(), resign_info["reason"])
                     else:
                         self.resign_streak = 0
 
