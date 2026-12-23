@@ -44,6 +44,54 @@
   background: rgba(200, 155, 84, 0.55);
 }
 
+@keyframes shiro-shake {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-1.5px, 1px); }
+  40% { transform: translate(1.5px, -1px); }
+  60% { transform: translate(-1px, -1.5px); }
+  80% { transform: translate(1px, 1px); }
+}
+
+@keyframes shiro-wave {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-2px); }
+}
+
+@keyframes shiro-glitch {
+  0%, 92%, 100% { text-shadow: -1px 0 rgba(56,189,248,0.65), 1px 0 rgba(244,63,94,0.65); transform: translateX(0); }
+  94% { text-shadow: -2.5px 0 rgba(56,189,248,0.95), 2.5px 0 rgba(244,63,94,0.95); transform: translateX(-1px); }
+  97% { text-shadow: 2px 0 rgba(56,189,248,0.9), -2px 0 rgba(244,63,94,0.9); transform: translateX(1px); }
+}
+
+@keyframes shiro-interrupt-flash {
+  0% { opacity: 1; transform: scale(1.06); }
+  100% { opacity: 0; transform: scale(0.96); }
+}
+
+.shiro-tag-shake {
+  display: inline-block;
+  color: #fb7185;
+  font-weight: 700;
+  animation: shiro-shake 0.24s infinite;
+}
+
+.shiro-tag-wave {
+  display: inline-block;
+  color: #f9a8d4;
+  animation: shiro-wave 1.5s ease-in-out infinite;
+}
+
+.shiro-tag-glitch {
+  display: inline-block;
+  color: #7dd3fc;
+  font-weight: 700;
+  animation: shiro-glitch 1.8s steps(2, end) infinite;
+}
+
+.shiro-interrupt-flash {
+  animation: shiro-interrupt-flash 0.35s ease-out forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

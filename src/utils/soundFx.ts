@@ -117,6 +117,21 @@ class ChessSoundEngine {
       osc.stop(now + idx * 0.09 + 0.3);
     });
   }
+  public playShiroBlip(freqHz = 520, durationMs = 20, wave: OscillatorType = 'sine', jitterHz = 45) {
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const dur = Math.max(0.012, Math.min(0.03, durationMs / 1000));
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = wave;
+    osc.frequency.setValueAtTime(freqHz + (Math.random() - 0.5) * jitterHz, now);
+    gain.gain.setValueAtTime(0.032, now);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.005);
+  }
 }
 
 export const soundFx = new ChessSoundEngine();

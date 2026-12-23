@@ -218,3 +218,57 @@ test('Qwen4 single-turn EN payload with TRG tag stays strictly under 220 tokens'
   assert.ok(toks < SINGLE_TURN_TOKEN_CEILING, `Expected < ${SINGLE_TURN_TOKEN_CEILING}, got ${toks}`);
   assert.ok(payload.messages[payload.messages.length - 1].content.includes('TRG:player_check'));
 });
+
+test('high-salience signals trigger shouldCallLlm in coach reactor without spamming quiet moves', () => {
+  const cd = new ShiroReactionCooldown(2, 6500);
+  const quiet = buildInstantCoachReaction({
+    trigger: null,
+    classification: makeClass('👍'),
+    facet: 'TRICKSTER',
+    lang: 'en',
+    cooldown: cd,
+    moveNumber: 2,
+    nowMs: 1000,
+    evalSwing: 0.2,
+    quietMovesSinceLastTalk: 1,
+  });
+  assert.equal(quiet.shouldCallLlm, false);
+
+  const swing = buildInstantCoachReaction({
+    trigger: null,
+    classification: makeClass('✓'),
+    facet: 'TRICKSTER',
+    lang: 'en',
+    cooldown: cd,
+    moveNumber: 3,
+    nowMs: 2000,
+    evalSwing: 1.05,
+  });
+  assert.equal(swing.shouldCallLlm, true);
+
+  const facetShift = buildInstantCoachReaction({
+    trigger: null,
+    classification: makeClass('👍'),
+    facet: 'YANDERE_BERSERK',
+    lang: 'en',
+    cooldown: cd,
+    moveNumber: 4,
+    nowMs: 3000,
+    facetSwitched: true,
+    yandereSpike: true,
+  });
+  assert.equal(facetShift.shouldCallLlm, true);
+
+  const periodic = buildInstantCoachReaction({
+    trigger: null,
+    classification: makeClass('👍'),
+    facet: 'TRICKSTER',
+    lang: 'en',
+    cooldown: cd,
+    moveNumber: 8,
+    nowMs: 9000,
+    quietMovesSinceLastTalk: 4,
+  });
+  assert.equal(periodic.shouldCallLlm, true);
+});
+

@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_NIM_MODELS,
   DEFAULT_SHIRO_CHAT_LANGUAGE,
   DEFAULT_VOICE_ENABLED,
+  FAILOVER_HTTP_STATUSES,
   HESITATE_MARKER,
+  NimModelCircuitBreaker,
   OFFLINE_SHIRO_BANK_EN,
   SHIRO_HARD_TIMEOUT_MS,
+  SHIRO_ASYNC_TALK_TIMEOUT_MS,
+  SHIRO_MODEL_COOLDOWN_MS,
+  SHIRO_MOVE_WAIT_BUDGET_MS,
+  SHIRO_TTFT_TIMEOUT_MS,
   SHIRO_MODEL,
   ShiroClientQuotaGuard,
+  ShuffleBag,
+  resolveNimModels,
   buildOfflineShiroReply,
   buildShiroNimPayload,
   classifyFadingMemory,
   computePostStreamWaitMs,
+  computeTalkSyncPlan,
   describeMoveNaturalEn,
   describeMoveNaturalVi,
   detectSweetTrap,
@@ -22,6 +32,7 @@ import {
   extractKingZoneChunk,
   parseSseDeltaChunk,
   shouldInvokeShiroLlm,
+  stripThinkingBlocks,
 } from './shiroTalkEngine';
 
 test('buildShiroNimPayload disables reasoning/thinking and enforces compact streaming limits', () => {
@@ -38,11 +49,17 @@ test('buildShiroNimPayload disables reasoning/thinking and enforces compact stre
 
   assert.equal(payload.model, SHIRO_MODEL);
   assert.equal(payload.stream, true);
-  assert.equal(payload.max_tokens, 90);
-  assert.equal(payload.temperature, 0.75);
+  assert.equal(payload.max_tokens, 75);
+  assert.equal(payload.temperature, 0.78);
+  assert.equal(payload.top_p, 0.9);
+  assert.equal(payload.frequency_penalty, 0.35);
+  assert.equal(payload.presence_penalty, 0.15);
+  assert.equal('enable_thinking' in payload, false);
   assert.equal(payload.reasoning_effort, 'none');
   assert.deepEqual(payload.chat_template_kwargs, { enable_thinking: false });
   assert.equal(SHIRO_HARD_TIMEOUT_MS, 3500);
+  assert.equal(SHIRO_MOVE_WAIT_BUDGET_MS, 1800);
+  assert.equal(SHIRO_ASYNC_TALK_TIMEOUT_MS, 4500);
   assert.match(payload.messages[1].content, /Dám thí Mã không em/);
 });
 
@@ -85,13 +102,34 @@ test('shouldInvokeShiroLlm enforces clock <15s, fast recapture <400ms, quota, an
     }),
     { ok: true, reason: 'user_chat_priority' }
   );
-  // Calm move throttle (~40%)
+  // High-salience gating: calm transitional moves stay quiet until 4 quiet moves pass
+  assert.deepEqual(
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, quietMovesSinceLastTalk: 2 }),
+    { ok: false, reason: 'calm_move_throttled' }
+  );
+  assert.deepEqual(
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, quietMovesSinceLastTalk: 4 }),
+    { ok: true, reason: 'periodic_quiet_talk' }
+  );
+  assert.deepEqual(
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, moveBadge: '!!' }),
+    { ok: true, reason: 'salience_badge' }
+  );
+  assert.deepEqual(
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, evalSwing: -0.95 }),
+    { ok: true, reason: 'salience_eval_swing' }
+  );
+  assert.deepEqual(
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, facetSwitched: true }),
+    { ok: true, reason: 'salience_facet_shift' }
+  );
+  // Optional legacy probabilistic override still works when explicitly provided
   assert.equal(
-    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, rng: () => 0.15 }).ok,
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, autoSpeakProb: 0.4, rng: () => 0.15 }).ok,
     true
   );
   assert.equal(
-    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, rng: () => 0.85 }).ok,
+    shouldInvokeShiroLlm({ aiChatEnabled: true, cloudConfigured: true, secsLeft: 120, autoSpeakProb: 0.4, rng: () => 0.85 }).ok,
     false
   );
 
@@ -349,4 +387,149 @@ test('Default EN VTuber chat config, voice OFF default, EN grounding, and full O
     const line = buildOfflineShiroReply({ eventKey: key, tilt: 2, confidence: 5, fatigue: 1, rng: () => 0.1 });
     assert.ok(line.length > 10, `Expected EN fallback line for ${key}`);
   }
+});
+
+test('stripThinkingBlocks, computeTalkSyncPlan, 4-line anti-repetition prompt, and 25-turn ShuffleBag fallback', () => {
+  assert.equal(stripThinkingBlocks('<think>secret reasoning</think>Takes, takes, check!'), 'Takes, takes, check!');
+  assert.equal(stripThinkingBlocks('Nice try.<think>cut off mid thought'), 'Nice try.');
+  assert.equal(stripThinkingBlocks('Tempo <thi', { hidePartialTag: true }), 'Tempo');
+
+  const richPlan = computeTalkSyncPlan({ secsLeft: 120, isFirstMove: false });
+  assert.equal(richPlan.moveFirstImmediate, false);
+  assert.equal(richPlan.waitBudgetMs, 1800);
+  assert.equal(richPlan.asyncTimeoutMs, 4500);
+
+  const lowClockPlan = computeTalkSyncPlan({ secsLeft: 45, isFirstMove: false });
+  assert.equal(lowClockPlan.moveFirstImmediate, true);
+  assert.equal(lowClockPlan.waitBudgetMs, 0);
+  assert.equal(lowClockPlan.asyncTimeoutMs, 4500);
+
+  const firstMovePlan = computeTalkSyncPlan({ secsLeft: 180, isFirstMove: true });
+  assert.equal(firstMovePlan.moveFirstImmediate, true);
+  assert.equal(firstMovePlan.waitBudgetMs, 0);
+
+  const hist = [
+    { role: 'assistant' as const, content: 'Line one opener.' },
+    { role: 'assistant' as const, content: 'Line two bishop.' },
+    { role: 'assistant' as const, content: 'Line three rook.' },
+    { role: 'assistant' as const, content: 'Line four queen.' },
+    { role: 'assistant' as const, content: 'Line five knight.' },
+  ];
+  const antiRepPayload = buildShiroNimPayload({
+    moodLabel: 'Trickster',
+    tilt: 1,
+    confidence: 6,
+    fatigue: 1,
+    boardFact: 'Knight→f7 | cap:Pawn | check:none | tactic:fork',
+    recentHistory: hist,
+    chatLanguage: 'en',
+  });
+  const promptText = antiRepPayload.messages[antiRepPayload.messages.length - 1].content;
+  assert.match(promptText, /\[RECENT_LINES_DO_NOT_REPEAT\]:/);
+  assert.match(promptText, /Line five knight\./);
+  assert.match(promptText, /Line two bishop\./);
+  assert.doesNotMatch(promptText, /Line one opener\./);
+
+  // ShuffleBag guarantees full cycle with zero repeats
+  const items = Array.from({ length: 25 }, (_, i) => `item_${i}`);
+  const bag = new ShuffleBag(items);
+  const drawn = new Set(Array.from({ length: 25 }, () => bag.draw()));
+  assert.equal(drawn.size, 25);
+
+  // Dynamic offline templates inject concrete move/gambit/eval/plan facts and never repeat across 25 turns
+  const dynEn = buildOfflineShiroReply({
+    tilt: 2,
+    confidence: 6,
+    fatigue: 1,
+    isMoveContext: true,
+    boardFact: 'Knight→f7 | cap:Pawn | check:none | tactic:fork',
+    gambitName: 'Muzio Gambit',
+    evalText: '+2.30',
+    ifLine: 'If-Plan: if King moves, Rook enters.',
+    chatLanguage: 'en',
+  });
+  assert.match(dynEn, /Knight to f7/);
+  assert.match(dynEn, /Pawn/);
+  assert.match(dynEn, /\+2\.30/);
+
+  const seenEn = new Set(
+    Array.from({ length: 25 }, () =>
+      buildOfflineShiroReply({
+        tilt: 1,
+        confidence: 6,
+        fatigue: 1,
+        isMoveContext: true,
+        boardFact: 'Bishop→c4 | cap:none | check:none | tactic:none',
+        gambitName: "King's Gambit",
+        evalText: '+0.9',
+        chatLanguage: 'en',
+      })
+    )
+  );
+  assert.equal(seenEn.size, 25);
+
+  const seenVi = new Set(
+    Array.from({ length: 25 }, () =>
+      buildOfflineShiroReply({
+        tilt: 1,
+        confidence: 6,
+        fatigue: 1,
+        isMoveContext: true,
+        boardFact: 'Mã→f3 | ăn:không | chiếu:không | chiến thuật:không',
+        gambitName: 'Stafford Gambit',
+        evalText: '+0.5',
+        chatLanguage: 'vi',
+      })
+    )
+  );
+  assert.equal(seenVi.size, 25);
+});
+
+test('Nemotron 3.5 multi-model failover circuit breaker cools down 3m and reopens primary #1', () => {
+  assert.deepEqual([...DEFAULT_NIM_MODELS], [
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'nvidia/nemotron-3.5-bolt-e4b',
+    'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  ]);
+  assert.equal(SHIRO_MODEL, DEFAULT_NIM_MODELS[0]);
+  assert.equal(SHIRO_MODEL_COOLDOWN_MS, 180_000);
+  assert.equal(SHIRO_TTFT_TIMEOUT_MS, 2200);
+  for (const st of [202, 429, 500, 502, 503, 504]) {
+    assert.equal(FAILOVER_HTTP_STATUSES.has(st), true);
+  }
+
+  assert.deepEqual(resolveNimModels('custom/override-model'), [
+    'custom/override-model',
+    ...DEFAULT_NIM_MODELS,
+  ]);
+  assert.deepEqual(resolveNimModels(DEFAULT_NIM_MODELS[1]), [
+    DEFAULT_NIM_MODELS[1],
+    DEFAULT_NIM_MODELS[0],
+    DEFAULT_NIM_MODELS[2],
+  ]);
+
+  const cb = new NimModelCircuitBreaker(SHIRO_MODEL_COOLDOWN_MS);
+  const t0 = 1_000_000;
+  assert.equal(cb.getActiveModel(DEFAULT_NIM_MODELS, t0), DEFAULT_NIM_MODELS[0]);
+
+  // #1 fails -> failover to #2
+  cb.markFailed(DEFAULT_NIM_MODELS[0], 'http_202', t0);
+  assert.equal(cb.getActiveModel(DEFAULT_NIM_MODELS, t0 + 1000), DEFAULT_NIM_MODELS[1]);
+  assert.deepEqual(cb.getCandidates(DEFAULT_NIM_MODELS, t0 + 1000), [
+    DEFAULT_NIM_MODELS[1],
+    DEFAULT_NIM_MODELS[2],
+  ]);
+
+  // #2 fails -> failover to #3
+  cb.markFailed(DEFAULT_NIM_MODELS[1], 'ttft_timeout', t0 + 2000);
+  assert.equal(cb.getActiveModel(DEFAULT_NIM_MODELS, t0 + 3000), DEFAULT_NIM_MODELS[2]);
+  assert.deepEqual(cb.getCandidates(DEFAULT_NIM_MODELS, t0 + 3000), [DEFAULT_NIM_MODELS[2]]);
+
+  // #3 fails -> no healthy candidates (caller falls back to Dynamic Offline Fallback)
+  cb.markFailed(DEFAULT_NIM_MODELS[2], 'http_503', t0 + 4000);
+  assert.deepEqual(cb.getCandidates(DEFAULT_NIM_MODELS, t0 + 5000), []);
+
+  // After 3 minutes, #1 automatically reopens first to restore top quality
+  assert.equal(cb.getActiveModel(DEFAULT_NIM_MODELS, t0 + 180_001), DEFAULT_NIM_MODELS[0]);
+  assert.equal(cb.isOpen(DEFAULT_NIM_MODELS[0], t0 + 180_001), false);
 });

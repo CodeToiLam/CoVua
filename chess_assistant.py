@@ -134,6 +134,12 @@ def load_config() -> dict:
             pass
     cfg.setdefault("chat_language", "en")
     cfg.setdefault("voice_enabled", False)
+    cfg.setdefault("sfx_blip", False)
+    cfg.setdefault("llm_provider", "local")
+    cfg.setdefault("local_llm_url", "http://127.0.0.1:11434")
+    cfg.setdefault("local_llm_model", "qwen3.5:4b")
+    cfg.setdefault("sketch_arrows_enabled", True)
+    cfg.setdefault("idle_chatter_enabled", True)
     cfg.setdefault("lichess_gate_enabled", False)
     cfg.setdefault("lichess_bot_token", "")
     cfg.setdefault("lichess_auto_matchmaking", False)
@@ -412,8 +418,8 @@ class BrowserChessDetector:
 
 
 class AdaptiveMemory:
-    """Bo nho tu hoc sieu nhe (1 file SQLite memory.db < 200KB, WAL + Auto-Migration user_version=3)."""
-    SCHEMA_VERSION = 3
+    """Bo nho tu hoc sieu nhe (1 file SQLite memory.db < 250KB, WAL + Auto-Migration user_version=4)."""
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: str = None):
         self.db_path = db_path or os.path.join(BASE_DIR, "memory.db")
@@ -556,9 +562,136 @@ class AdaptiveMemory:
             "state_json TEXT DEFAULT '{}', "
             "updated_ts REAL DEFAULT 0.0)"
         )
+        # [BOND & MEMORY v4] Tri nho dai han kieu Letta/MemGPT (player_relationships + episodic_memories LRU 100)
+        _sfp_mod = globals().get("_shiro_fp")
+        if _sfp_mod is not None and hasattr(_sfp_mod, "ensure_relational_schema_v4"):
+            _sfp_mod.ensure_relational_schema_v4(c)
+        else:
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS player_relationships ("
+                "opponent_id TEXT PRIMARY KEY, games_played INTEGER DEFAULT 0, wins INTEGER DEFAULT 0, "
+                "losses INTEGER DEFAULT 0, draws INTEGER DEFAULT 0, streak INTEGER DEFAULT 0, "
+                "affinity REAL DEFAULT 0.0, respect REAL DEFAULT 25.0, known_habits_json TEXT DEFAULT '[]', "
+                "opening_counts_json TEXT DEFAULT '{}', queen_trade_opps INTEGER DEFAULT 0, "
+                "queen_trade_taken INTEGER DEFAULT 0, blunder_phases_json TEXT DEFAULT '{}', updated_ts REAL DEFAULT 0.0)"
+            )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS episodic_memories ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, opponent_id TEXT DEFAULT 'local_player', "
+                "opening_tag TEXT DEFAULT '', event_type TEXT DEFAULT 'game_end', summary_en TEXT DEFAULT '', "
+                "salience_score REAL DEFAULT 1.0, created_at REAL DEFAULT 0.0, "
+                "last_recalled_at REAL DEFAULT 0.0, last_recalled_game_key TEXT DEFAULT '')"
+            )
         c.execute(f"PRAGMA user_version = {int(self.SCHEMA_VERSION)};")
         self.conn.commit()
         return self.SCHEMA_VERSION
+
+    def get_relationship(self, opponent_id: str = "local_player") -> dict:
+        if not self.conn or _shiro_fp is None:
+            return {"opponent_id": "local_player", "games_played": 0, "wins": 0, "losses": 0, "draws": 0, "streak": 0, "affinity": 0.0, "respect": 25.0, "known_habits": [], "tier": "Stranger", "is_rival_dere": False, "is_grudge": False}
+        with self._lock:
+            return _shiro_fp.db_get_relationship(self.conn, opponent_id)
+
+    def apply_relationship_interaction(self, opponent_id: str, event: str) -> dict:
+        if not self.conn or _shiro_fp is None:
+            return self.get_relationship(opponent_id)
+        with self._lock:
+            return _shiro_fp.db_apply_relationship_interaction(self.conn, opponent_id, event)
+
+    def record_game_relationship(
+        self,
+        opponent_id: str = "local_player",
+        outcome: str = "draw",
+        opening_tag: str = "",
+        queen_trade_opps: int = 0,
+        queen_trade_taken: int = 0,
+        blunder_phase: str = "",
+        gambit_played: bool = False,
+        brilliant_cnt: int = 0,
+        blunder_cnt: int = 0,
+    ) -> dict:
+        if not self.conn or _shiro_fp is None:
+            return self.get_relationship(opponent_id)
+        with self._lock:
+            return _shiro_fp.db_record_game_relationship(
+                self.conn,
+                opponent_id=opponent_id,
+                outcome=outcome,
+                opening_tag=opening_tag,
+                queen_trade_opps=queen_trade_opps,
+                queen_trade_taken=queen_trade_taken,
+                blunder_phase=blunder_phase,
+                gambit_played=gambit_played,
+                brilliant_cnt=brilliant_cnt,
+                blunder_cnt=blunder_cnt,
+            )
+
+    def record_episodic_memory(
+        self,
+        opponent_id: str = "local_player",
+        event_type: str = "game_end",
+        opening_tag: str = "",
+        summary_en: str = "",
+        salience_score=None,
+        max_eval_swing: float = 0.0,
+        streak: int = 0,
+        player_won: bool = False,
+    ) -> dict:
+        if not self.conn or _shiro_fp is None:
+            return {}
+        with self._lock:
+            return _shiro_fp.db_record_episodic_memory(
+                self.conn,
+                opponent_id=opponent_id,
+                event_type=event_type,
+                opening_tag=opening_tag,
+                summary_en=summary_en,
+                salience_score=salience_score,
+                max_eval_swing=max_eval_swing,
+                streak=streak,
+                player_won=player_won,
+            )
+
+    def get_relevant_episodic_memory(
+        self,
+        opponent_id: str = "local_player",
+        opening_tag: str = "",
+        game_key: str = "",
+        exclude_ids=None,
+    ):
+        if not self.conn or _shiro_fp is None:
+            return None
+        with self._lock:
+            return _shiro_fp.db_get_relevant_episodic_memory(
+                self.conn,
+                opponent_id=opponent_id,
+                opening_tag=opening_tag,
+                game_key=game_key,
+                exclude_ids=exclude_ids,
+            )
+
+    def mark_memory_recalled(self, memory_id: int, game_key: str = "") -> None:
+        if not self.conn or _shiro_fp is None:
+            return
+        with self._lock:
+            _shiro_fp.db_mark_memory_recalled(self.conn, memory_id, game_key=game_key)
+
+    def get_bond_memory_snapshot(self, opponent_id: str = "local_player", top_k: int = 3) -> dict:
+        if not self.conn or _shiro_fp is None:
+            return {"relationship": self.get_relationship(opponent_id), "top_memories": []}
+        with self._lock:
+            return _shiro_fp.db_get_bond_memory_snapshot(self.conn, opponent_id=opponent_id, top_k=top_k)
+
+    def clear_relational_memory(self) -> None:
+        if not self.conn:
+            return
+        with self._lock:
+            if _shiro_fp is not None and hasattr(_shiro_fp, "db_clear_relational_memory"):
+                _shiro_fp.db_clear_relational_memory(self.conn)
+            else:
+                self.conn.execute("DELETE FROM player_relationships")
+                self.conn.execute("DELETE FROM episodic_memories")
+                self.conn.commit()
 
     def record_opponent_weakness(self, motif: str, opening_key: str = "", game_id: int = 0) -> None:
         if not self.conn or not motif:
@@ -1240,7 +1373,7 @@ class AdaptiveMemory:
             sz_kb = (os.path.getsize(self.db_path) / 1024.0) if os.path.exists(self.db_path) else 0.0
             mood = self.load_mood_state()
             lines = [
-                f"🧠 BỘ NHỚ TỰ HỌC v4.1 (memory.db • {sz_kb:.1f} KB)",
+                f"🧠 SHIRO BRAIN · Bond & Memory v4 (memory.db • {sz_kb:.1f} KB)",
                 f"• Số ván đã ghi nhận : {g_cnt} (tối đa 200)",
                 f"• Bẫy & Bài học nhớ  : {mk_cnt}/500 (đường cong quên Ebbinghaus)",
                 f"• Nhánh khai cuộc học: {op_cnt} (tối đa 1500)",
@@ -1282,7 +1415,7 @@ class AdaptiveMemory:
             try:
                 prof = PersonalPGNProfiler.get_profile(db_stats=self.get_personal_learning_stats())
                 lines.append("-" * 44)
-                lines.append(f"🧬 SHIRO VON MUZIO (v4.1 + Maia3-79M): {prof.name}")
+                lines.append(f"🧬 SHIRO VON MUZIO (Maia3-79M + 24N LTC/LIF + Local AI): {prof.name}")
                 lines.append(f"• Chế độ tính cách : {prof.style_mode.upper()} (độ mạnh {int(prof.style_strength * 100)}%)")
                 lines.append(f"• Nguồn học       : DB {prof.db_games} ván | PGN {prof.pgn_games} ván")
                 if prof.source_games > 0:
@@ -1305,6 +1438,25 @@ class AdaptiveMemory:
                 lines.append("• Đen  : Stafford Gambit (vs 1.e4) / Budapest Gambit (vs 1.d4)")
             except Exception:
                 pass
+            try:
+                bsnap = self.get_bond_memory_snapshot("local_player", top_k=3)
+                brel = bsnap.get("relationship") or {}
+                lines.append("-" * 44)
+                extra_b = " · Rival-Dere" if brel.get("is_rival_dere") else (" · Grudge" if brel.get("is_grudge") else "")
+                lines.append(
+                    f"💞 LONG-TERM BOND ({brel.get('opponent_id', 'local_player')}): {brel.get('tier', 'Stranger')}{extra_b} "
+                    f"({brel.get('games_played', 0)}g: {brel.get('wins', 0)}W-{brel.get('losses', 0)}L-{brel.get('draws', 0)}D)"
+                )
+                lines.append(
+                    f"• Affinity: {brel.get('affinity', 0.0):+.0f}/100 | Respect: {brel.get('respect', 25.0):.0f}/100"
+                )
+                habits = brel.get("known_habits") or []
+                if habits:
+                    lines.append("• Habits: " + " | ".join(str(h) for h in habits[:3]))
+                for m in (bsnap.get("top_memories") or [])[:3]:
+                    lines.append(f"  - [{m.get('event_type', 'mem')}] {m.get('summary_en', '')}")
+            except Exception:
+                pass
             return "\n".join(lines)
         except Exception as e:
             return f"Lỗi đọc bộ nhớ: {e}"
@@ -1325,6 +1477,11 @@ class AdaptiveMemory:
                 c.execute("DELETE FROM mood_state")
                 c.execute("DELETE FROM opponent_weakness_profile")
                 c.execute("DELETE FROM gambit_branch_stats")
+                try:
+                    c.execute("DELETE FROM player_relationships")
+                    c.execute("DELETE FROM episodic_memories")
+                except Exception:
+                    pass
                 self.conn.commit()
                 c.execute("VACUUM")
         except Exception:
@@ -1705,7 +1862,7 @@ class StockfishCore:
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             eng = chess.engine.SimpleEngine.popen_uci(sf_path, creationflags=flags, timeout=4.0)
             cpu_n = os.cpu_count() or 4
-            n_threads = min(4, max(2, (cpu_n // 2) - 1)) if cpu_n >= 6 else max(1, cpu_n // 2)
+            n_threads = min(4, max(1, min(2, cpu_n // 2)))
             for k, v in (("Threads", n_threads), ("Hash", 128), ("Move Overhead", 10), ("UCI_LimitStrength", False)):
                 if k in eng.options:
                     try:
@@ -6118,6 +6275,33 @@ class BoardVision:
         return best_r
 
 
+def _format_mode_label(ev: str) -> str:
+    """Map internal ELO_PRESETS keys to current UI display names."""
+    key = str(ev or "").strip().upper()
+    if key == "PERSONAL":
+        return "Shiro von Muzio"
+    if key == "BOT":
+        return "Engine SF19"
+    return str(ev or "")
+
+
+def _set_style_if_changed(widget, key, css: str):
+    """Avoid redundant PyQt6 setStyleSheet() calls that force QSS reparsing and repaints."""
+    if widget is None:
+        return
+    if getattr(widget, "_cached_style_key", None) != key:
+        widget._cached_style_key = key
+        widget.setStyleSheet(css)
+
+
+def _set_text_if_changed(widget, text: str):
+    """Avoid redundant setText() calls that trigger unnecessary layout/paint invalidations."""
+    if widget is None:
+        return
+    if widget.text() != text:
+        widget.setText(text)
+
+
 class LichessMiniBoardWidget(QWidget):
     """Compact live chessboard widget for the Lichess Bot Live Spectator Mirror."""
 
@@ -6130,14 +6314,34 @@ class LichessMiniBoardWidget(QWidget):
         super().__init__(parent)
         self.setFixedSize(size, size)
         self._fen: str = chess.STARTING_FEN
+        self._board_cache: chess.Board = chess.Board()
         self._last_move: str = ""
         self._flipped: bool = False
+        self._hl_squares: tuple[int, int] = (-1, -1)
 
     def set_position(self, fen: str, last_move_uci: str = "", flipped: bool = False):
-        if fen:
-            self._fen = str(fen)
-        self._last_move = str(last_move_uci or "").strip().lower()
-        self._flipped = bool(flipped)
+        new_fen = str(fen) if fen else self._fen
+        new_last = str(last_move_uci or "").strip().lower()
+        new_flip = bool(flipped)
+        if new_fen == self._fen and new_last == self._last_move and new_flip == self._flipped:
+            return
+        if new_fen != self._fen:
+            self._fen = new_fen
+            try:
+                self._board_cache = chess.Board(new_fen)
+            except Exception:
+                self._board_cache = chess.Board()
+        if new_last != self._last_move:
+            self._last_move = new_last
+            hl_from, hl_to = -1, -1
+            if len(new_last) >= 4:
+                try:
+                    hl_from = chess.parse_square(new_last[:2])
+                    hl_to = chess.parse_square(new_last[2:4])
+                except Exception:
+                    hl_from, hl_to = -1, -1
+            self._hl_squares = (hl_from, hl_to)
+        self._flipped = new_flip
         self.update()
 
     def paintEvent(self, _event):
@@ -6145,17 +6349,8 @@ class LichessMiniBoardWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = float(self.width())
         sq = w / 8.0
-        hl_from, hl_to = -1, -1
-        if len(self._last_move) >= 4:
-            try:
-                hl_from = chess.parse_square(self._last_move[:2])
-                hl_to = chess.parse_square(self._last_move[2:4])
-            except Exception:
-                hl_from, hl_to = -1, -1
-        try:
-            b = chess.Board(self._fen)
-        except Exception:
-            b = chess.Board()
+        hl_from, hl_to = self._hl_squares
+        b = self._board_cache
         fnt = QFont("Segoe UI Symbol", max(9, int(sq * 0.72)))
         p.setFont(fnt)
         for dr in range(8):
@@ -6258,7 +6453,7 @@ class LogDrawerWindow(QWidget):
             "QTabBar::tab { background: rgba(30,41,59,200); color: #94a3b8; padding: 5px 12px; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; font-weight: 700; font-size: 11px; }"
             "QTabBar::tab:selected { background: rgba(14,116,144,230); color: #f8fafc; }"
         )
-        # Tab 1: Live Diagnostics & Log
+        # Tab 0: Overlay (Live Diagnostics, ASCII Vision & Console Log)
         tab_live = QWidget()
         vl1 = QVBoxLayout(tab_live)
         vl1.setContentsMargins(6, 6, 6, 6)
@@ -6285,10 +6480,51 @@ class LogDrawerWindow(QWidget):
         )
         vl1.addWidget(self.txt_log, stretch=1)
 
-        # Tab 2: PGN & Bien ban
+        # Tab 1: Board / Spectator (Single shared board preview + Live Spectator Mirror + PGN)
         tab_pgn = QWidget()
         vl2 = QVBoxLayout(tab_pgn)
         vl2.setContentsMargins(6, 6, 6, 6)
+        vl2.setSpacing(6)
+
+        self.lichess_mirror_frame = QFrame()
+        self.lichess_mirror_frame.setVisible(True)
+        self.lichess_mirror_frame.setStyleSheet(
+            "QFrame { background-color: rgba(9, 14, 26, 240); border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; }"
+        )
+        mir_lay = QHBoxLayout(self.lichess_mirror_frame)
+        mir_lay.setContentsMargins(6, 6, 8, 6)
+        mir_lay.setSpacing(8)
+        self.lichess_mini_board = LichessMiniBoardWidget(size=104)
+        mir_lay.addWidget(self.lichess_mini_board)
+        mir_info = QVBoxLayout()
+        mir_info.setSpacing(3)
+        self.lbl_lichess_opponent = QLabel("Board / Spectator · Chờ ván Lichess")
+        self.lbl_lichess_opponent.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 800; border: none; background: transparent;")
+        clocks_row = QHBoxLayout()
+        clocks_row.setSpacing(8)
+        self.lbl_lichess_clock_w = QLabel("♔ --:--")
+        self.lbl_lichess_clock_w.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        self.lbl_lichess_clock_b = QLabel("♚ --:--")
+        self.lbl_lichess_clock_b.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        clocks_row.addWidget(self.lbl_lichess_clock_w)
+        clocks_row.addWidget(self.lbl_lichess_clock_b)
+        clocks_row.addStretch(1)
+        bub_row = QHBoxLayout()
+        bub_row.setSpacing(5)
+        self.lbl_lichess_badge = QLabel("")
+        self.lbl_lichess_badge.setStyleSheet("color: #fde68a; font-size: 11px; font-weight: 900; border: none; background: transparent;")
+        self.lbl_lichess_bubble = QLabel("Bàn cờ dùng chung: xem trước & Live Spectator khi Gate ON.")
+        self.lbl_lichess_bubble.setWordWrap(True)
+        self.lbl_lichess_bubble.setStyleSheet("color: #cbd5e1; font-size: 10px; border: none; background: transparent;")
+        bub_row.addWidget(self.lbl_lichess_badge)
+        bub_row.addWidget(self.lbl_lichess_bubble, stretch=1)
+        mir_info.addWidget(self.lbl_lichess_opponent)
+        mir_info.addLayout(clocks_row)
+        mir_info.addLayout(bub_row)
+        mir_info.addStretch(1)
+        mir_lay.addLayout(mir_info, stretch=1)
+        vl2.addWidget(self.lichess_mirror_frame)
+
         self.txt_pgn_view = QPlainTextEdit()
         self.txt_pgn_view.setReadOnly(True)
         self.txt_pgn_view.setPlaceholderText("Biên bản PGN ván đấu hiện tại sẽ tự cập nhật tại đây...")
@@ -6298,7 +6534,122 @@ class LogDrawerWindow(QWidget):
         )
         vl2.addWidget(self.txt_pgn_view, stretch=1)
 
-        # Tab 3: Bo nho tu hoc + Cau hinh Tinh cach Personal v5.0
+        # Tab 2: Gate & API (Lichess Bot Gate, Auto-Match, Challenge, Local AI Status)
+        tab_gate = QWidget()
+        vl_gate = QVBoxLayout(tab_gate)
+        vl_gate.setContentsMargins(6, 6, 6, 6)
+        vl_gate.setSpacing(6)
+
+        self._active_lichess_game_url = ""
+        lichess_row = QHBoxLayout()
+        lichess_row.setSpacing(6)
+        self.btn_lichess_gate_tab = QPushButton("♞ Lichess Bot Gate: OFF")
+        self.btn_lichess_gate_tab.setFixedHeight(25)
+        self.btn_lichess_gate_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_gate_tab.setToolTip("Chế độ BOT chính thức qua Lichess API (ND-JSON). Khi ON sẽ khóa cứng Auto-Click màn hình ở OFF.")
+        self.btn_lichess_gate_tab.clicked.connect(self.request_toggle_lichess_gate.emit)
+        self.btn_open_lichess = QPushButton("🌐 Mở xem trên Lichess")
+        self.btn_open_lichess.setFixedHeight(25)
+        self.btn_open_lichess.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_lichess.setEnabled(False)
+        self.btn_open_lichess.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 58, 138, 210); border: 1px solid rgba(96, 165, 250, 0.55); "
+            "border-radius: 7px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #dbeafe; } "
+            "QPushButton:disabled { background-color: rgba(15, 23, 42, 160); border-color: rgba(100, 116, 139, 0.3); color: #64748b; }"
+        )
+        self.btn_open_lichess.clicked.connect(self._open_active_lichess_game)
+        self.lbl_lichess_status = QLabel("OFF · Auto-Click độc lập")
+        self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
+        lichess_row.addWidget(self.btn_lichess_gate_tab)
+        lichess_row.addWidget(self.btn_open_lichess)
+        lichess_row.addWidget(self.lbl_lichess_status, stretch=1)
+        vl_gate.addLayout(lichess_row)
+
+        mm_row = QHBoxLayout()
+        mm_row.setSpacing(5)
+        self.btn_lichess_auto_match = QPushButton("🎯 Auto-Match: OFF")
+        self.btn_lichess_auto_match.setFixedHeight(24)
+        self.btn_lichess_auto_match.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_auto_match.setToolTip("Tự động thách đấu các tài khoản BOT online (có cooldown lịch sự, không spam người thật).")
+        self.btn_lichess_auto_match.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 41, 59, 210); border: 1px solid rgba(148, 163, 184, 0.35); "
+            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #cbd5e1; }"
+        )
+        self.btn_lichess_auto_match.clicked.connect(self.request_toggle_lichess_matchmaking.emit)
+        self.cmb_lichess_tc = QComboBox()
+        self.cmb_lichess_tc.addItems(["3+2", "5+3"])
+        self.cmb_lichess_tc.setFixedSize(56, 24)
+        self.cmb_lichess_tc.setStyleSheet(
+            "QComboBox { background-color: rgba(15, 23, 42, 230); border: 1px solid rgba(100, 116, 139, 0.45); "
+            "border-radius: 6px; padding: 1px 4px; color: #e2e8f0; font-size: 9.5px; font-weight: 700; }"
+        )
+        self.cmb_lichess_tc.currentTextChanged.connect(self.request_select_lichess_tc.emit)
+        self.txt_lichess_target = QLineEdit()
+        self.txt_lichess_target.setFixedHeight(24)
+        self.txt_lichess_target.setPlaceholderText("username...")
+        self.txt_lichess_target.setStyleSheet(
+            "QLineEdit { background-color: rgba(15, 23, 42, 235); border: 1px solid rgba(100, 116, 139, 0.45); "
+            "border-radius: 6px; padding: 0px 6px; color: #f8fafc; font-size: 10px; }"
+        )
+        self.btn_lichess_challenge = QPushButton("⚔️ Thách đấu")
+        self.btn_lichess_challenge.setFixedHeight(24)
+        self.btn_lichess_challenge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lichess_challenge.setStyleSheet(
+            "QPushButton { background-color: rgba(120, 53, 15, 220); border: 1px solid rgba(251, 191, 36, 0.55); "
+            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #fef3c7; }"
+        )
+        self.btn_lichess_challenge.clicked.connect(
+            lambda: self.request_challenge_lichess_user.emit(self.txt_lichess_target.text().strip())
+        )
+        mm_row.addWidget(self.btn_lichess_auto_match)
+        mm_row.addWidget(self.cmb_lichess_tc)
+        mm_row.addWidget(self.txt_lichess_target, stretch=1)
+        mm_row.addWidget(self.btn_lichess_challenge)
+        vl_gate.addLayout(mm_row)
+
+        api_row = QHBoxLayout()
+        api_row.setSpacing(6)
+        self.lbl_shiro_state = QLabel("🖥 Sẵn sàng")
+        self.lbl_shiro_state.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 220); border: 1px solid rgba(103, 232, 249, 0.35); "
+            "border-radius: 8px; padding: 3px 8px; color: #a5f3fc; font-size: 10px; font-weight: 700;"
+        )
+        self.btn_ai_chat_tab = QPushButton("🖥 AI: ON")
+        self.btn_ai_chat_tab.setFixedHeight(25)
+        self.btn_ai_chat_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ai_chat_tab.setToolTip("Bật/Tắt chat Shiro AI local (Ollama; tự fallback Offline nếu server tắt)")
+        self.btn_ai_chat_tab.clicked.connect(self.request_toggle_ai_chat.emit)
+        self.btn_chat_lang_tab = QPushButton("🌐 EN")
+        self.btn_chat_lang_tab.setFixedHeight(25)
+        self.btn_chat_lang_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_chat_lang_tab.setToolTip("Switch Shiro chat language: EN (default VTuber) / VI (backup)")
+        self.btn_chat_lang_tab.clicked.connect(self.request_toggle_chat_lang.emit)
+        api_row.addWidget(self.lbl_shiro_state, stretch=1)
+        api_row.addWidget(self.btn_ai_chat_tab)
+        api_row.addWidget(self.btn_chat_lang_tab)
+        vl_gate.addLayout(api_row)
+
+        self.lbl_local_ai_status = QLabel("🤖 Local AI (Ollama): ◌ Đang kiểm tra...")
+        self.lbl_local_ai_status.setWordWrap(True)
+        self.lbl_local_ai_status.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 215); border: 1px solid rgba(148, 163, 184, 0.3); "
+            "border-radius: 8px; padding: 7px 9px; color: #cbd5e1; font-family: 'Consolas'; font-size: 10px;"
+        )
+        vl_gate.addWidget(self.lbl_local_ai_status)
+
+        lbl_gate_note = QLabel(
+            "• Lichess Bot Gate ON sẽ khóa cứng Auto-Click ở OFF để an toàn; xem trực tiếp tại [Board / Spectator].\n"
+            "• Local AI (Ollama) tự khởi động ngầm cùng app và tự tắt khi thoát (nếu không được mở sẵn bên ngoài)."
+        )
+        lbl_gate_note.setWordWrap(True)
+        lbl_gate_note.setStyleSheet(
+            "background-color: rgba(15, 23, 42, 175); border: 1px solid rgba(56, 189, 248, 0.18); "
+            "border-radius: 8px; padding: 8px; color: #94a3b8; font-size: 10px;"
+        )
+        vl_gate.addWidget(lbl_gate_note)
+        vl_gate.addStretch(1)
+
+        # Tab 3: Shiro Brain (Soul Mood + 24N LTC/LIF + Ebbinghaus Memory + Shiro Chat)
         tab_mem = QWidget()
         vl3 = QVBoxLayout(tab_mem)
         vl3.setContentsMargins(6, 6, 6, 6)
@@ -6397,6 +6748,16 @@ class LogDrawerWindow(QWidget):
         self.pb_mood_fatigue = _make_mood_bar("🥺 Mệt mỏi", "#f59e0b")
         vl3.addLayout(mood_box)
 
+        # [BOND v4] Tom tat Quan he dai han (Affinity / Respect / Tier / Habits)
+        self.lbl_bond_summary = QLabel("💞 Bond: Stranger · Aff +0 · Res 25")
+        self.lbl_bond_summary.setWordWrap(True)
+        self.lbl_bond_summary.setStyleSheet(
+            "color: #fbcfe8; font-size: 10px; font-weight: 700; "
+            "background: rgba(30, 18, 34, 210); border: 1px solid rgba(244, 114, 182, 0.30); "
+            "border-radius: 6px; padding: 4px 7px;"
+        )
+        vl3.addWidget(self.lbl_bond_summary)
+
         # [NEURAL v4.4] Vi mach Than kinh Lai 24 No-ron (8 Sensory -> 12 LTC Liquid -> 4 LIF Spiking)
         neural_frame = QFrame()
         neural_frame.setStyleSheet(
@@ -6473,12 +6834,7 @@ class LogDrawerWindow(QWidget):
         )
         vl3.addWidget(self.txt_memory_view, stretch=1)
 
-        # Tab 4: O Chat rieng danh cho Kurogane Shiro (Talk-Then-Move + Streaming Bubbles)
-        tab_shiro = QWidget()
-        vl4 = QVBoxLayout(tab_shiro)
-        vl4.setContentsMargins(6, 6, 6, 6)
-        vl4.setSpacing(6)
-
+        # Compact Shiro Chat header & stream tucked neatly inside Shiro Brain (Tab 3)
         shiro_hdr = QHBoxLayout()
         shiro_hdr.setSpacing(5)
         self.lbl_shiro_mood = QLabel("🌸 Ngọt ngào rình mồi")
@@ -6491,21 +6847,6 @@ class LogDrawerWindow(QWidget):
             "background-color: rgba(31, 26, 18, 225); border: 1px solid rgba(245, 158, 11, 0.5); "
             "border-radius: 6px; padding: 2px 6px; color: #fde68a; font-size: 9px; font-weight: 800;"
         )
-        self.lbl_shiro_state = QLabel("☁️ Sẵn sàng")
-        self.lbl_shiro_state.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 220); border: 1px solid rgba(103, 232, 249, 0.35); "
-            "border-radius: 8px; padding: 3px 8px; color: #a5f3fc; font-size: 10px; font-weight: 700;"
-        )
-        self.btn_ai_chat_tab = QPushButton("☁️ AI: ON")
-        self.btn_ai_chat_tab.setFixedHeight(25)
-        self.btn_ai_chat_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_ai_chat_tab.setToolTip("Bật/Tắt chế độ trò chuyện trực tuyến (tự chuyển Offline nếu mất mạng)")
-        self.btn_ai_chat_tab.clicked.connect(self.request_toggle_ai_chat.emit)
-        self.btn_chat_lang_tab = QPushButton("🌐 EN")
-        self.btn_chat_lang_tab.setFixedHeight(25)
-        self.btn_chat_lang_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_chat_lang_tab.setToolTip("Switch Shiro chat language: EN (default VTuber) / VI (backup)")
-        self.btn_chat_lang_tab.clicked.connect(self.request_toggle_chat_lang.emit)
         btn_clr_chat = QPushButton("🗑")
         btn_clr_chat.setFixedSize(28, 25)
         btn_clr_chat.setToolTip("Xóa lịch sử chat Shiro")
@@ -6514,130 +6855,18 @@ class LogDrawerWindow(QWidget):
         shiro_hdr.addWidget(self.lbl_shiro_mood)
         shiro_hdr.addWidget(self.lbl_shiro_facet)
         shiro_hdr.addStretch(1)
-        shiro_hdr.addWidget(self.lbl_shiro_state)
-        shiro_hdr.addWidget(self.btn_ai_chat_tab)
-        shiro_hdr.addWidget(self.btn_chat_lang_tab)
         shiro_hdr.addWidget(btn_clr_chat)
-        vl4.addLayout(shiro_hdr)
-
-        # Official Lichess Bot Gate + Live Spectator Mirror Control Bar
-        self._active_lichess_game_url = ""
-        lichess_row = QHBoxLayout()
-        lichess_row.setSpacing(6)
-        self.btn_lichess_gate_tab = QPushButton("♞ Lichess Bot Gate: OFF")
-        self.btn_lichess_gate_tab.setFixedHeight(23)
-        self.btn_lichess_gate_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_lichess_gate_tab.setToolTip("Chế độ BOT chính thức qua Lichess API (ND-JSON). Khi ON sẽ khóa cứng Auto-Click màn hình ở OFF.")
-        self.btn_lichess_gate_tab.clicked.connect(self.request_toggle_lichess_gate.emit)
-        self.btn_open_lichess = QPushButton("🌐 Mở xem trên Lichess")
-        self.btn_open_lichess.setFixedHeight(23)
-        self.btn_open_lichess.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_lichess.setEnabled(False)
-        self.btn_open_lichess.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 58, 138, 210); border: 1px solid rgba(96, 165, 250, 0.55); "
-            "border-radius: 7px; padding: 2px 8px; font-size: 10px; font-weight: 700; color: #dbeafe; } "
-            "QPushButton:disabled { background-color: rgba(15, 23, 42, 160); border-color: rgba(100, 116, 139, 0.3); color: #64748b; }"
-        )
-        self.btn_open_lichess.clicked.connect(self._open_active_lichess_game)
-        self.lbl_lichess_status = QLabel("OFF · Auto-Click độc lập")
-        self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
-        lichess_row.addWidget(self.btn_lichess_gate_tab)
-        lichess_row.addWidget(self.btn_open_lichess)
-        lichess_row.addWidget(self.lbl_lichess_status, stretch=1)
-        vl4.addLayout(lichess_row)
-
-        # Auto-Matchmaking (BOT-only polite) + Manual Username Challenge row
-        mm_row = QHBoxLayout()
-        mm_row.setSpacing(5)
-        self.btn_lichess_auto_match = QPushButton("🎯 Auto-Match: OFF")
-        self.btn_lichess_auto_match.setFixedHeight(22)
-        self.btn_lichess_auto_match.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_lichess_auto_match.setToolTip("Tự động thách đấu các tài khoản BOT online (có cooldown lịch sự, không spam người thật).")
-        self.btn_lichess_auto_match.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 41, 59, 210); border: 1px solid rgba(148, 163, 184, 0.35); "
-            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #cbd5e1; }"
-        )
-        self.btn_lichess_auto_match.clicked.connect(self.request_toggle_lichess_matchmaking.emit)
-        self.cmb_lichess_tc = QComboBox()
-        self.cmb_lichess_tc.addItems(["3+2", "5+3"])
-        self.cmb_lichess_tc.setFixedSize(56, 22)
-        self.cmb_lichess_tc.setStyleSheet(
-            "QComboBox { background-color: rgba(15, 23, 42, 230); border: 1px solid rgba(100, 116, 139, 0.45); "
-            "border-radius: 6px; padding: 1px 4px; color: #e2e8f0; font-size: 9.5px; font-weight: 700; }"
-        )
-        self.cmb_lichess_tc.currentTextChanged.connect(self.request_select_lichess_tc.emit)
-        self.txt_lichess_target = QLineEdit()
-        self.txt_lichess_target.setFixedHeight(22)
-        self.txt_lichess_target.setPlaceholderText("username...")
-        self.txt_lichess_target.setStyleSheet(
-            "QLineEdit { background-color: rgba(15, 23, 42, 235); border: 1px solid rgba(100, 116, 139, 0.45); "
-            "border-radius: 6px; padding: 0px 6px; color: #f8fafc; font-size: 10px; }"
-        )
-        self.btn_lichess_challenge = QPushButton("⚔️ Thách đấu")
-        self.btn_lichess_challenge.setFixedHeight(22)
-        self.btn_lichess_challenge.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_lichess_challenge.setStyleSheet(
-            "QPushButton { background-color: rgba(120, 53, 15, 220); border: 1px solid rgba(251, 191, 36, 0.55); "
-            "border-radius: 6px; padding: 1px 7px; font-size: 9.5px; font-weight: 700; color: #fef3c7; }"
-        )
-        self.btn_lichess_challenge.clicked.connect(
-            lambda: self.request_challenge_lichess_user.emit(self.txt_lichess_target.text().strip())
-        )
-        mm_row.addWidget(self.btn_lichess_auto_match)
-        mm_row.addWidget(self.cmb_lichess_tc)
-        mm_row.addWidget(self.txt_lichess_target, stretch=1)
-        mm_row.addWidget(self.btn_lichess_challenge)
-        vl4.addLayout(mm_row)
-
-        # Compact Live Spectator Mirror Card (visible during active Lichess games)
-        self.lichess_mirror_frame = QFrame()
-        self.lichess_mirror_frame.setVisible(False)
-        self.lichess_mirror_frame.setStyleSheet(
-            "QFrame { background-color: rgba(9, 14, 26, 240); border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; }"
-        )
-        mir_lay = QHBoxLayout(self.lichess_mirror_frame)
-        mir_lay.setContentsMargins(6, 6, 8, 6)
-        mir_lay.setSpacing(8)
-        self.lichess_mini_board = LichessMiniBoardWidget(size=104)
-        mir_lay.addWidget(self.lichess_mini_board)
-        mir_info = QVBoxLayout()
-        mir_info.setSpacing(3)
-        self.lbl_lichess_opponent = QLabel("Opponent: —")
-        self.lbl_lichess_opponent.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 800; border: none; background: transparent;")
-        clocks_row = QHBoxLayout()
-        clocks_row.setSpacing(8)
-        self.lbl_lichess_clock_w = QLabel("♔ --:--")
-        self.lbl_lichess_clock_w.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
-        self.lbl_lichess_clock_b = QLabel("♚ --:--")
-        self.lbl_lichess_clock_b.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
-        clocks_row.addWidget(self.lbl_lichess_clock_w)
-        clocks_row.addWidget(self.lbl_lichess_clock_b)
-        clocks_row.addStretch(1)
-        bub_row = QHBoxLayout()
-        bub_row.setSpacing(5)
-        self.lbl_lichess_badge = QLabel("")
-        self.lbl_lichess_badge.setStyleSheet("color: #fde68a; font-size: 11px; font-weight: 900; border: none; background: transparent;")
-        self.lbl_lichess_bubble = QLabel("Waiting for game stream...")
-        self.lbl_lichess_bubble.setWordWrap(True)
-        self.lbl_lichess_bubble.setStyleSheet("color: #cbd5e1; font-size: 10px; border: none; background: transparent;")
-        bub_row.addWidget(self.lbl_lichess_badge)
-        bub_row.addWidget(self.lbl_lichess_bubble, stretch=1)
-        mir_info.addWidget(self.lbl_lichess_opponent)
-        mir_info.addLayout(clocks_row)
-        mir_info.addLayout(bub_row)
-        mir_info.addStretch(1)
-        mir_lay.addLayout(mir_info, stretch=1)
-        vl4.addWidget(self.lichess_mirror_frame)
+        vl3.addLayout(shiro_hdr)
 
         self.txt_shiro_log = QTextBrowser()
         self.txt_shiro_log.setOpenExternalLinks(False)
+        self.txt_shiro_log.setMinimumHeight(110)
         self.txt_shiro_log.setStyleSheet(
             "QTextBrowser { background-color: rgba(7, 10, 18, 248); color: #f1f5f9; "
             "border: 1px solid rgba(244, 114, 182, 0.25); border-radius: 10px; padding: 6px; font-family: 'Segoe UI'; font-size: 12px; }"
         )
-        vl4.addWidget(self.txt_shiro_log, stretch=1)
+        vl3.addWidget(self.txt_shiro_log, stretch=1)
 
-        # 3 Nut Tuong Tac Nhanh (Soul) nam ngay trong khung chat rieng cua Shiro
         shiro_react = QHBoxLayout()
         shiro_react.setContentsMargins(0, 0, 0, 0)
         shiro_react.setSpacing(5)
@@ -6670,12 +6899,12 @@ class LogDrawerWindow(QWidget):
         shiro_react.addWidget(self.btn_react_pat, stretch=1)
         shiro_react.addWidget(self.btn_react_tease, stretch=1)
         shiro_react.addWidget(self.btn_react_draw, stretch=1)
-        vl4.addLayout(shiro_react)
+        vl3.addLayout(shiro_react)
 
         shiro_comp = QHBoxLayout()
         shiro_comp.setSpacing(5)
         self.txt_shiro_chat = QLineEdit()
-        self.txt_shiro_chat.setFixedHeight(32)
+        self.txt_shiro_chat.setFixedHeight(30)
         self.txt_shiro_chat.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.txt_shiro_chat.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         self.txt_shiro_chat.setPlaceholderText("Nhắn cho Shiro... (Enter gửi · Talk-Then-Move)")
@@ -6687,7 +6916,7 @@ class LogDrawerWindow(QWidget):
         self.txt_shiro_chat.returnPressed.connect(self._emit_user_chat)
         self.txt_shiro_chat.installEventFilter(self)
         self.btn_shiro_send = QPushButton("Gửi ➤")
-        self.btn_shiro_send.setFixedHeight(32)
+        self.btn_shiro_send.setFixedHeight(30)
         self.btn_shiro_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_shiro_send.setStyleSheet(
             "QPushButton { background-color: #be185d; border: 1px solid #f472b6; border-radius: 9px; "
@@ -6697,13 +6926,13 @@ class LogDrawerWindow(QWidget):
         self.btn_shiro_send.clicked.connect(self._emit_user_chat)
         shiro_comp.addWidget(self.txt_shiro_chat, stretch=1)
         shiro_comp.addWidget(self.btn_shiro_send)
-        vl4.addLayout(shiro_comp)
+        vl3.addLayout(shiro_comp)
 
-        self.tabs.addTab(tab_live, "⚡ Live")
-        self.tabs.addTab(tab_pgn, "📜 PGN")
-        self.tabs.addTab(tab_mem, "🧠 Tự học")
-        self.tabs.addTab(tab_shiro, "💬 Shiro")
-        self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 2 else None)
+        self.tabs.addTab(tab_live, "🪟 Overlay")
+        self.tabs.addTab(tab_pgn, "♟ Board / Spectator")
+        self.tabs.addTab(tab_gate, "🌐 Gate & API")
+        self.tabs.addTab(tab_mem, "🧠 Shiro Brain")
+        self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 3 else None)
         vbox.addWidget(self.tabs, stretch=1)
         self._on_personal_profile_updated = None
         self._on_reset_neural_core = None
@@ -6750,45 +6979,101 @@ class LogDrawerWindow(QWidget):
         if hasattr(self, "txt_shiro_chat"):
             QTimer.singleShot(25, lambda: self.txt_shiro_chat.setFocus(Qt.FocusReason.ActiveWindowFocusReason))
 
+    def open_gate_tab(self):
+        self.container.setVisible(True)
+        set_window_click_through(self, False)
+        self.tabs.setCurrentIndex(2)
+        self.raise_()
+        self.activateWindow()
+
     def set_ai_chat_enabled(self, enabled: bool):
         if not hasattr(self, "btn_ai_chat_tab"):
             return
         ai_on = bool(enabled)
-        self.btn_ai_chat_tab.setText("☁️ AI: ON" if ai_on else "☁️ AI: OFF")
-        self.btn_ai_chat_tab.setStyleSheet(
+        _set_text_if_changed(self.btn_ai_chat_tab, "🖥 AI: ON" if ai_on else "🖥 AI: OFF")
+        _set_style_if_changed(
+            self.btn_ai_chat_tab,
+            ai_on,
             "QPushButton { background-color: rgba(14, 116, 144, 225); border: 1px solid #67e8f9; "
             "border-radius: 8px; padding: 2px 9px; font-size: 10px; font-weight: 800; color: #ecfeff; }"
             if ai_on
             else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                 "border-radius: 8px; padding: 2px 9px; font-size: 10px; font-weight: 700; color: #94a3b8; }"
+                 "border-radius: 8px; padding: 2px 9px; font-size: 10px; font-weight: 700; color: #94a3b8; }",
         )
         if not ai_on:
             self.set_shiro_status("💤 Offline", "muted")
         else:
-            self.set_shiro_status("☁️ Sẵn sàng", "idle")
+            self.set_shiro_status("🖥 Sẵn sàng", "idle")
+
+    def set_local_ai_status(self, info: dict):
+        if not hasattr(self, "lbl_local_ai_status") or not isinstance(info, dict):
+            return
+        state = str(info.get("state") or "offline").lower()
+        provider = str(info.get("provider") or "local").lower()
+        model = str(info.get("model") or "qwen3.5:4b")
+        url = str(info.get("url") or "http://127.0.0.1:11434")
+        latency = info.get("latency_ms")
+        managed = bool(info.get("managed", False))
+        reason = str(info.get("reason") or "").strip()
+        life_txt = "Tự bật/tắt cùng app" if managed else "Chạy ngoài (giữ khi thoát)"
+        if provider == "offline":
+            txt = "🤖 Local AI: 💤 TẮT (mode=offline · dùng thoại Offline nội bộ)"
+            style = "background-color: rgba(30, 41, 59, 200); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px; padding: 7px 9px; color: #94a3b8; font-family: 'Consolas'; font-size: 10px;"
+            key = "off_mode"
+        elif state == "online":
+            lat_txt = f"{float(latency):.1f}ms" if isinstance(latency, (int, float)) else "--"
+            txt = (
+                f"🤖 Local AI (Ollama): ● ONLINE · {lat_txt}\n"
+                f"   Model: {model} | {url}\n"
+                f"   Vòng đời: {life_txt}"
+            )
+            style = "background-color: rgba(6, 78, 59, 170); border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 8px; padding: 7px 9px; color: #d1fae5; font-family: 'Consolas'; font-size: 10px;"
+            key = "online"
+        elif state == "starting":
+            txt = (
+                f"🤖 Local AI (Ollama): ◌ Đang khởi động...\n"
+                f"   Model: {model} | {url}"
+            )
+            style = "background-color: rgba(120, 53, 15, 180); border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 8px; padding: 7px 9px; color: #fef3c7; font-family: 'Consolas'; font-size: 10px;"
+            key = "starting"
+        else:
+            rsn_s = f" ({reason})" if reason else ""
+            txt = (
+                f"🤖 Local AI (Ollama): ○ OFFLINE{rsn_s}\n"
+                f"   Model: {model} | {url}\n"
+                f"   Đang dùng fallback thoại Offline"
+            )
+            style = "background-color: rgba(69, 10, 10, 170); border: 1px solid rgba(248, 113, 113, 0.45); border-radius: 8px; padding: 7px 9px; color: #fecaca; font-family: 'Consolas'; font-size: 10px;"
+            key = "offline"
+        _set_text_if_changed(self.lbl_local_ai_status, txt)
+        _set_style_if_changed(self.lbl_local_ai_status, key, style)
 
     def set_chat_language(self, lang: str):
         if not hasattr(self, "btn_chat_lang_tab"):
             return
         is_en = str(lang or "en").strip().lower() != "vi"
-        self.btn_chat_lang_tab.setText("🌐 EN" if is_en else "🌐 VI")
-        self.btn_chat_lang_tab.setStyleSheet(
+        _set_text_if_changed(self.btn_chat_lang_tab, "🌐 EN" if is_en else "🌐 VI")
+        _set_style_if_changed(
+            self.btn_chat_lang_tab,
+            is_en,
             "QPushButton { background-color: rgba(131, 24, 67, 215); border: 1px solid #f472b6; "
             "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; }"
             if is_en
             else "QPushButton { background-color: rgba(120, 53, 15, 215); border: 1px solid #fbbf24; "
-                 "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 800; color: #fef3c7; }"
+                 "border-radius: 8px; padding: 2px 8px; font-size: 10px; font-weight: 800; color: #fef3c7; }",
         )
         if hasattr(self, "txt_shiro_chat"):
-            self.txt_shiro_chat.setPlaceholderText(
+            ph = (
                 "Message Shiro... (Enter to send · English VTuber)"
                 if is_en
                 else "Nhắn cho Shiro... (Enter gửi · Talk-Then-Move)"
             )
+            if self.txt_shiro_chat.placeholderText() != ph:
+                self.txt_shiro_chat.setPlaceholderText(ph)
 
     def set_shiro_mood(self, mood_label: str):
         if hasattr(self, "lbl_shiro_mood") and str(mood_label or "").strip():
-            self.lbl_shiro_mood.setText(str(mood_label).strip())
+            _set_text_if_changed(self.lbl_shiro_mood, str(mood_label).strip())
 
     def set_shiro_facet(self, badge_label: str, facet_name: str = "TRICKSTER"):
         if not hasattr(self, "lbl_shiro_facet"):
@@ -6801,10 +7086,12 @@ class LogDrawerWindow(QWidget):
             "TRICKSTER": ("rgba(31, 26, 18, 225)", "rgba(245, 158, 11, 0.5)", "#fde68a"),
         }
         bg, bd, fg = colors.get(fn, colors["TRICKSTER"])
-        self.lbl_shiro_facet.setText(str(badge_label or fn).strip())
-        self.lbl_shiro_facet.setStyleSheet(
+        _set_text_if_changed(self.lbl_shiro_facet, str(badge_label or fn).strip())
+        _set_style_if_changed(
+            self.lbl_shiro_facet,
+            fn,
             f"background-color: {bg}; border: 1px solid {bd}; "
-            f"border-radius: 6px; padding: 2px 6px; color: {fg}; font-size: 9px; font-weight: 800;"
+            f"border-radius: 6px; padding: 2px 6px; color: {fg}; font-size: 9px; font-weight: 800;",
         )
 
     def _open_active_lichess_game(self):
@@ -6819,13 +7106,15 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "btn_lichess_gate_tab"):
             return
         on = bool(enabled)
-        self.btn_lichess_gate_tab.setText("♞ Lichess Bot Gate: ON" if on else "♞ Lichess Bot Gate: OFF")
-        self.btn_lichess_gate_tab.setStyleSheet(
+        _set_text_if_changed(self.btn_lichess_gate_tab, "♞ Lichess Bot Gate: ON" if on else "♞ Lichess Bot Gate: OFF")
+        _set_style_if_changed(
+            self.btn_lichess_gate_tab,
+            on,
             "QPushButton { background-color: rgba(6, 78, 59, 230); border: 1px solid #34d399; "
             "border-radius: 7px; padding: 2px 9px; font-size: 10px; font-weight: 800; color: #d1fae5; }"
             if on
             else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                 "border-radius: 7px; padding: 2px 9px; font-size: 10px; font-weight: 700; color: #94a3b8; }"
+                 "border-radius: 7px; padding: 2px 9px; font-size: 10px; font-weight: 700; color: #94a3b8; }",
         )
         if game_url:
             self._active_lichess_game_url = str(game_url)
@@ -6836,13 +7125,24 @@ class LogDrawerWindow(QWidget):
         if hasattr(self, "lbl_lichess_status"):
             if on:
                 opp_txt = f" · vs @{opponent_name}" if opponent_name else ""
-                self.lbl_lichess_status.setText(f"{status_text or 'Connected'}{opp_txt} · Auto-Click LOCKED")
-                self.lbl_lichess_status.setStyleSheet("color: #6ee7b7; font-size: 10px; font-weight: 700;")
+                base_txt = status_text or "Connected"
+                is_limit = "100 ván" in base_txt or "bot.vsBot.day" in base_txt
+                if base_txt.startswith("[Auto-Match]") or is_limit:
+                    _set_text_if_changed(self.lbl_lichess_status, f"{base_txt}{opp_txt}")
+                else:
+                    _set_text_if_changed(self.lbl_lichess_status, f"{base_txt}{opp_txt} · Auto-Click LOCKED")
+                if is_limit:
+                    _set_style_if_changed(self.lbl_lichess_status, "limit", "color: #fbbf24; font-size: 10px; font-weight: 800;")
+                else:
+                    _set_style_if_changed(self.lbl_lichess_status, "on", "color: #6ee7b7; font-size: 10px; font-weight: 700;")
             else:
-                self.lbl_lichess_status.setText(status_text or "OFF · Auto-Click độc lập")
-                self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
+                _set_text_if_changed(self.lbl_lichess_status, status_text or "OFF · Auto-Click độc lập")
+                _set_style_if_changed(self.lbl_lichess_status, "off", "color: #94a3b8; font-size: 10px; font-weight: 600;")
         if hasattr(self, "lichess_mirror_frame") and not on:
-            self.lichess_mirror_frame.setVisible(False)
+            if not self.lichess_mirror_frame.isVisible():
+                self.lichess_mirror_frame.setVisible(True)
+            if hasattr(self, "lbl_lichess_opponent"):
+                _set_text_if_changed(self.lbl_lichess_opponent, "Board / Spectator · Gate OFF")
 
     def update_lichess_spectator(self, snap: dict):
         """Sync live Lichess game board, clocks, opponent chat, bubble, badge, facet & 24N readout."""
@@ -6853,17 +7153,19 @@ class LogDrawerWindow(QWidget):
         if url:
             self._active_lichess_game_url = url
         if hasattr(self, "btn_open_lichess"):
-            self.btn_open_lichess.setEnabled(bool(self._active_lichess_game_url))
-        if hasattr(self, "lichess_mirror_frame"):
-            self.lichess_mirror_frame.setVisible(bool(gid))
+            want_en = bool(self._active_lichess_game_url)
+            if self.btn_open_lichess.isEnabled() != want_en:
+                self.btn_open_lichess.setEnabled(want_en)
+        if hasattr(self, "lichess_mirror_frame") and not self.lichess_mirror_frame.isVisible():
+            self.lichess_mirror_frame.setVisible(True)
         opp = str(snap.get("opponent_username") or "").strip()
         if hasattr(self, "lbl_lichess_opponent") and opp:
             side_txt = "Shiro White" if snap.get("bot_is_white", True) else "Shiro Black"
-            self.lbl_lichess_opponent.setText(f"vs @{opp} · {side_txt}")
+            _set_text_if_changed(self.lbl_lichess_opponent, f"vs @{opp} · {side_txt}")
         if hasattr(self, "lbl_lichess_clock_w") and snap.get("wtime_text"):
-            self.lbl_lichess_clock_w.setText(f"♔ {snap['wtime_text']}")
+            _set_text_if_changed(self.lbl_lichess_clock_w, f"♔ {snap['wtime_text']}")
         if hasattr(self, "lbl_lichess_clock_b") and snap.get("btime_text"):
-            self.lbl_lichess_clock_b.setText(f"♚ {snap['btime_text']}")
+            _set_text_if_changed(self.lbl_lichess_clock_b, f"♚ {snap['btime_text']}")
         if hasattr(self, "lichess_mini_board") and snap.get("fen"):
             self.lichess_mini_board.set_position(
                 str(snap["fen"]),
@@ -6871,9 +7173,9 @@ class LogDrawerWindow(QWidget):
                 flipped=(not bool(snap.get("bot_is_white", True))),
             )
         if hasattr(self, "lbl_lichess_badge"):
-            self.lbl_lichess_badge.setText(str(snap.get("move_badge") or ""))
+            _set_text_if_changed(self.lbl_lichess_badge, str(snap.get("move_badge") or ""))
         if hasattr(self, "lbl_lichess_bubble") and snap.get("bubble_text"):
-            self.lbl_lichess_bubble.setText(str(snap["bubble_text"]))
+            _set_text_if_changed(self.lbl_lichess_bubble, str(snap["bubble_text"]))
         if snap.get("facet"):
             self.set_shiro_facet(str(snap["facet"]), str(snap["facet"]))
         ce = snap.get("chat_entry")
@@ -6883,10 +7185,13 @@ class LogDrawerWindow(QWidget):
             meta = f"[Opponent @{sender}]" if role == "user" else "[Shiro · Lichess]"
             self.add_shiro_message(role, str(ce["text"]), meta)
         if snap.get("neural_readout") and hasattr(self, "_refresh_personal_profile_ui"):
-            try:
-                self._refresh_personal_profile_ui()
-            except Exception:
-                pass
+            _now_m = time.monotonic()
+            if _now_m - getattr(self, "_last_neural_ui_refresh_ts", 0.0) >= 0.8:
+                self._last_neural_ui_refresh_ts = _now_m
+                try:
+                    self._refresh_personal_profile_ui()
+                except Exception:
+                    pass
 
     def set_shiro_status(self, label: str, tone: str = "idle"):
         if not hasattr(self, "lbl_shiro_state"):
@@ -6899,21 +7204,22 @@ class LogDrawerWindow(QWidget):
             "muted": "background-color: rgba(30,41,59,210); border: 1px solid rgba(148,163,184,0.3); color: #94a3b8;",
         }
         st = styles.get(tone, styles["idle"])
-        self.lbl_shiro_state.setText(str(label or ""))
-        self.lbl_shiro_state.setStyleSheet(f"{st} border-radius: 8px; padding: 3px 8px; font-size: 10px; font-weight: 700;")
+        _set_text_if_changed(self.lbl_shiro_state, str(label or ""))
+        _set_style_if_changed(self.lbl_shiro_state, tone, f"{st} border-radius: 8px; padding: 3px 8px; font-size: 10px; font-weight: 700;")
 
     def add_shiro_message(self, role: str, text: str, meta: str = "", msg_id: str = ""):
         txt = str(text or "").strip()
         if not txt:
             return
         ts = datetime.now().strftime("%H:%M")
-        entry = {"role": role, "text": txt, "meta": str(meta or "").strip(), "ts": ts, "id": msg_id}
+        meta_s = str(meta or "").strip()
+        entry = {"role": role, "text": txt, "meta": meta_s, "ts": ts, "id": msg_id}
         if msg_id and msg_id in self._shiro_msg_index:
             idx = self._shiro_msg_index[msg_id]
             if 0 <= idx < len(self._shiro_messages):
                 self._shiro_messages[idx]["text"] = txt
-                if meta:
-                    self._shiro_messages[idx]["meta"] = str(meta).strip()
+                if meta_s:
+                    self._shiro_messages[idx]["meta"] = meta_s
         else:
             if msg_id:
                 self._shiro_msg_index[msg_id] = len(self._shiro_messages)
@@ -6923,7 +7229,21 @@ class LogDrawerWindow(QWidget):
                 self._shiro_msg_index = {
                     m["id"]: i for i, m in enumerate(self._shiro_messages) if m.get("id")
                 }
-        self._render_shiro_chat()
+        # Coalesce rapid SSE streaming deltas to ~20 FPS to avoid rebuilding full HTML on every token
+        if msg_id and meta_s == "đang gõ...":
+            t = getattr(self, "_shiro_render_timer", None)
+            if t is None:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.timeout.connect(self._render_shiro_chat)
+                self._shiro_render_timer = t
+            if not t.isActive():
+                t.start(50)
+        else:
+            t = getattr(self, "_shiro_render_timer", None)
+            if t is not None and t.isActive():
+                t.stop()
+            self._render_shiro_chat()
 
     def clear_shiro_chat(self):
         self._shiro_messages = []
@@ -6944,7 +7264,25 @@ class LogDrawerWindow(QWidget):
             return
         parts = []
         for m in self._shiro_messages:
-            body_html = html.escape(m["text"]).replace("\n", "<br/>")
+            if m["role"] != "user" and _shiro_fp is not None and hasattr(_shiro_fp, "parse_dialogue_tags"):
+                segs = _shiro_fp.parse_dialogue_tags(m["text"])
+                frag = []
+                for sg in segs:
+                    eff = sg.get("effect", "none")
+                    txt_s = html.escape(str(sg.get("text", ""))).replace("\n", "<br/>")
+                    if eff == "pause":
+                        frag.append(" ")
+                    elif eff == "shake":
+                        frag.append(f"<span style='color:#fb7185; font-weight:800;'>{txt_s}</span>")
+                    elif eff == "wave":
+                        frag.append(f"<span style='color:#f9a8d4; font-style:italic;'>{txt_s}</span>")
+                    elif eff == "glitch":
+                        frag.append(f"<span style='color:#7dd3fc; font-weight:700;'>{txt_s}</span>")
+                    else:
+                        frag.append(txt_s)
+                body_html = "".join(frag)
+            else:
+                body_html = html.escape(m["text"]).replace("\n", "<br/>")
             meta_txt = " · ".join(x for x in (m.get("meta", ""), m.get("ts", "")) if x)
             meta_html = html.escape(meta_txt)
             if m["role"] == "user":
@@ -7030,6 +7368,16 @@ class LogDrawerWindow(QWidget):
             if hasattr(self, "pb_mood_fatigue"):
                 self.pb_mood_fatigue.setValue(int(round(mood.get("fatigue", 0.0) * 10.0)))
                 self.pb_mood_fatigue.setFormat(f"{mood.get('fatigue', 0.0):.1f}/10")
+            if hasattr(self, "lbl_bond_summary"):
+                bsnap = ADAPTIVE_MEM.get_bond_memory_snapshot("local_player", top_k=1)
+                brel = bsnap.get("relationship") or {}
+                extra_b = " · Rival-Dere" if brel.get("is_rival_dere") else (" · Grudge" if brel.get("is_grudge") else "")
+                habits = ", ".join((brel.get("known_habits") or [])[:2])
+                hab_txt = f" · {habits}" if habits else ""
+                self.lbl_bond_summary.setText(
+                    f"💞 {brel.get('tier', 'Stranger')}{extra_b} ({brel.get('games_played', 0)}g) · "
+                    f"Aff {float(brel.get('affinity', 0.0)):+.0f} · Res {float(brel.get('respect', 25.0)):.0f}{hab_txt}"
+                )
         except Exception:
             pass
         try:
@@ -7560,6 +7908,18 @@ class GlassFrameWindow(QWidget):
         self.btn_open_shiro.clicked.connect(self._open_shiro_chat)
         row2.addWidget(self.btn_open_shiro)
 
+        self.btn_open_lichess_hdr = QPushButton("♞ Lichess")
+        self.btn_open_lichess_hdr.setFixedHeight(32)
+        self.btn_open_lichess_hdr.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_lichess_hdr.setToolTip("Mở nhanh bảng kết nối Lichess Bot Gate & Live Spectator Mirror")
+        self.btn_open_lichess_hdr.setStyleSheet(
+            "QPushButton { background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(52, 211, 153, 0.45); "
+            "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #a7f3d0; } "
+            "QPushButton:hover { background-color: rgba(6, 78, 59, 230); border-color: #34d399; }"
+        )
+        self.btn_open_lichess_hdr.clicked.connect(self._open_lichess_gate)
+        row2.addWidget(self.btn_open_lichess_hdr)
+
         self.lbl_safety_alert = QLabel("🛡️ ESC·F12")
         self.lbl_safety_alert.setFixedHeight(32)
         self.lbl_safety_alert.setToolTip("Khóa An Toàn 4 Lớp: ESC / F12 / góc (0,0) / chuột lệch >25px")
@@ -7598,6 +7958,14 @@ class GlassFrameWindow(QWidget):
             self._position_log_drawer()
         if hasattr(self.log_drawer, "open_shiro_tab"):
             self.log_drawer.open_shiro_tab()
+
+    def _open_lichess_gate(self):
+        if not self.log_drawer.isVisible():
+            self._toggle_log()
+        else:
+            self._position_log_drawer()
+        if hasattr(self.log_drawer, "open_gate_tab"):
+            self.log_drawer.open_gate_tab()
 
     def _toggle_log(self):
         if self.log_drawer.isVisible():
@@ -7777,21 +8145,27 @@ class GlassFrameWindow(QWidget):
                 self.eval_score = float(data["eval_score"])
             my_persp = -self.eval_score if self.flipped else self.eval_score
             if my_persp >= 0.45:
-                self.lbl_eval_pill.setStyleSheet(
+                _set_style_if_changed(
+                    self.lbl_eval_pill,
+                    "pos",
                     "background-color: rgba(6, 78, 59, 225); border: 1px solid #10b981; "
-                    "border-radius: 9px; padding: 0px 8px; color: #6ee7b7; font-size: 11px; font-weight: 800;"
+                    "border-radius: 9px; padding: 0px 8px; color: #6ee7b7; font-size: 11px; font-weight: 800;",
                 )
             elif my_persp <= -0.45:
-                self.lbl_eval_pill.setStyleSheet(
+                _set_style_if_changed(
+                    self.lbl_eval_pill,
+                    "neg",
                     "background-color: rgba(127, 29, 29, 225); border: 1px solid #f43f5e; "
-                    "border-radius: 9px; padding: 0px 8px; color: #fda4af; font-size: 11px; font-weight: 800;"
+                    "border-radius: 9px; padding: 0px 8px; color: #fda4af; font-size: 11px; font-weight: 800;",
                 )
             else:
-                self.lbl_eval_pill.setStyleSheet(
+                _set_style_if_changed(
+                    self.lbl_eval_pill,
+                    "eq",
                     "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.35); "
-                    "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;"
+                    "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;",
                 )
-            self.lbl_eval_pill.setText(f"⚖️ {self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
+            _set_text_if_changed(self.lbl_eval_pill, f"⚖️ {self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
         for k in ("is_my_turn", "best_move", "best_label", "best_sym", "best_color", "opp_last_move", "opp_sym", "opp_color", "alt_move", "alt_label", "ponder_move", "vision_state", "show_grid"):
             if k in data:
                 setattr(self.canvas, k, data[k])
@@ -7805,30 +8179,36 @@ class GlassFrameWindow(QWidget):
         if "safety_alert" in data and hasattr(self, "lbl_safety_alert"):
             sa = str(data["safety_alert"] or "").strip()
             if sa:
-                self.lbl_safety_alert.setText(f"⚠️ {sa}")
-                self.lbl_safety_alert.setStyleSheet(
+                _set_text_if_changed(self.lbl_safety_alert, f"⚠️ {sa}")
+                _set_style_if_changed(
+                    self.lbl_safety_alert,
+                    "warn",
                     "background-color: rgba(146, 64, 14, 235); border: 1px solid #fbbf24; "
-                    "border-radius: 8px; padding: 0px 7px; color: #fef3c7; font-size: 10px; font-weight: 800;"
+                    "border-radius: 8px; padding: 0px 7px; color: #fef3c7; font-size: 10px; font-weight: 800;",
                 )
             else:
-                self.lbl_safety_alert.setText("🛡️ ESC·F12·(0,0)")
-                self.lbl_safety_alert.setStyleSheet(
+                _set_text_if_changed(self.lbl_safety_alert, "🛡️ ESC·F12·(0,0)")
+                _set_style_if_changed(
+                    self.lbl_safety_alert,
+                    "ok",
                     "background-color: rgba(15, 23, 42, 210); border: 1px solid rgba(16, 185, 129, 0.35); "
-                    "border-radius: 8px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;"
+                    "border-radius: 8px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;",
                 )
         if "ai_chat_enabled" in data:
             ai_on = bool(data["ai_chat_enabled"])
             if hasattr(self.log_drawer, "set_ai_chat_enabled"):
                 self.log_drawer.set_ai_chat_enabled(ai_on)
             if hasattr(self, "btn_open_shiro"):
-                self.btn_open_shiro.setText("💬 Chat ●" if ai_on else "💬 Chat")
-                self.btn_open_shiro.setStyleSheet(
+                _set_text_if_changed(self.btn_open_shiro, "💬 Chat ●" if ai_on else "💬 Chat")
+                _set_style_if_changed(
+                    self.btn_open_shiro,
+                    ai_on,
                     "QPushButton { background-color: rgba(131, 24, 67, 205); border: 1px solid #f472b6; "
                     "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; } "
                     "QPushButton:hover { background-color: rgba(190, 24, 93, 235); }"
                     if ai_on
                     else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                         "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 700; color: #94a3b8; }"
+                         "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 700; color: #94a3b8; }",
                 )
         if "chat_language" in data and hasattr(self.log_drawer, "set_chat_language"):
             self.log_drawer.set_chat_language(str(data["chat_language"] or "en"))
@@ -7838,12 +8218,28 @@ class GlassFrameWindow(QWidget):
         if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
             lg = data["lichess_gate_state"]
             if isinstance(lg, dict):
+                _lg_on = bool(lg.get("enabled", False))
                 self.log_drawer.set_lichess_gate_state(
-                    bool(lg.get("enabled", False)),
+                    _lg_on,
                     str(lg.get("status_text", "")),
                     str(lg.get("opponent_username", "")),
                     str(lg.get("game_url", "")),
                 )
+                if hasattr(self, "btn_open_lichess_hdr"):
+                    _set_text_if_changed(self.btn_open_lichess_hdr, "♞ Lichess ●" if _lg_on else "♞ Lichess")
+                    _set_style_if_changed(
+                        self.btn_open_lichess_hdr,
+                        _lg_on,
+                        "QPushButton { background-color: rgba(6, 78, 59, 235); border: 1px solid #34d399; "
+                        "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #d1fae5; }"
+                        if _lg_on
+                        else "QPushButton { background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(52, 211, 153, 0.45); "
+                             "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #a7f3d0; } "
+                             "QPushButton:hover { background-color: rgba(6, 78, 59, 230); border-color: #34d399; }",
+                    )
+                if "auto_matchmaking" in lg and hasattr(self.log_drawer, "btn_lichess_auto_match"):
+                    mm_on = bool(lg.get("auto_matchmaking", False))
+                    _set_text_if_changed(self.log_drawer.btn_lichess_auto_match, "🎯 Auto-Match: ON" if mm_on else "🎯 Auto-Match: OFF")
         if "lichess_mirror" in data and hasattr(self.log_drawer, "update_lichess_spectator"):
             if isinstance(data["lichess_mirror"], dict):
                 self.log_drawer.update_lichess_spectator(data["lichess_mirror"])
@@ -7852,6 +8248,8 @@ class GlassFrameWindow(QWidget):
         if "shiro_status" in data and hasattr(self.log_drawer, "set_shiro_status"):
             lbl_s, tone_s = data["shiro_status"]
             self.log_drawer.set_shiro_status(lbl_s, tone_s)
+        if "local_ai_status" in data and hasattr(self.log_drawer, "set_local_ai_status"):
+            self.log_drawer.set_local_ai_status(data["local_ai_status"])
         if "shiro_msg" in data and hasattr(self.log_drawer, "add_shiro_message"):
             sm = data["shiro_msg"]
             if isinstance(sm, dict):
@@ -7865,12 +8263,14 @@ class GlassFrameWindow(QWidget):
             self.lbl_status.setText(f"💬 \"{str(data['bark_text']).strip()}\"")
         if "auto_play" in data:
             on = bool(data["auto_play"])
-            self.btn_autoplay.setText("🔥 Auto" if on else "🤖 Auto")
-            self.btn_autoplay.setStyleSheet(
+            _set_text_if_changed(self.btn_autoplay, "🔥 Auto" if on else "🤖 Auto")
+            _set_style_if_changed(
+                self.btn_autoplay,
+                on,
                 "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7c3aed, stop:1 #6d28d9); "
                 "border: 1px solid #c4b5fd; color: #ffffff; border-radius: 10px; padding: 2px 9px; }" if on
                 else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
-                     "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }"
+                     "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }",
             )
         if "set_pgn" in data:
             self.log_drawer.current_pgn = data["set_pgn"]
@@ -8022,6 +8422,9 @@ class AssistantController:
         self.shiro_quota = _shiro_nim.ShiroQuotaGuard() if _shiro_nim is not None else None
         self._pending_user_chat = ""
         self._shiro_chat_history = deque(maxlen=6)
+        self._quiet_moves_since_shiro_talk = 0
+        self._last_shiro_eval = None
+        self._last_shiro_facet = "TRICKSTER"
         self.human_mode = 1
         # [SAFETY LOCK 1] Auto-Click LUON mac dinh OFF tren moi lan khoi dong app
         # (bo qua moi trang thai auto_play=True da luu trong file config!)
@@ -8098,10 +8501,51 @@ class AssistantController:
         self.ui_timer.start(45)
 
         self._clock_roi_shared = None
+        self._local_ai_info = {
+            "state": "starting",
+            "provider": str(cfg.get("llm_provider", "local") or "local").lower(),
+            "model": str(cfg.get("local_llm_model", "qwen3.5:4b") or "qwen3.5:4b"),
+            "url": str(cfg.get("local_llm_url", "http://127.0.0.1:11434") or "http://127.0.0.1:11434"),
+            "latency_ms": None,
+            "managed": False,
+            "reason": "",
+        }
         threading.Thread(target=self._init_engine_async, args=(cfg.get("stockfish_path", ""),), daemon=True).start()
         threading.Thread(target=self.scan_loop, daemon=True).start()
         threading.Thread(target=self.analysis_loop, daemon=True).start()
         threading.Thread(target=self._clock_ocr_loop, daemon=True).start()
+        threading.Thread(target=self._local_ai_probe_loop, daemon=True).start()
+
+    def _local_ai_probe_loop(self):
+        """Poll local Ollama server health periodically without blocking UI."""
+        first = True
+        while self.running:
+            time.sleep(0.8 if first else 5.0)
+            first = False
+            if not self.running:
+                break
+            try:
+                cfg = load_config()
+                provider = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg.get("llm_provider") or "local").strip().lower()
+                url = str(os.environ.get("SHIRO_LOCAL_LLM_URL") or cfg.get("local_llm_url") or "http://127.0.0.1:11434").strip()
+                model = str(os.environ.get("SHIRO_LOCAL_LLM_MODEL") or cfg.get("local_llm_model") or "qwen3.5:4b").strip()
+                managed = bool(globals().get("_OLLAMA_LIFECYCLE") and getattr(_OLLAMA_LIFECYCLE, "_started_by_us", False))
+                if provider == "offline":
+                    info = {"state": "offline", "provider": "offline", "model": model, "url": url, "latency_ms": None, "managed": managed, "reason": "disabled"}
+                elif _shiro_nim is not None and hasattr(_shiro_nim, "probe_local_llm"):
+                    res = _shiro_nim.probe_local_llm(url, model)
+                    if res.get("ok"):
+                        info = {"state": "online", "provider": provider, "model": str(res.get("model") or model), "url": url, "latency_ms": res.get("latency_ms"), "managed": managed, "reason": ""}
+                    else:
+                        info = {"state": "offline", "provider": provider, "model": model, "url": url, "latency_ms": res.get("latency_ms"), "managed": managed, "reason": str(res.get("reason") or "")}
+                else:
+                    hp = _LocalOllamaLifecycle._parse_local_host_port(url)
+                    ok = bool(hp and _LocalOllamaLifecycle._is_port_open(hp[0], hp[1], timeout_s=0.35))
+                    info = {"state": "online" if ok else "offline", "provider": provider, "model": model, "url": url, "latency_ms": None, "managed": managed, "reason": ""}
+                self._local_ai_info = info
+                self.signals.update_ui.emit({"local_ai_status": info})
+            except Exception:
+                pass
 
     def _clock_ocr_loop(self):
         sct_clk = None
@@ -8313,10 +8757,27 @@ class AssistantController:
 
             if self.log_drawer.isVisible():
                 eng_s = self.analyzer.engine_id_name if self.analyzer.using_stockfish else "Chưa nạp SF"
-                elo_v = ELO_PRESETS[self.elo_idx]
+                elo_lbl = _format_mode_label(ELO_PRESETS[self.elo_idx])
                 calib_s = f"Occ>{self.vision.occ_thresh:.2f} | Màu>{self.vision.color_thresh:.0f}" if self.vision.is_calibrated else "Chưa học bàn cờ"
                 lock_s = " | 🔓 ÉP HIỆN" if getattr(self, "force_show_override", False) else ""
-                metrics = f"FPS: {self.current_fps:.1f} | Vision: {self.last_vision_ms:.1f}ms | Chế độ: {elo_v} ({eng_s}){lock_s} | Auto: {'BẬT' if self.auto_play else 'TẮT'}\n{calib_s}"
+                ai_inf = getattr(self, "_local_ai_info", None) or {}
+                ai_st = str(ai_inf.get("state") or "offline").lower()
+                ai_md = str(ai_inf.get("model") or "qwen3.5:4b")
+                ai_lat = ai_inf.get("latency_ms")
+                if str(ai_inf.get("provider") or "local").lower() == "offline" or not getattr(self, "ai_chat_enabled", True):
+                    ai_line = "🤖 Local AI: 💤 OFF (Offline fallback)"
+                elif ai_st == "online":
+                    lat_s = f" · {float(ai_lat):.0f}ms" if isinstance(ai_lat, (int, float)) else ""
+                    ai_line = f"🤖 Local AI: ● ONLINE ({ai_md}{lat_s})"
+                elif ai_st == "starting":
+                    ai_line = f"🤖 Local AI: ◌ Đang khởi động ({ai_md})"
+                else:
+                    ai_line = f"🤖 Local AI: ○ OFFLINE ({ai_md} · fallback)"
+                metrics = (
+                    f"FPS: {self.current_fps:.1f} | Vision: {self.last_vision_ms:.1f}ms | "
+                    f"Chế độ: {elo_lbl} ({eng_s}){lock_s} | Auto: {'BẬT' if self.auto_play else 'TẮT'}\n"
+                    f"{calib_s} | {ai_line}"
+                )
                 snap = self.board_snapshot
                 self.log_drawer.update_diagnostics(metrics, build_side_by_side_ascii(self.last_obs_state, snap, self.flipped), snap.fen(), self._format_live_pgn(snap))
 
@@ -8393,6 +8854,12 @@ class AssistantController:
                 bark = str(res.get("bark_text", "") or "")
                 mood_lbl = soul.mood_label_vi()
             self.log("SOUL", f"Tương tác [{action}] · {mood_lbl} | {bark}")
+            try:
+                _act_l = str(action or "").strip().lower()
+                if _act_l in ("pat", "tease"):
+                    ADAPTIVE_MEM.apply_relationship_interaction("local_player", _act_l)
+            except Exception:
+                pass
             payload = {"refresh_memory": True, "shiro_mood": mood_lbl}
             if bark:
                 payload["bark_text"] = bark
@@ -8668,6 +9135,16 @@ class AssistantController:
         # Strict interlock: screen Auto-Click MUST stay OFF while running via Lichess API Gate
         self.auto_play = False
         self.lichess_gate_enabled = True
+        def _on_lichess_status(snap):
+            if isinstance(snap, dict) and snap.get("daily_limit_hit"):
+                self.lichess_auto_matchmaking = False
+                save_config({"lichess_auto_matchmaking": False})
+            self.signals.update_ui.emit({"lichess_gate_state": snap})
+
+        def _on_lichess_log(msg: str):
+            self.log("LICHESS-MATCH", msg)
+            self.signals.update_ui.emit({"status_text": msg})
+
         self._lichess_gate = _lichess_gate.ShiroLichessGate(
             token=token,
             chat_language=getattr(self, "chat_language", "en"),
@@ -8675,8 +9152,9 @@ class AssistantController:
             time_control=str(getattr(self, "lichess_time_control", "3+2")),
             move_callback=self._lichess_make_move_decision,
             chat_callback=self._lichess_make_chat_reply,
-            status_callback=lambda snap: self.signals.update_ui.emit({"lichess_gate_state": snap}),
+            status_callback=_on_lichess_status,
             mirror_callback=lambda snap: self.signals.update_ui.emit({"lichess_mirror": snap}),
+            log_callback=_on_lichess_log,
         )
         ok = self._lichess_gate.start()
         if not ok:
@@ -8735,7 +9213,30 @@ class AssistantController:
                 neural_tag = ""
         eval_w = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
         msg_id = f"shiro-{int(time.time() * 1000)}-{random.randint(100, 999)}"
-        dyn_temp = 0.76 if memory_tier == "FADING_MEMORY" else (0.90 if soul.tilt >= 6.5 else 0.84)
+        dyn_temp = float(getattr(_shiro_nim, "TEMPERATURE", 0.78))
+        bond_memory_line = ""
+        try:
+            _opp_id = str(getattr(self, "_active_opponent_id", "") or "local_player")
+            _cur_gk = str(getattr(self, "_bond_game_key", "") or f"g-{ADAPTIVE_MEM.get_total_games_count()}")
+            _recalled_set = getattr(self, "_recalled_mem_ids_in_game", None)
+            if not isinstance(_recalled_set, set):
+                _recalled_set = set()
+                self._recalled_mem_ids_in_game = _recalled_set
+            _rel_now = ADAPTIVE_MEM.get_relationship(_opp_id)
+            _mem_now = ADAPTIVE_MEM.get_relevant_episodic_memory(
+                opponent_id=_opp_id,
+                opening_tag=str(getattr(self, "_active_opening_tag", "") or ""),
+                game_key=_cur_gk,
+                exclude_ids=_recalled_set,
+            )
+            if _shiro_fp is not None:
+                bond_memory_line = _shiro_fp.format_bond_memory_block(_rel_now, _mem_now)
+            if _mem_now and _mem_now.get("id"):
+                _mid = int(_mem_now["id"])
+                _recalled_set.add(_mid)
+                ADAPTIVE_MEM.mark_memory_recalled(_mid, game_key=_cur_gk)
+        except Exception:
+            bond_memory_line = ""
         payload = _shiro_nim.build_shiro_payload(
             tilt=soul.tilt,
             confidence=soul.confidence,
@@ -8759,6 +9260,7 @@ class AssistantController:
             if_line=if_line,
             plan_status=plan_status,
             player_trigger_tag=player_trigger_tag,
+            bond_memory_line=bond_memory_line,
             recent_history=list(getattr(self, "_shiro_chat_history", ())),
             chat_language=lang_now,
             stream=True,
@@ -8778,12 +9280,15 @@ class AssistantController:
             abort_check=abort_check,
             offline_fallback_text=offline_fallback,
             retries=retries,
+            config=cfg,
             facet=facet,
+            log_fn=lambda msg: self.log("SHIRO-NIM", msg),
             on_delta=lambda _d, full_txt, mid=msg_id: self.signals.update_ui.emit({
                 "bark_text": full_txt,
                 "shiro_msg": {"role": "assistant", "text": full_txt, "meta": "đang gõ...", "id": mid},
             }),
         )
+        active_model = str(res.get("active_model") or res.get("model") or _shiro_nim.SHIRO_MODEL)
         reply_txt = str(res.get("text") or offline_fallback).strip()
         used_llm = bool(res.get("used_llm"))
         elapsed = float(res.get("elapsed_sec", 0.0) or 0.0)
@@ -8816,13 +9321,13 @@ class AssistantController:
                 self.signals.update_ui.emit({
                     "bark_text": reply_txt,
                     "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"{elapsed:.1f}s{trunc_tag}", "id": msg_id},
-                    "shiro_status": (f"● Trực tuyến · {elapsed:.1f}s", "ok"),
+                    "shiro_status": (f"● Local · {elapsed:.1f}s", "ok"),
                 })
                 if hasattr(self, "_shiro_chat_history"):
                     if user_message.strip():
                         self._shiro_chat_history.append({"role": "user", "content": user_message.strip()[:180]})
                     self._shiro_chat_history.append({"role": "assistant", "content": reply_txt[:180]})
-            self.log("AI-CHAT", f"Shiro ({elapsed:.2f}s{trunc_tag}): {reply_txt}")
+            self.log("AI-CHAT", f"Shiro active_model={active_model} ({elapsed:.2f}s{trunc_tag}): {reply_txt}")
         else:
             rsn = str(res.get("fallback_reason", "local"))
             tripped_cd = False
@@ -8839,7 +9344,7 @@ class AssistantController:
                     if user_message.strip():
                         self._shiro_chat_history.append({"role": "user", "content": user_message.strip()[:180]})
                     self._shiro_chat_history.append({"role": "assistant", "content": reply_txt[:180]})
-                self.log("AI-CHAT", f"Fallback Offline ({rsn}): {reply_txt}")
+                self.log("AI-CHAT", f"Fallback Offline ({rsn}, active_model={active_model}): {reply_txt}")
             else:
                 self.signals.update_ui.emit({"shiro_status": (st_lbl, "warn")})
                 if tripped_cd:
@@ -9129,6 +9634,28 @@ class AssistantController:
             self.analyzer.human_logic.notify_game_finished(outcome_str, my_acc_real, cur_gid)
             if getattr(self.analyzer.human_logic, "neural", None) is not None:
                 ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
+            # [BOND & MEMORY v4] Cap nhat quan he dai han & ghi 1 ky niem episodic khong goi LLM
+            try:
+                _opp_id = str(getattr(self, "_active_opponent_id", "") or "local_player")
+                _op_tag = str(getattr(self, "_active_opening_tag", "") or "")
+                _out_rel = "player_win" if is_loss else ("player_loss" if is_win else "draw")
+                _rel_upd = ADAPTIVE_MEM.record_game_relationship(
+                    opponent_id=_opp_id,
+                    outcome=_out_rel,
+                    opening_tag=_op_tag,
+                    gambit_played=("gambit" in _op_tag.lower()),
+                )
+                _ev_type = "streak_win" if int(_rel_upd.get("streak", 0)) >= 3 else ("streak_loss" if int(_rel_upd.get("streak", 0)) <= -3 else ("upset_win" if _out_rel == "player_win" else "game_end"))
+                ADAPTIVE_MEM.record_episodic_memory(
+                    opponent_id=_opp_id,
+                    event_type=_ev_type,
+                    opening_tag=_op_tag,
+                    streak=int(_rel_upd.get("streak", 0)),
+                    player_won=(_out_rel == "player_win"),
+                )
+                self._recalled_mem_ids_in_game = set()
+            except Exception:
+                pass
         except Exception:
             pass
         try:
@@ -9947,6 +10474,21 @@ class AssistantController:
                                     move_history_uci=_full_hist_uci,
                                 )
                             milestone_tag_now = str(getattr(self.analyzer, "last_milestone_tag", "") or "")
+                            try:
+                                san_now = _b_cog.san(m)
+                                is_cap_now = _b_cog.is_capture(m)
+                                is_chk_now = _b_cog.gives_check(m)
+                                is_cst_now = _b_cog.is_castling(m)
+                                cap_pc_now = _b_cog.piece_at(m.to_square) if is_cap_now else None
+                                is_big_cap_now = bool(cap_pc_now is not None and cap_pc_now.piece_type >= 2)
+                            except Exception:
+                                san_now, is_cap_now, is_chk_now, is_cst_now, is_big_cap_now = m.uci(), False, False, False, False
+                            eval_now_cog = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
+                            prev_eval_cog = getattr(self, "_last_shiro_eval", None)
+                            eval_swing_now = (eval_now_cog - float(prev_eval_cog)) if prev_eval_cog is not None else 0.0
+                            prev_facet_cog = str(getattr(self, "_last_shiro_facet", "TRICKSTER") or "TRICKSTER")
+                            facet_switched_now = facet_name_now != prev_facet_cog
+                            yandere_spike_now = bool(facet_name_now == "YANDERE_BERSERK" and facet_switched_now)
                             is_peak_now = bool(
                                 trap_info.get("is_sweet_trap")
                                 or mem_cue.get("tier") != "NONE"
@@ -9956,6 +10498,7 @@ class AssistantController:
                                 or bark_now
                                 or c_style in ("memory_double_take", "muscle_memory_snap", "post_blunder_shock")
                             )
+                            quiet_count_now = int(getattr(self, "_quiet_moves_since_shiro_talk", 0) or 0)
                             should_talk, _talk_rsn = _shiro_nim.should_invoke_shiro_llm(
                                 ai_chat_enabled=True,
                                 has_api_key=bool(api_k_now),
@@ -9964,16 +10507,20 @@ class AssistantController:
                                 is_recapture_or_premove=(c_style == "recapture_snap" or fast_rfx),
                                 is_user_chat=bool(user_msg_now),
                                 is_peak_event=is_peak_now,
+                                is_big_capture=is_big_cap_now,
+                                gives_check=is_chk_now,
+                                eval_swing=eval_swing_now,
+                                facet_switched=facet_switched_now,
+                                yandere_spike=yandere_spike_now,
+                                quiet_moves_since_last_talk=quiet_count_now,
                                 quota_guard=self.shiro_quota,
                             )
-                            if should_talk:
-                                try:
-                                    san_now = _b_cog.san(m)
-                                    is_cap_now = _b_cog.is_capture(m)
-                                    is_chk_now = _b_cog.gives_check(m)
-                                    is_cst_now = _b_cog.is_castling(m)
-                                except Exception:
-                                    san_now, is_cap_now, is_chk_now, is_cst_now = m.uci(), False, False, False
+                            self._last_shiro_eval = eval_now_cog
+                            self._last_shiro_facet = facet_name_now
+                            if not should_talk:
+                                self._quiet_moves_since_shiro_talk = quiet_count_now + 1
+                            else:
+                                self._quiet_moves_since_shiro_talk = 0
                                 lang_now = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", cfg_now.get("chat_language", "en")))
                                 board_fact_now = _shiro_nim.extract_caissa_lite_fact(_b_cog, m, lang=lang_now)
                                 if _shiro_fp is not None and lang_now == "en":
@@ -10007,6 +10554,11 @@ class AssistantController:
                                         memory_tier=str(mem_cue.get("tier", "NONE")),
                                         memory_motif_label=str(mem_cue.get("motif_label", "")),
                                         milestone_tag=milestone_tag_now,
+                                        board_fact=board_fact_now,
+                                        if_line=if_line_now,
+                                        eval_text=f"{eval_now_cog:+.2f}",
+                                        eval_swing=eval_swing_now,
+                                        move_desc=mv_desc,
                                         facet=facet_name_now,
                                         plan_status=plan_status_now,
                                         chat_language="en",
@@ -10022,8 +10574,37 @@ class AssistantController:
                                     else:
                                         ev_desc = "Phát hiện bẫy/lỗi đắt giá" if (dbl_tk or c_style == "memory_double_take") else "Cao trào ván đấu"
                                     kz_sum_now = str(kz_info.get("summary_vi", ""))
-                                    fb_now = bark_now
-                                self._run_shiro_talk_stream(
+                                    fb_now = bark_now or _shiro_nim.build_offline_shiro_reply(
+                                        user_message=user_msg_now,
+                                        tilt=self.analyzer.human_logic.soul.tilt,
+                                        confidence=self.analyzer.human_logic.soul.confidence,
+                                        fatigue=self.analyzer.human_logic.soul.fatigue,
+                                        is_move_context=True,
+                                        event_flag=str(trap_info.get("event_flag", "")),
+                                        memory_tier=str(mem_cue.get("tier", "NONE")),
+                                        memory_motif_label=str(mem_cue.get("motif_label", "")),
+                                        milestone_tag=milestone_tag_now,
+                                        board_fact=board_fact_now,
+                                        if_line=if_line_now,
+                                        eval_text=f"{eval_now_cog:+.2f}",
+                                        eval_swing=eval_swing_now,
+                                        move_desc=mv_desc,
+                                        facet=facet_name_now,
+                                        plan_status=plan_status_now,
+                                        chat_language="vi",
+                                    )
+                                # Move-First / Talk-Async:
+                                # - Dong ho >= 60s & khong phai nuoc dau: cho toi da 1.8s truoc khi di quan
+                                # - Dong ho < 60s hoac qua 1.8s: di quan NGAY, thread Cloud van chay nen toi 4.5s
+                                try:
+                                    start_ply_now = len(_b_cog.move_stack)
+                                except Exception:
+                                    start_ply_now = 0
+                                sync_plan = _shiro_nim.compute_talk_sync_plan(
+                                    secs_left_now, is_first_move=(start_ply_now <= 1)
+                                )
+                                done_ev = threading.Event()
+                                _bg_kwargs = dict(
                                     event_desc=ev_desc,
                                     event_flag=str(trap_info.get("event_flag", "")),
                                     maia_trap_prob=float(trap_info.get("maia_prob", 0.0)),
@@ -10041,8 +10622,23 @@ class AssistantController:
                                     user_message=user_msg_now,
                                     offline_fallback=fb_now,
                                     secs_left=secs_left_now,
-                                    abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                    timeout_override=float(sync_plan["async_timeout_sec"]),
+                                    abort_check=lambda sp=start_ply_now: (
+                                        not self.running
+                                        or self.game_finished_reported
+                                        or (abs(len(self.board.move_stack) - sp) > 2 if hasattr(self, "board") else False)
+                                    ),
                                 )
+
+                                def _bg_talk(kw=_bg_kwargs, ev=done_ev):
+                                    try:
+                                        self._run_shiro_talk_stream(**kw)
+                                    finally:
+                                        ev.set()
+
+                                threading.Thread(target=_bg_talk, daemon=True).start()
+                                if float(sync_plan["wait_budget_sec"]) > 0.0:
+                                    done_ev.wait(timeout=float(sync_plan["wait_budget_sec"]))
                                 stream_elapsed_s = max(0.0, time.monotonic() - t_mono_start)
                                 rem_after_stream = _shiro_nim.compute_post_stream_wait_sec(
                                     rw, stream_elapsed_s, min_natural_s=_shiro_nim.MIN_NATURAL_TIME_SEC
@@ -10469,7 +11065,156 @@ class AssistantController:
                 time.sleep(0.15)
 
 
+class _LocalOllamaLifecycle:
+    """Start local Ollama silently with ChessAssistant and terminate the spawned tree on exit."""
+
+    def __init__(self):
+        self._proc = None
+        self._lock = threading.Lock()
+        self._started_by_us = False
+        self._exe_path = ""
+        self._host_port = "127.0.0.1:11434"
+
+    @staticmethod
+    def _parse_local_host_port(url: str) -> tuple[str, int] | None:
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(str(url or "http://127.0.0.1:11434").strip())
+            host = (parsed.hostname or "").lower()
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return None
+            port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+            return ("127.0.0.1" if host == "localhost" else host, port)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_port_open(host: str, port: int, timeout_s: float = 0.25) -> bool:
+        import socket
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _find_ollama_exe(cfg: dict) -> str:
+        cands = []
+        cfg_exe = str((cfg or {}).get("ollama_exe_path") or "").strip()
+        if cfg_exe:
+            cands.append(cfg_exe)
+        parent_dir = os.path.dirname(os.path.abspath(BASE_DIR))
+        cands.append(os.path.join(parent_dir, "Ollama", "ollama.exe"))
+        cands.append(os.path.join(BASE_DIR, "Ollama", "ollama.exe"))
+        which_exe = shutil.which("ollama")
+        if which_exe:
+            cands.append(which_exe)
+        for p in cands:
+            if p and os.path.isfile(p):
+                return os.path.abspath(p)
+        return ""
+
+    def start_if_needed(self, cfg: dict | None = None, log_fn=None) -> bool:
+        cfg = cfg if isinstance(cfg, dict) else load_config()
+        provider = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg.get("llm_provider") or "local").strip().lower()
+        if provider != "local":
+            return False
+        local_url = str(os.environ.get("SHIRO_LOCAL_LLM_URL") or cfg.get("local_llm_url") or "http://127.0.0.1:11434").strip()
+        hp = self._parse_local_host_port(local_url)
+        if hp is None:
+            return False
+        host, port = hp
+        self._host_port = f"{host}:{port}"
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if self._is_port_open(host, port):
+                if log_fn:
+                    try:
+                        log_fn("OLLAMA", f"Local Ollama đã chạy sẵn tại {self._host_port} (không tự tắt khi thoát).")
+                    except Exception:
+                        pass
+                return True
+            exe_path = self._find_ollama_exe(cfg)
+            if not exe_path:
+                return False
+            self._exe_path = exe_path
+            env = os.environ.copy()
+            env["OLLAMA_HOST"] = self._host_port
+            local_models = os.path.join(os.path.dirname(exe_path), "models")
+            if os.path.isdir(local_models):
+                env["OLLAMA_MODELS"] = local_models
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            try:
+                self._proc = subprocess.Popen(
+                    [exe_path, "serve"],
+                    cwd=os.path.dirname(exe_path),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                )
+                self._started_by_us = True
+                if log_fn:
+                    try:
+                        log_fn("OLLAMA", f"Đã tự bật Ollama ngầm ({exe_path}) tại {self._host_port} — sẽ tự tắt khi thoát app.")
+                    except Exception:
+                        pass
+                return True
+            except Exception as exc:
+                self._proc = None
+                self._started_by_us = False
+                if log_fn:
+                    try:
+                        log_fn("OLLAMA", f"Không thể tự bật Ollama: {exc}")
+                    except Exception:
+                        pass
+                return False
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            started_by_us = self._started_by_us
+            self._proc = None
+            self._started_by_us = False
+        if not started_by_us or proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                try:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        creationflags=flags,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
+
+_OLLAMA_LIFECYCLE = _LocalOllamaLifecycle()
+
+
 if __name__ == "__main__":
+    import atexit
     cleanup_orphaned_mei_temp()
     if os.name == "nt":
         try:
@@ -10484,5 +11229,14 @@ if __name__ == "__main__":
         _phantom_bridge.apply_phantom_app_icon(app, frame, log_drawer)
     frame.show()
     controller = AssistantController(frame, log_drawer)
-    app.aboutToQuit.connect(controller.shutdown)
+    atexit.register(_OLLAMA_LIFECYCLE.stop)
+    _OLLAMA_LIFECYCLE.start_if_needed(load_config(), log_fn=controller.log)
+
+    def _shutdown_all():
+        try:
+            controller.shutdown()
+        finally:
+            _OLLAMA_LIFECYCLE.stop()
+
+    app.aboutToQuit.connect(_shutdown_all)
     sys.exit(app.exec())

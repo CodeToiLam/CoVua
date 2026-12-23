@@ -17,8 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
+import json
 import random
 import re
+import sqlite3
+import time
 from typing import Any, Callable, Optional
 
 MAX_PLAN_PLY = 3
@@ -30,6 +33,26 @@ PLAN_SAFE_EVAL_TOL = 0.8
 LATE_NIGHT_START_HOUR = 23
 LATE_NIGHT_END_HOUR = 4
 SINGLE_TURN_TOKEN_CEILING = 220
+
+BOND_GRUDGE_AFFINITY = -35
+BOND_RIVAL_DERE_AFFINITY = 40
+BOND_RIVAL_DERE_RESPECT = 50
+EPISODIC_MAX_LRU = 80
+EPISODIC_SUMMARY_MAX_WORDS = 18
+HABITS_MAX_COUNT = 3
+DEFAULT_OPPONENT_ID = "local_player"
+SIGNATURE_GAMBITS: tuple[str, ...] = (
+    "kings_gambit",
+    "smith_morra",
+    "stafford",
+    "budapest",
+)
+SIGNATURE_GAMBIT_LABELS: dict[str, str] = {
+    "kings_gambit": "King's/Muzio",
+    "smith_morra": "Smith-Morra",
+    "stafford": "Stafford/Rousseau",
+    "budapest": "Budapest/Fajarowicz",
+}
 
 FACET_TRICKSTER = "TRICKSTER"
 FACET_COLD_PRODIGY = "COLD_PRODIGY"
@@ -300,17 +323,34 @@ class FacetController:
         is_endgame: bool,
         eval_abs: float,
         daily_seed: float,
+        affinity: Optional[float] = None,
+        respect: Optional[float] = None,
     ) -> str:
+        has_aff = affinity is not None
+        has_res = respect is not None
+        aff_v = float(affinity) if has_aff else 0.0
+        res_v = float(respect) if has_res else 25.0
+        is_grudge = has_aff and aff_v <= BOND_GRUDGE_AFFINITY
+        is_rival_dere = has_aff and has_res and aff_v >= BOND_RIVAL_DERE_AFFINITY and res_v >= BOND_RIVAL_DERE_RESPECT
+
         if yandere_spike:
             return FACET_YANDERE_BERSERK
         if is_late_night_hour(hour) or yandere_refractory:
             return FACET_SLEEPY_DEREDERE
+        if is_grudge:
+            if float(cortisol) >= 0.42 or float(adrenaline) >= 0.48:
+                return FACET_YANDERE_BERSERK
+            return FACET_COLD_PRODIGY
         if (
             str(plan_status or "").upper() == "DISRUPTED"
             or (is_endgame and float(eval_abs) <= 2.2)
             or float(cortisol) >= 0.60
         ):
             return FACET_COLD_PRODIGY
+        if is_rival_dere:
+            if int(hour) % 24 >= 21 or float(dopamine) >= 0.72:
+                return FACET_SLEEPY_DEREDERE
+            return FACET_TRICKSTER
         # Mild daily mood nudge only when borderline
         if daily_seed >= 0.86 and float(dopamine) < 0.55 and float(adrenaline) < 0.55:
             return FACET_COLD_PRODIGY
@@ -331,9 +371,18 @@ class FacetController:
         is_endgame: bool = False,
         eval_abs: float = 0.0,
         daily_seed: Optional[float] = None,
+        affinity: Optional[float] = None,
+        respect: Optional[float] = None,
     ) -> dict[str, Any]:
         h = datetime.now().hour if hour is None else int(hour) % 24
         seed = compute_daily_mood_seed() if daily_seed is None else float(daily_seed)
+        is_grudge = affinity is not None and float(affinity) <= BOND_GRUDGE_AFFINITY
+        is_rival_dere = (
+            affinity is not None
+            and respect is not None
+            and float(affinity) >= BOND_RIVAL_DERE_AFFINITY
+            and float(respect) >= BOND_RIVAL_DERE_RESPECT
+        )
 
         desired = self._select_candidate(
             dopamine=dopamine,
@@ -346,6 +395,8 @@ class FacetController:
             is_endgame=bool(is_endgame),
             eval_abs=float(eval_abs),
             daily_seed=seed,
+            affinity=affinity,
+            respect=respect,
         )
 
         bypassed_lock = False
@@ -365,6 +416,11 @@ class FacetController:
 
         locked = self.moves_held < self.min_hold_moves
         mods = _facet_modifiers(self.current_facet, min(self.moves_held, self.min_hold_moves), locked)
+        badge_lbl = mods["badge_label"]
+        if is_rival_dere:
+            badge_lbl = f"{badge_lbl} · Rival-Dere"
+        elif is_grudge:
+            badge_lbl = f"{badge_lbl} · Grudge"
         return {
             "facet": self.current_facet,
             "desired_facet": desired,
@@ -375,6 +431,9 @@ class FacetController:
             "bypassed_lock": bypassed_lock,
             "daily_seed": round(seed, 4),
             **mods,
+            "badge_label": badge_lbl,
+            "is_rival_dere": is_rival_dere,
+            "is_grudge": is_grudge,
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -386,6 +445,8 @@ class FacetController:
             "min_hold_moves": self.min_hold_moves,
             "locked": locked,
             **mods,
+            "is_rival_dere": False,
+            "is_grudge": False,
         }
 
 
@@ -919,4 +980,843 @@ def build_post_game_mini_review(
         "turning_point": turn_mv,
         "summary_text": sanitize_facet_text(" ".join(parts), facet),
     }
+
+
+# ==============================================================================
+# LONG-TERM EPISODIC & RELATIONAL MEMORY (Pure Stdlib + SQLite Schema v4)
+# Letta/MemGPT Core Memory Blocks — zero external dependencies.
+# ==============================================================================
+
+def normalize_opponent_id(raw: Optional[str]) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned or cleaned.lower() == DEFAULT_OPPONENT_ID:
+        return DEFAULT_OPPONENT_ID
+    stripped = re.sub(r"[^a-zA-Z0-9_\-]", "", cleaned.lstrip("@")).lower()[:32]
+    return f"@{stripped}" if stripped else DEFAULT_OPPONENT_ID
+
+
+def clamp_affinity(val: float) -> float:
+    try:
+        v = float(val)
+    except Exception:
+        return 0.0
+    return round(max(-100.0, min(100.0, v)), 1)
+
+
+def clamp_respect(val: float) -> float:
+    try:
+        v = float(val)
+    except Exception:
+        return 25.0
+    return round(max(0.0, min(100.0, v)), 1)
+
+
+def resolve_relationship_tier(games_played: int, affinity: float, respect: float) -> dict[str, Any]:
+    games = max(0, int(games_played or 0))
+    aff = clamp_affinity(affinity)
+    res = clamp_respect(respect)
+    is_grudge = aff <= BOND_GRUDGE_AFFINITY
+    is_rival_dere = aff >= BOND_RIVAL_DERE_AFFINITY and res >= BOND_RIVAL_DERE_RESPECT
+
+    tier = "Stranger"
+    if is_grudge:
+        tier = "Arch-Nemesis"
+    elif is_rival_dere:
+        tier = "Worthy Rival"
+    elif aff >= 45.0:
+        tier = "Secretly Fond"
+    elif games >= 1 and res >= 55.0:
+        tier = "Worthy Rival"
+    elif games >= 2 and res < 35.0:
+        tier = "Toy"
+    elif games >= 3 and aff >= 15.0:
+        tier = "Secretly Fond"
+    elif games == 0 and aff == 0.0:
+        tier = "Stranger"
+
+    return {
+        "tier": tier,
+        "is_rival_dere": is_rival_dere,
+        "is_grudge": is_grudge,
+        "label_short": "Rival-Dere" if is_rival_dere else ("Grudge" if is_grudge else tier),
+    }
+
+
+def extract_known_habits(
+    opening_counts: Optional[dict[str, int]],
+    queen_trade_opps: int = 0,
+    queen_trade_taken: int = 0,
+    blunder_phases: Optional[dict[str, int]] = None,
+) -> list[str]:
+    habits: list[str] = []
+    if isinstance(opening_counts, dict) and opening_counts:
+        ranked = sorted(
+            ((str(k).strip(), int(v or 0)) for k, v in opening_counts.items() if str(k).strip() and int(v or 0) > 0),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )
+        if ranked:
+            habits.append(f"Loves {ranked[0][0][:22]}")
+
+    opps = max(0, int(queen_trade_opps or 0))
+    taken = max(0, int(queen_trade_taken or 0))
+    if opps >= 2:
+        rate = taken / float(opps)
+        if rate >= 0.5:
+            habits.append("Trades queens early")
+        elif rate <= 0.15:
+            habits.append("Avoids queen trades")
+
+    if isinstance(blunder_phases, dict) and blunder_phases:
+        bp_ranked = sorted(
+            ((str(k).strip(), int(v or 0)) for k, v in blunder_phases.items() if str(k).strip() in ("opening", "middlegame", "endgame")),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )
+        if bp_ranked and bp_ranked[0][1] >= 2:
+            habits.append(f"Blunders in {bp_ranked[0][0]}")
+
+    return habits[:HABITS_MAX_COUNT]
+
+
+def apply_relational_interaction_delta(affinity: float, respect: float, event: str) -> tuple[float, float]:
+    ev = str(event or "").strip().lower()
+    deltas = {
+        "pat": (6.0, 1.0),
+        "praise": (5.0, 1.0),
+        "gambit_played": (5.0, 3.0),
+        "tease": (-7.0, 0.0),
+        "stall": (-8.0, -2.0),
+        "interrupt": (-1.0, 0.0),
+        "brilliant_move": (2.0, 6.0),
+        "great_move": (1.0, 3.0),
+        "blunder": (0.0, -2.5),
+    }
+    da, dr = deltas.get(ev, (0.0, 0.0))
+    return clamp_affinity(float(affinity) + da), clamp_respect(float(respect) + dr)
+
+
+def trim_summary_words(summary: str, max_words: int = EPISODIC_SUMMARY_MAX_WORDS) -> str:
+    words = [w for w in re.sub(r"\s+", " ", str(summary or "")).strip().split(" ") if w]
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words])
+
+
+def build_episodic_summary_en(
+    event_type: str,
+    opening_tag: str = "",
+    max_eval_swing: float = 0.0,
+    streak: int = 0,
+    opponent_id: str = DEFAULT_OPPONENT_ID,
+    player_won: bool = False,
+) -> tuple[str, float]:
+    op_clean = re.sub(r"\s+", " ", str(opening_tag or "")).strip()[:22]
+    op_phrase = op_clean or "sharp opening"
+    swing = abs(float(max_eval_swing or 0.0))
+    stk = abs(int(streak or 0))
+    opp = normalize_opponent_id(opponent_id)
+    who = "They" if opp == DEFAULT_OPPONENT_ID else opp
+    ev = str(event_type or "game_end").strip().lower()
+
+    if ev == "comeback":
+        txt = (
+            f"Pulled off wild {swing:.1f} swing comeback in {op_phrase}"
+            if player_won
+            else f"Flipped {swing:.1f} swing comeback on them in {op_phrase}"
+        )
+        salience = min(10.0, 7.5 + swing * 0.25)
+    elif ev == "promotion_win":
+        txt = (
+            f"Promoted a pawn to win their {op_phrase} game"
+            if player_won
+            else f"Won via pawn promotion against them in {op_phrase}"
+        )
+        salience = 8.4
+    elif ev == "streak_win":
+        txt = f"{who} hit a {max(3, stk)}-game win streak vs Shiro"
+        salience = min(9.6, 7.2 + stk * 0.35)
+    elif ev == "streak_loss":
+        txt = f"Shiro crushed them {max(3, stk)} games in a row"
+        salience = min(9.0, 6.8 + stk * 0.3)
+    elif ev == "rematch":
+        txt = f"Rematched returning rival {who} in {op_phrase}"
+        salience = 6.2
+    elif ev == "upset_win":
+        txt = f"Lost to their {op_phrase} trap"
+        salience = 7.4
+    elif ev == "dominant_loss":
+        txt = f"Outplayed them cleanly in {op_phrase}"
+        salience = 6.0
+    else:
+        txt = f"Lost a close battle in {op_phrase}" if player_won else f"Won a fun battle in {op_phrase}"
+        salience = 3.8
+
+    return trim_summary_words(txt, EPISODIC_SUMMARY_MAX_WORDS), round(salience, 2)
+
+
+def format_bond_memory_block(relationship: dict[str, Any], memory: Optional[dict[str, Any]] = None) -> str:
+    games = int(relationship.get("games_played", 0) or 0)
+    wins = int(relationship.get("wins", 0) or 0)
+    losses = int(relationship.get("losses", 0) or 0)
+    aff = clamp_affinity(relationship.get("affinity", 0.0))
+    res = clamp_respect(relationship.get("respect", 25.0))
+    t_info = resolve_relationship_tier(games, aff, res)
+    res_tag = "High-Respect" if res >= 60.0 else ("Low-Respect" if res < 30.0 else "Balanced")
+    extra = ", Rival-Dere" if t_info["is_rival_dere"] else (", Grudge" if t_info["is_grudge"] else "")
+    bond_part = f"[BOND] {games}g (You {wins}-{losses}), {t_info['tier']}, {res_tag}{extra}"
+    if isinstance(memory, dict) and str(memory.get("summary_en", "")).strip():
+        short_mem = trim_summary_words(str(memory["summary_en"]), 12)
+        return f"{bond_part} | [MEMORY] {short_mem}"
+    return bond_part
+
+
+_KATANA_TAG_TOKEN_RE = re.compile(r"(\[(?:/)?(?:shake|wave|glitch)\]|\[pause\])", re.IGNORECASE)
+
+
+def strip_dialogue_tags(text: str) -> str:
+    """
+    Strip ALL Katana ZERO dialogue tags cleanly so raw tags NEVER leak to Lichess public chat.
+    Handles [shake]...[/shake], [wave]...[/wave], [glitch]...[/glitch], and [pause].
+    """
+    if not text:
+        return ""
+    cleaned = _KATANA_TAG_TOKEN_RE.sub("", str(text))
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
+    """
+    Safely parse Katana ZERO emotion tags into typed segments:
+      { "text": "...", "effect": "none"|"shake"|"wave"|"glitch" } or { "text": "", "effect": "pause" }.
+    Malformed/unclosed tags never raise and never leak raw bracket tokens.
+    """
+    raw = str(text or "")
+    if not raw:
+        return []
+    tokens = _KATANA_TAG_TOKEN_RE.split(raw)
+    segments: list[dict[str, str]] = []
+    stack: list[str] = []
+    for tok in tokens:
+        if not tok:
+            continue
+        low = tok.lower()
+        if low == "[pause]":
+            segments.append({"text": "", "effect": "pause"})
+            continue
+        if low in ("[shake]", "[wave]", "[glitch]"):
+            stack.append(low[1:-1])
+            continue
+        if low in ("[/shake]", "[/wave]", "[/glitch]"):
+            closing = low[2:-1]
+            if closing in stack:
+                # Pop back to matching tag safely
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx] == closing:
+                        stack.pop(idx)
+                        break
+            continue
+        cur_eff = stack[-1] if stack else "none"
+        segments.append({"text": tok, "effect": cur_eff})
+    return segments
+
+
+def detect_signature_gambit_tag(opening_tag: str = "") -> str:
+    low = str(opening_tag or "").strip().lower()
+    if not low:
+        return ""
+    if "king" in low or "muzio" in low or "falkbeer" in low:
+        return "kings_gambit"
+    if "morra" in low or "smith" in low:
+        return "smith_morra"
+    if "stafford" in low or "rousseau" in low or "petrov" in low:
+        return "stafford"
+    if "budapest" in low or "fajarowicz" in low:
+        return "budapest"
+    return ""
+
+
+def default_gambit_history() -> dict[str, dict[str, int]]:
+    return {
+        gk: {"seen": 0, "accepted": 0, "declined": 0, "wins": 0, "losses": 0, "draws": 0}
+        for gk in SIGNATURE_GAMBITS
+    }
+
+
+def _normalize_gambit_history(raw: Any) -> dict[str, dict[str, int]]:
+    out = default_gambit_history()
+    if not isinstance(raw, dict):
+        return out
+    for gk in SIGNATURE_GAMBITS:
+        src = raw.get(gk)
+        if not isinstance(src, dict):
+            continue
+        out[gk] = {
+            "seen": max(0, int(src.get("seen", 0) or 0)),
+            "accepted": max(0, int(src.get("accepted", 0) or 0)),
+            "declined": max(0, int(src.get("declined", 0) or 0)),
+            "wins": max(0, int(src.get("wins", 0) or 0)),
+            "losses": max(0, int(src.get("losses", 0) or 0)),
+            "draws": max(0, int(src.get("draws", 0) or 0)),
+        }
+    return out
+
+
+def format_gambit_lore_block(
+    relationship: dict[str, Any],
+    active_gambit_tag: str = "",
+    memory: Optional[dict[str, Any]] = None,
+) -> str:
+    """Compact [BOND] + [GAMBIT_LORE] + [MEMORY] block matching active signature gambit."""
+    base = format_bond_memory_block(relationship, None)
+    g_key = detect_signature_gambit_tag(active_gambit_tag) if active_gambit_tag not in SIGNATURE_GAMBITS else active_gambit_tag
+    gh = _normalize_gambit_history(relationship.get("gambit_history"))
+    parts = [base]
+    if g_key and g_key in gh:
+        st = gh[g_key]
+        if st["seen"] > 0:
+            lbl = SIGNATURE_GAMBIT_LABELS.get(g_key, g_key)
+            parts.append(
+                f"[GAMBIT_LORE] {lbl}: {st['seen']}g A{st['accepted']}/D{st['declined']} W{st['wins']}-L{st['losses']}"
+            )
+    if isinstance(memory, dict) and str(memory.get("summary_en", "")).strip():
+        short_mem = trim_summary_words(str(memory["summary_en"]), 12)
+        parts.append(f"[MEMORY] {short_mem}")
+    return " | ".join(parts)
+
+
+def _sqlite_ensure_col(cursor: sqlite3.Cursor, table: str, column: str, col_ddl: str) -> None:
+    existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in existing:
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
+
+
+def ensure_relational_schema_v4(cursor: sqlite3.Cursor) -> None:
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS player_relationships ("
+        "opponent_id TEXT PRIMARY KEY, "
+        "games_played INTEGER DEFAULT 0, "
+        "wins INTEGER DEFAULT 0, "
+        "losses INTEGER DEFAULT 0, "
+        "draws INTEGER DEFAULT 0, "
+        "streak INTEGER DEFAULT 0, "
+        "affinity REAL DEFAULT 0.0, "
+        "respect REAL DEFAULT 25.0, "
+        "known_habits_json TEXT DEFAULT '[]', "
+        "opening_counts_json TEXT DEFAULT '{}', "
+        "queen_trade_opps INTEGER DEFAULT 0, "
+        "queen_trade_taken INTEGER DEFAULT 0, "
+        "blunder_phases_json TEXT DEFAULT '{}', "
+        "gambit_history_json TEXT DEFAULT '{}', "
+        "updated_ts REAL DEFAULT 0.0)"
+    )
+    _sqlite_ensure_col(cursor, "player_relationships", "gambit_history_json", "TEXT DEFAULT '{}'")
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS episodic_memories ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "opponent_id TEXT DEFAULT 'local_player', "
+        "opening_tag TEXT DEFAULT '', "
+        "gambit_tag TEXT DEFAULT '', "
+        "event_type TEXT DEFAULT 'game_end', "
+        "summary_en TEXT DEFAULT '', "
+        "salience_score REAL DEFAULT 1.0, "
+        "created_at REAL DEFAULT 0.0, "
+        "last_recalled_at REAL DEFAULT 0.0, "
+        "last_recalled_game_key TEXT DEFAULT '')"
+    )
+    _sqlite_ensure_col(cursor, "episodic_memories", "gambit_tag", "TEXT DEFAULT ''")
+
+
+def db_get_relationship(conn: sqlite3.Connection, opponent_id: str = DEFAULT_OPPONENT_ID) -> dict[str, Any]:
+    opp = normalize_opponent_id(opponent_id)
+    ensure_relational_schema_v4(conn.cursor())
+    row = conn.execute(
+        "SELECT opponent_id, games_played, wins, losses, draws, streak, affinity, respect, "
+        "known_habits_json, opening_counts_json, queen_trade_opps, queen_trade_taken, "
+        "blunder_phases_json, gambit_history_json, updated_ts "
+        "FROM player_relationships WHERE opponent_id=?",
+        (opp,),
+    ).fetchone()
+    if not row:
+        t_info = resolve_relationship_tier(0, 0.0, 25.0)
+        return {
+            "opponent_id": opp,
+            "games_played": 0,
+            "wins": 0,
+            "losses": 0,
+            "draws": 0,
+            "streak": 0,
+            "affinity": 0.0,
+            "respect": 25.0,
+            "known_habits": [],
+            "opening_counts": {},
+            "queen_trade_opps": 0,
+            "queen_trade_taken": 0,
+            "blunder_phases": {"opening": 0, "middlegame": 0, "endgame": 0},
+            "gambit_history": default_gambit_history(),
+            "updated_ts": 0.0,
+            **t_info,
+        }
+    try:
+        habits = json.loads(row[8] or "[]")
+        if not isinstance(habits, list):
+            habits = []
+    except Exception:
+        habits = []
+    try:
+        op_counts = json.loads(row[9] or "{}")
+        if not isinstance(op_counts, dict):
+            op_counts = {}
+    except Exception:
+        op_counts = {}
+    try:
+        bp = json.loads(row[12] or "{}")
+        if not isinstance(bp, dict):
+            bp = {}
+    except Exception:
+        bp = {}
+    try:
+        gh_raw = json.loads(row[13] or "{}")
+    except Exception:
+        gh_raw = {}
+    games_played = int(row[1] or 0)
+    aff = clamp_affinity(row[6] or 0.0)
+    res = clamp_respect(row[7] if row[7] is not None else 25.0)
+    t_info = resolve_relationship_tier(games_played, aff, res)
+    return {
+        "opponent_id": str(row[0]),
+        "games_played": games_played,
+        "wins": int(row[2] or 0),
+        "losses": int(row[3] or 0),
+        "draws": int(row[4] or 0),
+        "streak": int(row[5] or 0),
+        "affinity": aff,
+        "respect": res,
+        "known_habits": [str(h) for h in habits][:HABITS_MAX_COUNT],
+        "opening_counts": op_counts,
+        "queen_trade_opps": int(row[10] or 0),
+        "queen_trade_taken": int(row[11] or 0),
+        "blunder_phases": {
+            "opening": int(bp.get("opening", 0) or 0),
+            "middlegame": int(bp.get("middlegame", 0) or 0),
+            "endgame": int(bp.get("endgame", 0) or 0),
+        },
+        "gambit_history": _normalize_gambit_history(gh_raw),
+        "updated_ts": float(row[14] or 0.0),
+        **t_info,
+    }
+
+
+def _db_upsert_relationship(conn: sqlite3.Connection, rel: dict[str, Any]) -> None:
+    ensure_relational_schema_v4(conn.cursor())
+    conn.execute(
+        "INSERT INTO player_relationships "
+        "(opponent_id, games_played, wins, losses, draws, streak, affinity, respect, "
+        "known_habits_json, opening_counts_json, queen_trade_opps, queen_trade_taken, "
+        "blunder_phases_json, gambit_history_json, updated_ts) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(opponent_id) DO UPDATE SET "
+        "games_played=excluded.games_played, wins=excluded.wins, losses=excluded.losses, draws=excluded.draws, "
+        "streak=excluded.streak, affinity=excluded.affinity, respect=excluded.respect, "
+        "known_habits_json=excluded.known_habits_json, opening_counts_json=excluded.opening_counts_json, "
+        "queen_trade_opps=excluded.queen_trade_opps, queen_trade_taken=excluded.queen_trade_taken, "
+        "blunder_phases_json=excluded.blunder_phases_json, gambit_history_json=excluded.gambit_history_json, "
+        "updated_ts=excluded.updated_ts",
+        (
+            rel["opponent_id"],
+            int(rel["games_played"]),
+            int(rel["wins"]),
+            int(rel["losses"]),
+            int(rel["draws"]),
+            int(rel["streak"]),
+            float(rel["affinity"]),
+            float(rel["respect"]),
+            json.dumps(list(rel.get("known_habits") or [])[:HABITS_MAX_COUNT], ensure_ascii=False),
+            json.dumps(dict(rel.get("opening_counts") or {}), ensure_ascii=False),
+            int(rel.get("queen_trade_opps", 0)),
+            int(rel.get("queen_trade_taken", 0)),
+            json.dumps(dict(rel.get("blunder_phases") or {}), ensure_ascii=False),
+            json.dumps(_normalize_gambit_history(rel.get("gambit_history")), ensure_ascii=False),
+            float(rel.get("updated_ts", time.time())),
+        ),
+    )
+    conn.commit()
+
+
+def db_apply_relationship_interaction(
+    conn: sqlite3.Connection,
+    opponent_id: str,
+    event: str,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    rel = db_get_relationship(conn, opponent_id)
+    aff, res = apply_relational_interaction_delta(rel["affinity"], rel["respect"], event)
+    rel["affinity"] = aff
+    rel["respect"] = res
+    rel["updated_ts"] = float(time.time() if now_ts is None else now_ts)
+    _db_upsert_relationship(conn, rel)
+    return db_get_relationship(conn, opponent_id)
+
+
+def db_record_game_relationship(
+    conn: sqlite3.Connection,
+    opponent_id: str = DEFAULT_OPPONENT_ID,
+    outcome: str = "draw",
+    opening_tag: str = "",
+    queen_trade_opps: int = 0,
+    queen_trade_taken: int = 0,
+    blunder_phase: str = "",
+    gambit_played: bool = False,
+    gambit_tag: str = "",
+    gambit_accepted: Optional[bool] = None,
+    brilliant_cnt: int = 0,
+    blunder_cnt: int = 0,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    rel = db_get_relationship(conn, opponent_id)
+    out = str(outcome or "draw").strip().lower()
+    rel["games_played"] += 1
+    if out in ("player_win", "win"):
+        rel["wins"] += 1
+        rel["streak"] = rel["streak"] + 1 if rel["streak"] >= 0 else 1
+        rel["respect"] += 8.0
+        rel["affinity"] += 1.5
+    elif out in ("player_loss", "loss"):
+        rel["losses"] += 1
+        rel["streak"] = rel["streak"] - 1 if rel["streak"] <= 0 else -1
+        rel["respect"] -= 1.0
+        rel["affinity"] += 0.5
+    else:
+        rel["draws"] += 1
+        rel["streak"] = 0
+        rel["respect"] += 2.0
+        rel["affinity"] += 2.0
+
+    if gambit_played:
+        rel["affinity"] += 4.0
+        rel["respect"] += 2.0
+    rel["respect"] += min(3, max(0, int(brilliant_cnt or 0))) * 4.0
+    rel["respect"] -= min(3, max(0, int(blunder_cnt or 0))) * 2.0
+    rel["affinity"] = clamp_affinity(rel["affinity"])
+    rel["respect"] = clamp_respect(rel["respect"])
+
+    op_clean = str(opening_tag or "").strip()[:28]
+    if op_clean:
+        rel["opening_counts"][op_clean] = int(rel["opening_counts"].get(op_clean, 0) or 0) + 1
+    g_key = gambit_tag if gambit_tag in SIGNATURE_GAMBITS else detect_signature_gambit_tag(gambit_tag or op_clean)
+    gh = _normalize_gambit_history(rel.get("gambit_history"))
+    if g_key in gh:
+        entry = gh[g_key]
+        entry["seen"] += 1
+        if gambit_accepted is True:
+            entry["accepted"] += 1
+        elif gambit_accepted is False:
+            entry["declined"] += 1
+        if out in ("player_win", "win"):
+            entry["wins"] += 1
+        elif out in ("player_loss", "loss"):
+            entry["losses"] += 1
+        else:
+            entry["draws"] += 1
+    rel["gambit_history"] = gh
+    rel["queen_trade_opps"] += max(0, int(queen_trade_opps or 0))
+    rel["queen_trade_taken"] += max(0, int(queen_trade_taken or 0))
+    bp_key = str(blunder_phase or "").strip().lower()
+    if bp_key in ("opening", "middlegame", "endgame"):
+        rel["blunder_phases"][bp_key] = int(rel["blunder_phases"].get(bp_key, 0) or 0) + 1
+    rel["known_habits"] = extract_known_habits(
+        rel["opening_counts"],
+        rel["queen_trade_opps"],
+        rel["queen_trade_taken"],
+        rel["blunder_phases"],
+    )
+    rel["updated_ts"] = float(time.time() if now_ts is None else now_ts)
+    _db_upsert_relationship(conn, rel)
+    return db_get_relationship(conn, opponent_id)
+
+
+def db_record_episodic_memory(
+    conn: sqlite3.Connection,
+    opponent_id: str = DEFAULT_OPPONENT_ID,
+    event_type: str = "game_end",
+    opening_tag: str = "",
+    gambit_tag: str = "",
+    summary_en: str = "",
+    salience_score: Optional[float] = None,
+    max_eval_swing: float = 0.0,
+    streak: int = 0,
+    player_won: bool = False,
+    created_at: Optional[float] = None,
+    max_lru: int = EPISODIC_MAX_LRU,
+) -> dict[str, Any]:
+    ensure_relational_schema_v4(conn.cursor())
+    opp = normalize_opponent_id(opponent_id)
+    op_tag = str(opening_tag or "").strip()[:28]
+    g_tag = gambit_tag if gambit_tag in SIGNATURE_GAMBITS else detect_signature_gambit_tag(gambit_tag or op_tag)
+    built_sum, built_sal = build_episodic_summary_en(
+        event_type=event_type,
+        opening_tag=op_tag,
+        max_eval_swing=max_eval_swing,
+        streak=streak,
+        opponent_id=opp,
+        player_won=player_won,
+    )
+    final_sum = trim_summary_words(summary_en or built_sum, EPISODIC_SUMMARY_MAX_WORDS)
+    final_sal = float(built_sal if salience_score is None else max(0.5, min(10.0, float(salience_score))))
+    ts = float(time.time() if created_at is None else created_at)
+    cur = conn.execute(
+        "INSERT INTO episodic_memories "
+        "(opponent_id, opening_tag, gambit_tag, event_type, summary_en, salience_score, created_at, last_recalled_at, last_recalled_game_key) "
+        "VALUES (?,?,?,?,?,?,?,0.0,'')",
+        (opp, op_tag, g_tag, str(event_type or "game_end").strip().lower(), final_sum, round(final_sal, 2), ts),
+    )
+    new_id = int(cur.lastrowid or 0)
+    # LRU prune: keep max_lru (80) highest-salience (tie-break newest created_at, id)
+    cap = max(1, int(max_lru or EPISODIC_MAX_LRU))
+    conn.execute(
+        "DELETE FROM episodic_memories WHERE id NOT IN ("
+        "SELECT id FROM episodic_memories ORDER BY salience_score DESC, created_at DESC, id DESC LIMIT ?)",
+        (cap,),
+    )
+    conn.commit()
+    return {
+        "id": new_id,
+        "opponent_id": opp,
+        "opening_tag": op_tag,
+        "gambit_tag": g_tag,
+        "event_type": str(event_type or "game_end").strip().lower(),
+        "summary_en": final_sum,
+        "salience_score": round(final_sal, 2),
+        "created_at": ts,
+        "last_recalled_at": 0.0,
+        "last_recalled_game_key": "",
+    }
+
+
+def db_get_relevant_episodic_memory(
+    conn: sqlite3.Connection,
+    opponent_id: str = DEFAULT_OPPONENT_ID,
+    opening_tag: str = "",
+    gambit_tag: str = "",
+    game_key: str = "",
+    exclude_ids: Optional[set[int]] = None,
+) -> Optional[dict[str, Any]]:
+    ensure_relational_schema_v4(conn.cursor())
+    opp = normalize_opponent_id(opponent_id)
+    op_low = str(opening_tag or "").strip().lower()
+    g_match = gambit_tag if gambit_tag in SIGNATURE_GAMBITS else detect_signature_gambit_tag(gambit_tag or opening_tag)
+    g_key = str(game_key or "").strip()
+    excl = set(exclude_ids or ())
+    rows = conn.execute(
+        "SELECT id, opponent_id, opening_tag, gambit_tag, event_type, summary_en, salience_score, created_at, last_recalled_at, last_recalled_game_key "
+        "FROM episodic_memories ORDER BY salience_score DESC, created_at DESC"
+    ).fetchall()
+    best: Optional[dict[str, Any]] = None
+    best_rank = -999.0
+    for r in rows:
+        mid = int(r[0])
+        if mid in excl:
+            continue
+        if g_key and str(r[9] or "") == g_key:
+            continue
+        r_opp = str(r[1] or DEFAULT_OPPONENT_ID)
+        r_op = str(r[2] or "")
+        r_gt = str(r[3] or "")
+        rank = float(r[6] or 0.0)
+        if r_opp == opp:
+            rank += 5.0
+        elif opp != DEFAULT_OPPONENT_ID and r_opp != opp:
+            rank -= 2.0
+        if g_match and r_gt == g_match:
+            rank += 4.0
+        elif op_low and r_op and (op_low in r_op.lower() or r_op.lower() in op_low):
+            rank += 3.0
+        if rank > best_rank:
+            best_rank = rank
+            best = {
+                "id": mid,
+                "opponent_id": r_opp,
+                "opening_tag": r_op,
+                "gambit_tag": r_gt,
+                "event_type": str(r[4] or "game_end"),
+                "summary_en": str(r[5] or ""),
+                "salience_score": float(r[6] or 0.0),
+                "created_at": float(r[7] or 0.0),
+                "last_recalled_at": float(r[8] or 0.0),
+                "last_recalled_game_key": str(r[9] or ""),
+            }
+    return best
+
+
+def db_mark_memory_recalled(
+    conn: sqlite3.Connection,
+    memory_id: int,
+    game_key: str = "",
+    now_ts: Optional[float] = None,
+) -> None:
+    ts = float(time.time() if now_ts is None else now_ts)
+    conn.execute(
+        "UPDATE episodic_memories SET last_recalled_at=?, last_recalled_game_key=? WHERE id=?",
+        (ts, str(game_key or ""), int(memory_id)),
+    )
+    conn.commit()
+
+
+def db_get_bond_memory_snapshot(
+    conn: sqlite3.Connection,
+    opponent_id: str = DEFAULT_OPPONENT_ID,
+    top_k: int = 3,
+) -> dict[str, Any]:
+    ensure_relational_schema_v4(conn.cursor())
+    rel = db_get_relationship(conn, opponent_id)
+    opp = rel["opponent_id"]
+    rows = conn.execute(
+        "SELECT id, opponent_id, opening_tag, gambit_tag, event_type, summary_en, salience_score, created_at, last_recalled_at, last_recalled_game_key "
+        "FROM episodic_memories WHERE opponent_id=? ORDER BY salience_score DESC, created_at DESC LIMIT ?",
+        (opp, max(1, int(top_k))),
+    ).fetchall()
+    if not rows:
+        rows = conn.execute(
+            "SELECT id, opponent_id, opening_tag, gambit_tag, event_type, summary_en, salience_score, created_at, last_recalled_at, last_recalled_game_key "
+            "FROM episodic_memories ORDER BY salience_score DESC, created_at DESC LIMIT ?",
+            (max(1, int(top_k)),),
+        ).fetchall()
+    mems = [
+        {
+            "id": int(r[0]),
+            "opponent_id": str(r[1]),
+            "opening_tag": str(r[2]),
+            "gambit_tag": str(r[3]),
+            "event_type": str(r[4]),
+            "summary_en": str(r[5]),
+            "salience_score": float(r[6] or 0.0),
+            "created_at": float(r[7] or 0.0),
+            "last_recalled_at": float(r[8] or 0.0),
+            "last_recalled_game_key": str(r[9] or ""),
+        }
+        for r in rows
+    ]
+    return {"relationship": rel, "top_memories": mems}
+
+
+def db_clear_relational_memory(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM player_relationships")
+    conn.execute("DELETE FROM episodic_memories")
+    conn.commit()
+
+
+IDLE_CHATTER_BANK_EN: dict[str, list[str]] = {
+    "TRICKSTER": [
+        "[wave]La la la~[/wave] did your mouse freeze, or are you writing a novel over there?",
+        "Wait [pause] I am literally humming the elevator song right now~",
+        "Ooh, staring at the board like it owes you rent? Pick a square already ☆",
+        "My brain just wandered off to grab iced matcha... [wave]still waiting on you~[/wave]",
+        "Chat says your cursor went on vacation. Send it back whenever you are ready ♡",
+    ],
+    "YANDERE_BERSERK": [
+        "[shake]*tap tap tap*[/shake] hurry up... my patience is melting like butter.",
+        "Do not make me wait too long [pause] [glitch]you will regret stalling.[/glitch]",
+        "Tick. Tock. Every extra second makes me want to rip open your kingside.",
+        "[shake]Still thinking?[/shake] Cute. I already picked my next three sacrifices.",
+    ],
+    "SLEEPY_DEREDERE": [
+        "[wave]*yawn*...[/wave] kinda craving warm milk tea and melon bread right now ♡",
+        "Late vibes feel cozy [pause] take your time, I am half curled up in my hoodie~",
+        "Mmm... my eyelids are doing tempo drops too. Want a tiny snack break? ♡",
+        "Quiet little lull right here... kinda peaceful listening to the rain outside.",
+    ],
+    "COLD_PRODIGY": [
+        "Silence does not alter the evaluation.",
+        "Time spent hesitating [pause] only lowers accuracy.",
+        "An empty clock says nothing. Make your decision.",
+        "Hesitation is just fear disguised as calculation.",
+    ],
+}
+
+IDLE_CHATTER_BANK_VI: dict[str, list[str]] = {
+    "TRICKSTER": [
+        "[wave]La la la~[/wave] chuột anh bị đóng băng rồi hay đang soạn thơ thế?",
+        "Đợi chút [pause] em đang nghêu ngao nhạc thang máy chờ anh luôn nè~",
+        "Nhìn bàn cờ đắm đuối thế kia, coi chừng em tung hỏa mù cho rối não nha ☆",
+        "Đầu em vừa trôi qua tiệm trà sữa mất tiêu... [wave]quay lại lẹ nha anh~[/wave]",
+    ],
+    "YANDERE_BERSERK": [
+        "[shake]*cộc cộc cộc*[/shake] gõ ngón tay lên bàn nãy giờ rồi đó... nhanh lên nào.",
+        "Đừng câu giờ quá lâu nha [pause] [glitch]em mà mất kiên nhẫn là toang đó.[/glitch]",
+        "[shake]Vẫn chưa xong à?[/shake] Em chọn sẵn ba nước thí quân tiếp theo rồi đấy.",
+    ],
+    "SLEEPY_DEREDERE": [
+        "[wave]*ngáp nhẹ*...[/wave] tự dưng thèm trà sữa ấm với bánh ngọt quá đi ♡",
+        "Không khí chill ghê [pause] anh cứ thong thả nghĩ nha, em hơi buồn ngủ xíu rồi~",
+        "Mắt em hơi díp lại rồi nè... [wave]nhưng ngồi đánh cùng anh vẫn thích nhất ♡[/wave]",
+    ],
+    "COLD_PRODIGY": [
+        "Im lặng không làm thay đổi thế cờ.",
+        "Suy nghĩ quá lâu [pause] chỉ làm tăng sai số.",
+        "Chiếc đồng hồ không chờ đợi. Hãy chọn nước đi.",
+    ],
+}
+
+ARROW_BANTER_BANK_EN: dict[str, list[str]] = {
+    "TRICKSTER": ["[wave]See this arrow?[/wave] Try stopping it~", "Just sketched a cheeky idea [pause] totally not a trap ☆"],
+    "YANDERE_BERSERK": ["[shake]Look at that arrow.[/shake] My target is locked right on it.", "[glitch]Right there.[/glitch] Defend it if you can."],
+    "SLEEPY_DEREDERE": ["Boop~ drew a tiny arrow right there so we can study it together ♡"],
+    "COLD_PRODIGY": ["Note the marked line. It is the critical axis."],
+}
+
+ARROW_BANTER_BANK_VI: dict[str, list[str]] = {
+    "TRICKSTER": ["[wave]Thấy mũi tên này không?[/wave] Thử cản đi xem nào~", "Em vẽ nhẹ một mũi tên nè [pause] chắc không phải bẫy đâu ☆"],
+    "YANDERE_BERSERK": ["[shake]Nhìn mũi tên đó đi.[/shake] Em khóa mục tiêu ngay đấy rồi.", "[glitch]Đúng ô này.[/glitch] Đỡ được thì thử đỡ đi xem nào."],
+    "SLEEPY_DEREDERE": ["Boop~ em vẽ mũi tên nhỏ ở đó cho dễ nhìn ý đồ nè ♡"],
+    "COLD_PRODIGY": ["Chú ý đường vừa đánh dấu. Đó là trục chính."],
+}
+
+
+def format_arrow_drawn_tag(arrows: Optional[list[tuple[str, str]]]) -> str:
+    if not arrows:
+        return ""
+    f_sq, t_sq = str(arrows[0][0] or "").strip().lower(), str(arrows[0][1] or "").strip().lower()
+    if len(f_sq) == 2 and len(t_sq) == 2 and f_sq != t_sq:
+        return f"[ARROW_DRAWN: {f_sq}->{t_sq}]"
+    return ""
+
+
+def pick_idle_chatter_line(
+    facet: str = "TRICKSTER",
+    lang: str = "en",
+    recent_lines: Optional[list[str]] = None,
+    affinity: float = 0.0,
+    is_late_night: bool = False,
+    arrow_tag: str = "",
+) -> str:
+    f_key = str(facet or "TRICKSTER").upper()
+    if f_key not in IDLE_CHATTER_BANK_EN:
+        f_key = "TRICKSTER"
+    is_vi = str(lang or "en").lower() == "vi"
+    recent_set = {str(x or "").strip().lower() for x in (recent_lines or [])}
+
+    if arrow_tag:
+        src_arrow = (ARROW_BANTER_BANK_VI if is_vi else ARROW_BANTER_BANK_EN)[f_key]
+        fresh_a = [x for x in src_arrow if x.strip().lower() not in recent_set]
+        pool_a = fresh_a or src_arrow
+        return random.choice(pool_a)
+
+    pool = list((IDLE_CHATTER_BANK_VI if is_vi else IDLE_CHATTER_BANK_EN)[f_key])
+    if is_late_night and f_key != "COLD_PRODIGY":
+        pool.append(
+            "[wave]Khuya rồi đó anh ơi...[/wave] đánh nốt ván này nhớ ngủ sớm nhé ♡"
+            if is_vi
+            else "[wave]Getting late, senpai...[/wave] promise to sleep right after this game ♡"
+        )
+    if float(affinity or 0.0) >= 40.0 and f_key != "COLD_PRODIGY":
+        pool.append(
+            "Quen đánh với anh rồi [pause] tự dưng thấy chẳng muốn đổi đối thủ khác luôn ♡"
+            if is_vi
+            else "Got way too used to playing you [pause] kinda refuse to queue anyone else ♡"
+        )
+    fresh = [x for x in pool if x.strip().lower() not in recent_set]
+    return random.choice(fresh or pool)
+
+
 

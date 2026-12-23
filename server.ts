@@ -9,20 +9,211 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const NVIDIA_NIM_ENDPOINT = 'https://integrate.api.nvidia.com/v1/chat/completions';
-const SHIRO_MODEL = 'qwen/qwen4-35b-a3b';
+const DEFAULT_NIM_MODELS = [
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3.5-bolt-e4b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+] as const;
+const SHIRO_MODEL = DEFAULT_NIM_MODELS[0];
+const LOCAL_LLM_DEFAULT_URL = 'http://127.0.0.1:11434';
+const DEFAULT_LOCAL_MODEL = 'qwen3.5:4b';
+const LOCAL_PROBE_TIMEOUT_MS = 250;
+const LOCAL_LLM_KEEP_ALIVE = '30m';
+const LOCAL_LLM_NUM_CTX = 2048;
+const LOCAL_TOKEN_CEILING = 380;
+const CLOUD_TOKEN_CEILING = 220;
+const MODEL_COOLDOWN_MS = 180_000;
+const TTFT_TIMEOUT_MS = 2200;
+const FAILOVER_HTTP_STATUSES = new Set([202, 429, 500, 502, 503, 504]);
 const HARD_TIMEOUT_MS = 3500;
-const MAX_TOKENS = 90;
-const TEMPERATURE = 0.75;
+const ASYNC_TALK_TIMEOUT_MS = 4500;
+const MAX_TOKENS = 75;
+const TEMPERATURE = 0.78;
+const TOP_P = 0.9;
+const FREQUENCY_PENALTY = 0.35;
+const PRESENCE_PENALTY = 0.15;
+
+type LlmProviderMode = 'local' | 'offline';
+
+function normalizeLlmProvider(v: unknown): LlmProviderMode {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  if (s === 'offline' || s === 'off' || s === 'none' || s === 'nim_cloud' || s === 'cloud' || s === 'nim') {
+    return 'offline';
+  }
+  return 'local';
+}
+
+function isLmStudioUrl(url: string): boolean {
+  const low = url.toLowerCase();
+  return low.includes(':1234') || low.endsWith('/v1');
+}
+
+function pickLightweightLocalModel(names: string[], preferred: string): string {
+  if (names.length === 0) return '';
+  const prefLow = preferred.toLowerCase();
+  const exact = names.find((m) => m.toLowerCase() === prefLow || m.toLowerCase().startsWith(prefLow));
+  if (exact) return exact;
+  const hints = ['3b', '4b', 'e4b', '2b', '1.5b', '1b', 'mini', '7b', '8b'];
+  for (const h of hints) {
+    const found = names.find((m) => m.toLowerCase().includes(h));
+    if (found) return found;
+  }
+  return names[0];
+}
+
+async function probeLocalLlm(
+  baseUrl = LOCAL_LLM_DEFAULT_URL,
+  preferredModel = DEFAULT_LOCAL_MODEL,
+  timeoutMs = LOCAL_PROBE_TIMEOUT_MS
+): Promise<{
+  ok: boolean;
+  engine: 'ollama' | 'lmstudio';
+  model: string;
+  latencyMs: number;
+  reason: string;
+}> {
+  const cleanUrl = (baseUrl || LOCAL_LLM_DEFAULT_URL).trim().replace(/\/+$/, '');
+  const isLm = isLmStudioUrl(cleanUrl);
+  const probeUrl = isLm
+    ? cleanUrl.endsWith('/v1')
+      ? `${cleanUrl}/models`
+      : `${cleanUrl}/v1/models`
+    : `${cleanUrl}/api/tags`;
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort('probe_timeout'), Math.max(50, Math.min(2000, timeoutMs)));
+  try {
+    const r = await fetch(probeUrl, { method: 'GET', signal: ctrl.signal, headers: { Accept: 'application/json' } });
+    if (!r.ok) {
+      return { ok: false, engine: isLm ? 'lmstudio' : 'ollama', model: '', latencyMs: Date.now() - t0, reason: `http_${r.status}` };
+    }
+    const data = (await r.json()) as { models?: Array<{ name?: string }>; data?: Array<{ id?: string }> };
+    const names = isLm
+      ? (Array.isArray(data?.data) ? data.data.map((x) => String(x?.id || '')).filter(Boolean) : [])
+      : (Array.isArray(data?.models) ? data.models.map((x) => String(x?.name || '')).filter(Boolean) : []);
+    const chosen = pickLightweightLocalModel(names, preferredModel);
+    return {
+      ok: Boolean(chosen),
+      engine: isLm ? 'lmstudio' : 'ollama',
+      model: chosen,
+      latencyMs: Date.now() - t0,
+      reason: chosen ? '' : 'no_models_pulled',
+    };
+  } catch {
+    return { ok: false, engine: isLm ? 'lmstudio' : 'ollama', model: '', latencyMs: Date.now() - t0, reason: 'unreachable' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function trimMessagesToTokenCeiling(
+  msgList: Array<{ role: string; content: string }>,
+  ceiling: number
+): void {
+  const estTokens = () =>
+    Math.ceil(msgList.reduce((sum, m) => sum + m.content.length + 12, 0) / 3.2);
+  while (msgList.length > 2 && estTokens() >= ceiling) {
+    msgList.splice(1, 1);
+  }
+  if (msgList.length > 0 && estTokens() >= ceiling) {
+    const last = msgList[msgList.length - 1];
+    last.content = last.content.replace(/\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$/, '').trim();
+  }
+  if (msgList.length > 0 && estTokens() >= ceiling) {
+    const sysLen = msgList.length > 1 ? msgList[0].content.length : 0;
+    const last = msgList[msgList.length - 1];
+    const maxU = Math.max(60, Math.floor((ceiling - 1) * 3.2) - sysLen - 30);
+    last.content = last.content.slice(0, maxU).trim();
+  }
+}
+
+function readConfigNimModelOverride(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, 'chess_overlay_config.json');
+    if (!fs.existsSync(cfgPath)) return '';
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { shiro_nim_model?: unknown };
+    return typeof parsed?.shiro_nim_model === 'string' ? parsed.shiro_nim_model.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function resolveNimModels(): string[] {
+  const out: string[] = [];
+  const envOverride = (process.env.NVIDIA_NIM_MODEL || '').trim();
+  const cfgOverride = envOverride ? '' : readConfigNimModelOverride();
+  const override = envOverride || cfgOverride;
+  if (override) out.push(override);
+  for (const m of DEFAULT_NIM_MODELS) {
+    if (!out.includes(m)) out.push(m);
+  }
+  return out;
+}
+
+class ServerNimCircuitBreaker {
+  private readonly cooldownMs: number;
+  private cooldownUntil = new Map<string, number>();
+  private lastActiveModel: string = SHIRO_MODEL;
+
+  constructor(cooldownMs: number = MODEL_COOLDOWN_MS) {
+    this.cooldownMs = cooldownMs;
+  }
+
+  private prune(now: number): void {
+    for (const [m, until] of this.cooldownUntil.entries()) {
+      if (now >= until) this.cooldownUntil.delete(m);
+    }
+  }
+
+  markFailed(model: string, now: number = Date.now()): void {
+    this.cooldownUntil.set(model, now + this.cooldownMs);
+  }
+
+  markSuccess(model: string): void {
+    this.cooldownUntil.delete(model);
+    this.lastActiveModel = model;
+  }
+
+  getCandidates(models: string[], now: number = Date.now()): string[] {
+    this.prune(now);
+    return models.filter((m) => !this.cooldownUntil.has(m));
+  }
+
+  snapshot(models: string[], now: number = Date.now()): {
+    active_model: string;
+    last_active_model: string;
+    models: string[];
+    cooldowns: Record<string, number>;
+  } {
+    this.prune(now);
+    const cooldowns: Record<string, number> = {};
+    for (const m of models) {
+      const until = this.cooldownUntil.get(m);
+      if (until !== undefined && until > now) {
+        cooldowns[m] = Math.round(((until - now) / 1000) * 10) / 10;
+      }
+    }
+    const healthy = models.filter((m) => !this.cooldownUntil.has(m));
+    return {
+      active_model: healthy[0] ?? models[0] ?? SHIRO_MODEL,
+      last_active_model: this.lastActiveModel,
+      models,
+      cooldowns,
+    };
+  }
+}
 
 const SHIRO_SYSTEM_PROMPT =
   "Bạn là Kurogane Shiro, streamer cờ vua Anime dễ thương nhưng đánh Gambit cực gắt. " +
   "Xưng 'em', gọi 'anh'. Đã CHỐT CỨNG nước đi (không đổi nước, không đọc mã tọa độ robot). " +
-  "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó; không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. " +
+  "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó và nhắc ít nhất 1 chi tiết cụ thể (quân/ô/ăn/chiếu/kế hoạch); " +
+  "không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. " +
   "[KÝ ỨC MỜ NHẠT]: lẩm bẩm nhớ mang máng + chèn [HESITATE]. " +
   "SWEET_TRAP: hào hứng bắt thóp khi anh đi nước tự nhiên mà sụp thế. " +
   "Giọng STREAMER tự lẩm bẩm 1-2 câu ngắn (20-38 từ tiếng Việt). " +
-  "[CHỐNG LẶP]: Đổi cấu trúc câu mỗi lượt; cấm spam 'hihi~', 'nha ♡', 'anh ơi'. " +
-  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown.";
+  "Có thể gắn tối đa 1-2 tag cảm xúc [shake]...[/shake], [wave]...[/wave], [glitch]...[/glitch], [pause]. " +
+  "[CHỐNG LẶP]: Đổi cấu trúc mở câu; cấm lặp 'Hmph', 'Oh?', 'Predictable', 'hihi~', 'nha ♡', 'anh ơi' và tránh ý trong [RECENT_LINES_DO_NOT_REPEAT]. " +
+  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown/<think>.";
 
 const STYLE_ANGLE_SEEDS = [
   "Nói tỉnh bơ kiểu deadpan hơi phũ nhẹ, KHÔNG dùng 'hihi' hay tim.",
@@ -49,11 +240,13 @@ function drawAngleSeed(): string {
 }
 
 const SHIRO_SYSTEM_PROMPT_EN =
-  "You are Kurogane Shiro, English Chess VTuber (cute, sharp, teasing). " +
-  "Reply 100% English (even to Vietnamese). Move locked; never read UCI. " +
-  "Slang: juicer, hanging, hope chess, sacking the rook, tempo, dead lost, 'takes, takes, check'. " +
-  "Ban 'Great move!'. [FACT]=truth; [IF-PLAN]=hypothetical, never claim it happened! " +
-  "1-2 lines (<30 words), plain text, no JSON/markdown.";
+  "Kurogane Shiro, English Chess VTuber (cute, sharp). " +
+  "100% English (even to Vietnamese). Move locked, no UCI. " +
+  "Slang: juicer, hanging, hope chess, tempo, dead lost. " +
+  "Ban 'Great move!' & Hmph/Oh?/Predictable. " +
+  "[FACT]=truth(cite 1+); [IF-PLAN]=hypothetical. " +
+  "Optional 1 tag: [shake], [wave], [glitch], [pause]. " +
+  "1-2 lines(<30w), plain text, no JSON/<think>.";
 
 function normalizeChatLang(v: unknown): 'en' | 'vi' {
   const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
@@ -69,6 +262,79 @@ function clampNum(v: unknown, lo: number, hi: number, fallback: number): number 
 function cleanText(v: unknown, maxLen: number): string {
   if (typeof v !== 'string') return '';
   return v.replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function sanitizeErrorSnippet(raw: string, apiKey = ''): string {
+  let txt = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (apiKey) txt = txt.replaceAll(apiKey, '[REDACTED]');
+  txt = txt.replace(/nvapi-[A-Za-z0-9_\-]+/g, '[REDACTED]');
+  txt = txt.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  return txt.slice(0, 180);
+}
+
+function shouldDropReasoningEffort(status: number, bodySnippet: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const low = bodySnippet.toLowerCase();
+  if (!low) return false;
+  return (
+    low.includes('reasoning_effort') ||
+    low.includes('extra inputs are not permitted') ||
+    low.includes('unknown field') ||
+    low.includes('unexpected keyword') ||
+    low.includes('unrecognized') ||
+    low.includes('not supported')
+  );
+}
+
+function stripThinkingBlocks(rawText: string, hidePartialTail = false): string {
+  let s = String(rawText || '');
+  if (!s) return '';
+  s = s.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, '');
+  s = s.replace(/<think\b[^>]*>[\s\S]*$/gi, '');
+  if (hidePartialTail) {
+    s = s.replace(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/i, '');
+  }
+  return s.replace(/\s{2,}/g, ' ');
+}
+
+class ThinkTagStreamFilter {
+  private raw = '';
+  private emittedLen = 0;
+
+  push(delta: string): string {
+    this.raw += delta;
+    const cleaned = stripThinkingBlocks(this.raw, true);
+    if (cleaned.length <= this.emittedLen) return '';
+    const fresh = cleaned.slice(this.emittedLen);
+    this.emittedLen = cleaned.length;
+    return fresh;
+  }
+
+  flush(): string {
+    const cleaned = stripThinkingBlocks(this.raw, false);
+    if (cleaned.length <= this.emittedLen) return '';
+    const fresh = cleaned.slice(this.emittedLen);
+    this.emittedLen = cleaned.length;
+    return fresh;
+  }
+}
+
+function extractRecentAssistantLines(
+  recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>,
+  maxItems = 4,
+  maxChars = 44
+): string[] {
+  const out: string[] = [];
+  for (let i = recentHistory.length - 1; i >= 0; i--) {
+    const item = recentHistory[i];
+    if (item.role !== 'assistant') continue;
+    const txt = item.content.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+    if (txt && !out.includes(txt)) {
+      out.push(txt);
+    }
+    if (out.length >= maxItems) break;
+  }
+  return out;
 }
 
 function extractSseDelta(rawLine: string): { delta: string | null; done: boolean } {
@@ -95,7 +361,11 @@ function extractSseDelta(rawLine: string): { delta: string | null; done: boolean
   return { delta: null, done: false };
 }
 
-function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): string {
+function buildShiroPrompt(
+  body: Record<string, unknown>,
+  lang: 'en' | 'vi',
+  recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>
+): string {
   const moodLabel = cleanText(body.moodLabel, 64) || (lang === 'en' ? 'Sweet Predator' : 'Ngọt ngào rình mồi');
   const tilt = clampNum(body.tilt, 0, 10, 0);
   const confidence = clampNum(body.confidence, 0, 10, 5);
@@ -118,6 +388,10 @@ function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): str
   const planStatus = cleanText(body.planStatus, 24).toUpperCase();
   const playerTriggerTag = cleanText(body.playerTriggerTag, 24);
   const ifLine = cleanText(body.ifLine, 96);
+  const bondMemoryLine = cleanText(body.bondMemoryLine, 115);
+  const idleChatter = Boolean(body.idleChatter);
+  const arrowTag = cleanText(body.arrowTag, 64);
+  const recentAssistantLines = extractRecentAssistantLines(recentHistory, 4, lang === 'en' ? 42 : 44);
 
   if (lang === 'en') {
     const parts = [`F:${facet}(t${tilt.toFixed(0)},c${confidence.toFixed(0)},f${fatigue.toFixed(0)})`];
@@ -125,6 +399,12 @@ function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): str
     if (evalText) parts.push(`E:${evalText}`);
     if (planStatus && planStatus !== 'NONE') parts.push(`P:${planStatus}`);
     if (playerTriggerTag) parts.push(`TRG:${playerTriggerTag}`);
+    if (idleChatter) {
+      parts.push('[IDLE_CHATTER]: Opponent slow or quiet board. Make casual off-topic Vtuber banter fitting facet (tea, sleepy, humming, tapping desk, teasing frozen mouse, or cold remark).');
+    }
+    if (arrowTag) {
+      parts.push(`${arrowTag} (Just sketched this arrow on board — point at it casually or tease!)`);
+    }
     if (eventFlag === 'SWEET_TRAP') {
       const pct = Math.round(maiaTrapProb * 100);
       parts.push(`SWEET_TRAP(${pct}%,-${evalDrop.toFixed(1)})`);
@@ -143,11 +423,15 @@ function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): str
       parts.push(`Mv:${decidedMoveDesc.slice(0, 52)}`);
     }
     if (userMessage) parts.push(`U:"${userMessage.slice(0, 140)}"`);
+    if (bondMemoryLine) parts.push(bondMemoryLine);
+    if (recentAssistantLines.length > 0) {
+      parts.push(`[RECENT_LINES_DO_NOT_REPEAT]:${recentAssistantLines.map((ln) => `"${ln}"`).join('|')}`);
+    }
     return parts.join(' ');
   }
 
   const parts = [
-    `Tâm trạng hiện tại: ${moodLabel} (cay cú ${tilt.toFixed(1)}/10, tự tin ${confidence.toFixed(1)}/10, mệt ${fatigue.toFixed(1)}/10).`,
+    `Mặt nạ: ${facet}. Tâm trạng hiện tại: ${moodLabel} (cay cú ${tilt.toFixed(1)}/10, tự tin ${confidence.toFixed(1)}/10, mệt ${fatigue.toFixed(1)}/10).`,
   ];
   if (evalText) parts.push(`Thế cờ: ${evalText}.`);
   if (playerTriggerTag) parts.push(`Sự kiện nước đi: ${playerTriggerTag}.`);
@@ -174,16 +458,31 @@ function buildShiroPrompt(body: Record<string, unknown>, lang: 'en' | 'vi'): str
   if (eventDesc) parts.push(`Sự kiện: ${eventDesc}.`);
   if (boardFact) {
     parts.push(
-      `[SỰ THẬT BÀN CỜ]: ${boardFact}. (CHỈ bình luận theo sự thật này, tuyệt đối không bịa chiếu/ăn quân/ghim/bắt đôi).`
+      `[SỰ THẬT BÀN CỜ]: ${boardFact}. (CHỈ bình luận theo sự thật này, nhắc >=1 chi tiết cụ thể).`
     );
   }
+  if (ifLine) parts.push(`[IF-PLAN]: ${ifLine}`);
   if (decidedMoveDesc) {
     parts.push(`Nước em đã chốt cứng sắp đi: ${decidedMoveDesc} (không đổi nước, không đọc mã tọa độ robot).`);
   }
   if (userMessage) {
     parts.push(`Anh vừa nhắn: "${userMessage}"`);
   }
+  if (idleChatter) {
+    parts.push(
+      '[IDLE_CHATTER]: Đối thủ nghĩ lâu hoặc bàn cờ bình lặng. Hãy nói nhảm/tán gẫu đời thường đúng mặt nạ (buồn ngủ/trà đêm, hát nghêu ngao, gõ ngón tay lên bàn mất kiên nhẫn, hoặc triết lý lạnh) kèm 1 tag [wave]/[shake]/[glitch]/[pause] nếu hợp.'
+    );
+  }
+  if (arrowTag) {
+    parts.push(`${arrowTag} (Em vừa dùng chuột vẽ mũi tên ý đồ này trên bàn cờ — có thể chỉ tay bình luận hoặc trêu anh!).`);
+  }
+  if (bondMemoryLine) {
+    parts.push(bondMemoryLine);
+  }
   parts.push(`[GÓC ĐỘ LƯỢT NÀY]: ${drawAngleSeed()}`);
+  if (recentAssistantLines.length > 0) {
+    parts.push(`[RECENT_LINES_DO_NOT_REPEAT]: ${recentAssistantLines.map((ln) => `"${ln}"`).join('|')}`);
+  }
   parts.push('Nói 1-2 câu thuần văn bản kiểu streamer tự nhiên, không JSON, hạn chế hỏi lại, tối đa 25-40 từ tiếng Việt.');
   return parts.join(' ');
 }
@@ -209,142 +508,180 @@ async function createServer() {
   // Lightweight sliding window guard to stay safely beneath NVIDIA NIM ~40 req/min
   const hitTimestamps: number[] = [];
   const MAX_REQS_PER_MIN = 36;
+  const circuitBreaker = new ServerNimCircuitBreaker(MODEL_COOLDOWN_MS);
 
-  app.get('/api/shiro-status', (_req: Request, res: Response) => {
-    const configured = Boolean(process.env.NVIDIA_API_KEY?.trim());
+  app.get('/api/shiro-status', async (_req: Request, res: Response) => {
+    const localUrl = (process.env.SHIRO_LOCAL_LLM_URL || LOCAL_LLM_DEFAULT_URL).trim();
+    const localModel = (process.env.SHIRO_LOCAL_LLM_MODEL || DEFAULT_LOCAL_MODEL).trim();
+    const localProbe = await probeLocalLlm(localUrl, localModel, LOCAL_PROBE_TIMEOUT_MS);
     res.json({
-      configured,
-      model: SHIRO_MODEL,
+      configured: localProbe.ok,
+      localReady: localProbe.ok,
+      localLatencyMs: localProbe.latencyMs,
+      localEngine: localProbe.engine,
+      localUrl,
       timeoutMs: HARD_TIMEOUT_MS,
+      ttftTimeoutMs: TTFT_TIMEOUT_MS,
+    });
+  });
+
+  app.post('/api/shiro-ping', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const provider = normalizeLlmProvider(body.llmProvider);
+    const localUrl = cleanText(body.localLlmUrl, 160) || process.env.SHIRO_LOCAL_LLM_URL || LOCAL_LLM_DEFAULT_URL;
+    const localModel = process.env.SHIRO_LOCAL_LLM_MODEL || DEFAULT_LOCAL_MODEL;
+
+    if (provider === 'offline') {
+      res.json({
+        ok: true,
+        activeRoute: 'offline',
+        localReady: false,
+        latencyMs: 0,
+        localEngine: 'ollama',
+      });
+      return;
+    }
+
+    const localProbe = await probeLocalLlm(localUrl, localModel, LOCAL_PROBE_TIMEOUT_MS);
+    res.json({
+      ok: localProbe.ok,
+      activeRoute: localProbe.ok ? 'local' : 'offline',
+      localReady: localProbe.ok,
+      latencyMs: localProbe.latencyMs,
+      localEngine: localProbe.engine,
     });
   });
 
   app.post('/api/shiro-chat', async (req: Request, res: Response) => {
-    const apiKey = process.env.NVIDIA_API_KEY?.trim() || '';
-    if (!apiKey) {
-      res.status(200).json({ fallback: true, reason: 'missing_api_key' });
+    const bodyEarly = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const provider = normalizeLlmProvider(bodyEarly.llmProvider || process.env.SHIRO_LLM_PROVIDER);
+    if (provider === 'offline') {
+      res.status(200).json({ fallback: true, reason: 'provider_offline' });
       return;
     }
 
-    const now = Date.now();
-    while (hitTimestamps.length > 0 && hitTimestamps[0] < now - 60_000) {
-      hitTimestamps.shift();
-    }
-    if (hitTimestamps.length >= MAX_REQS_PER_MIN) {
-      res.status(200).json({ fallback: true, reason: 'rate_limit_guard' });
+    const localUrl = cleanText(bodyEarly.localLlmUrl, 160) || process.env.SHIRO_LOCAL_LLM_URL || LOCAL_LLM_DEFAULT_URL;
+    const localModel = process.env.SHIRO_LOCAL_LLM_MODEL || DEFAULT_LOCAL_MODEL;
+    const probe = await probeLocalLlm(localUrl, localModel, LOCAL_PROBE_TIMEOUT_MS);
+    if (!probe.ok || !probe.model) {
+      res.status(200).json({ fallback: true, reason: probe.reason || 'local_unreachable' });
       return;
     }
-    hitTimestamps.push(now);
 
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const timeoutMs = clampNum(body.timeoutMs, 800, HARD_TIMEOUT_MS, HARD_TIMEOUT_MS);
-    const chatLang = normalizeChatLang(body.chatLanguage);
-    const userPrompt = buildShiroPrompt(body, chatLang);
-    const recentHistory = extractRecentHistory(body.recentHistory);
+    const chatLangLoc = normalizeChatLang(bodyEarly.chatLanguage);
+    const recentHistLoc = extractRecentHistory(bodyEarly.recentHistory);
+    const promptLoc = buildShiroPrompt(bodyEarly, chatLangLoc, recentHistLoc);
+    const sysLoc = chatLangLoc === 'en' ? SHIRO_SYSTEM_PROMPT_EN : SHIRO_SYSTEM_PROMPT;
+    const msgLoc: Array<{ role: string; content: string }> = [
+      { role: 'system', content: sysLoc },
+      ...recentHistLoc,
+      { role: 'user', content: promptLoc },
+    ];
+    trimMessagesToTokenCeiling(msgLoc, LOCAL_TOKEN_CEILING);
+    const cleanLocalBase = localUrl.trim().replace(/\/+$/, '');
+    const isLm = isLmStudioUrl(cleanLocalBase);
+    const chatEndpoint = isLm
+      ? cleanLocalBase.endsWith('/v1')
+        ? `${cleanLocalBase}/chat/completions`
+        : `${cleanLocalBase}/v1/chat/completions`
+      : `${cleanLocalBase}/api/chat`;
+    const localReqBody = isLm
+      ? {
+          model: probe.model,
+          messages: msgLoc,
+          max_tokens: MAX_TOKENS,
+          temperature: TEMPERATURE,
+          stream: true,
+          chat_template_kwargs: { enable_thinking: false },
+        }
+      : {
+          model: probe.model,
+          messages: msgLoc,
+          stream: true,
+          think: false,
+          keep_alive: LOCAL_LLM_KEEP_ALIVE,
+          options: {
+            num_ctx: LOCAL_LLM_NUM_CTX,
+            num_predict: MAX_TOKENS,
+            temperature: TEMPERATURE,
+            top_p: TOP_P,
+          },
+        };
 
-    const nimPayload = {
-      model: SHIRO_MODEL,
-      messages: [
-        { role: 'system', content: chatLang === 'en' ? SHIRO_SYSTEM_PROMPT_EN : SHIRO_SYSTEM_PROMPT },
-        ...recentHistory,
-        { role: 'user', content: userPrompt },
-      ],
-      max_tokens: MAX_TOKENS,
-      temperature: 0.84,
-      frequency_penalty: 0.55,
-      presence_penalty: 0.35,
-      stream: true,
-      reasoning_effort: 'none',
-      chat_template_kwargs: { enable_thinking: false },
-    };
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort('timeout_3_5s'), timeoutMs);
-    req.on('close', () => {
-      if (!res.writableEnded) controller.abort('client_closed');
-    });
-
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
-
-    const writeEvent = (obj: unknown) => {
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify(obj)}\n\n`);
-      }
-    };
-
-    let emittedAny = false;
+    const locCtrl = new AbortController();
+    const locTimer = setTimeout(() => locCtrl.abort('local_timeout'), HARD_TIMEOUT_MS);
     try {
-      const upstream = await fetch(NVIDIA_NIM_ENDPOINT, {
+      const up = await fetch(chatEndpoint, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-        },
-        body: JSON.stringify(nimPayload),
-        signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson, text/event-stream' },
+        body: JSON.stringify(localReqBody),
+        signal: locCtrl.signal,
       });
-
-      if (!upstream.ok || !upstream.body) {
-        writeEvent({ fallback: true, reason: `upstream_http_${upstream.status}` });
-        if (!res.writableEnded) res.write('data: [DONE]\n\n');
-        res.end();
+      if (!up.ok || !up.body) {
+        res.status(200).json({ fallback: true, reason: `local_http_${up.status}` });
         return;
       }
-
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      const reader = up.body.getReader();
+      const dec = new TextDecoder('utf-8');
+      const filter = new ThinkTagStreamFilter();
+      let buf = '';
+      let emitted = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const { delta, done: sseDone } = extractSseDelta(line);
-          if (delta) {
-            emittedAny = true;
-            writeEvent({ delta });
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const ln of lines) {
+          const t = ln.trim();
+          if (!t) continue;
+          let d: string | null = null;
+          if (isLm) {
+            d = extractSseDelta(t).delta;
+          } else {
+            try {
+              const obj = JSON.parse(t) as { message?: { content?: unknown } };
+              if (typeof obj?.message?.content === 'string') d = obj.message.content;
+            } catch {
+              continue;
+            }
           }
-          if (sseDone) {
-            if (!res.writableEnded) res.write('data: [DONE]\n\n');
-            res.end();
-            return;
+          if (d) {
+            const safe = filter.push(d);
+            if (safe && !res.writableEnded) {
+              emitted = true;
+              res.write(`data: ${JSON.stringify({ delta: safe })}\n\n`);
+            }
           }
         }
       }
-
-      if (buffer.trim()) {
-        const { delta } = extractSseDelta(buffer);
-        if (delta) {
-          emittedAny = true;
-          writeEvent({ delta });
-        }
+      const tail = filter.flush();
+      if (tail && !res.writableEnded) {
+        emitted = true;
+        res.write(`data: ${JSON.stringify({ delta: tail })}\n\n`);
       }
-
-      if (!emittedAny) {
-        writeEvent({ fallback: true, reason: 'empty_stream' });
+      if (!emitted && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ fallback: true, reason: 'local_empty' })}\n\n`);
       }
       if (!res.writableEnded) res.write('data: [DONE]\n\n');
       res.end();
-    } catch (err) {
-      const isAbort = err instanceof Error && (err.name === 'AbortError' || String(controller.signal.reason || '').includes('timeout'));
-      if (!emittedAny) {
-        writeEvent({ fallback: true, reason: isAbort ? 'timeout_3_5s' : 'upstream_error' });
-      }
-      if (!res.writableEnded) {
-        res.write('data: [DONE]\n\n');
-        res.end();
+    } catch {
+      if (!res.headersSent) {
+        res.status(200).json({ fallback: true, reason: 'local_error' });
+      } else {
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ fallback: true, reason: 'local_error' })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }
       }
     } finally {
-      clearTimeout(timer);
+      clearTimeout(locTimer);
     }
   });
 

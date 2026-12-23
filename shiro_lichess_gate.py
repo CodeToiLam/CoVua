@@ -68,15 +68,23 @@ DEFAULT_LICHESS_GATE_ENABLED = False
 DEFAULT_AUTO_MATCHMAKING = False
 DEFAULT_MATCH_MIN_ELO = 1300
 DEFAULT_MATCH_MAX_ELO = 2200
-DEFAULT_RATING_WINDOW = 300
+DEFAULT_RATING_WINDOW = 350
+PROVISIONAL_RATING_WINDOW = 600
 MATCHMAKING_TIME_CONTROLS: dict[str, tuple[int, int]] = {
     "3+2": (180, 2),
     "5+3": (300, 3),
 }
 DEFAULT_TIME_CONTROL = "3+2"
-CHALLENGE_PENDING_TIMEOUT_SEC = 30.0
-MATCH_RETRY_COOLDOWN_MIN_SEC = 25.0
-MATCH_RETRY_COOLDOWN_MAX_SEC = 35.0
+CHALLENGE_PENDING_TIMEOUT_SEC = 12.0
+MATCH_RETRY_COOLDOWN_MIN_SEC = 2.5
+MATCH_RETRY_COOLDOWN_MAX_SEC = 4.0
+FAST_RETRY_AFTER_DECLINE_SEC = 2.5
+FAST_RETRY_AFTER_TIMEOUT_SEC = 2.5
+BLACKLIST_HTTP_400_SEC = 45.0 * 60.0
+BLACKLIST_DECLINED_SEC = 30.0 * 60.0
+BLACKLIST_TIMEOUT_SEC = 20.0 * 60.0
+RATE_LIMIT_BACKOFF_SEC = 60.0
+RATED_AUTO_FLIP_STREAK = 4
 POST_GAME_COOLDOWN_SEC = 20.0
 MATCHMAKER_POLL_INTERVAL_SEC = 2.0
 MAX_CONCURRENT_GAMES = 1
@@ -88,8 +96,12 @@ MOVE_RETRY_MAX_TIERS = 3
 RECONNECT_BASE_DELAY_S = 1.0
 RECONNECT_MAX_DELAY_S = 15.0
 STREAM_TIMEOUT_SEC = 90.0
+ONLINE_BOTS_CONNECT_TIMEOUT_SEC = 5.0
+ONLINE_BOTS_READ_TIMEOUT_SEC = 10.0
+ONLINE_BOTS_TIMEOUT: tuple[float, float] = (ONLINE_BOTS_CONNECT_TIMEOUT_SEC, ONLINE_BOTS_READ_TIMEOUT_SEC)
 API_TIMEOUT_SEC = 20.0
 MOVE_POST_TIMEOUT_SEC = 6.0
+DAILY_BOT_LIMIT_MESSAGE_VI = "Đã chạm giới hạn 100 ván Bot-vs-Bot/ngày của Lichess"
 
 PRIORITY_SPEEDS = ("blitz", "rapid", "classical")
 ALLOWED_SPEEDS = frozenset({"blitz", "rapid", "classical", "bullet"})
@@ -101,24 +113,72 @@ _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,29}$")
 _GAME_ID_RE = re.compile(r"^[A-Za-z0-9]{8,16}$")
 
 
+def _read_token_from_env_file(path: str) -> str:
+    """Read LICHESS_BOT_TOKEN from a local dotenv-style file (e.g. .env.lichess)."""
+    try:
+        if not os.path.isfile(path):
+            return ""
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k.strip() == "LICHESS_BOT_TOKEN":
+                        return v.strip().strip('"').strip("'")
+                elif line.startswith("lip_"):
+                    return line
+    except Exception:
+        return ""
+    return ""
+
+
 def resolve_lichess_token(config: Optional[dict[str, Any]] = None) -> str:
-    """Read LICHESS_BOT_TOKEN from env first, then config dict. Never hardcoded."""
+    """
+    Read LICHESS_BOT_TOKEN in order:
+      1) Environment variable LICHESS_BOT_TOKEN
+      2) Local gitignored file `.env.lichess` (next to exe, module, or cwd)
+      3) config["lichess_bot_token"]
+    Never hardcoded.
+    """
     env_tok = str(os.environ.get("LICHESS_BOT_TOKEN") or "").strip()
     if env_tok:
         return env_tok
+    search_dirs: list[str] = []
+    for cand in (
+        os.getcwd(),
+        os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv else "",
+        os.path.dirname(os.path.abspath(__file__)),
+    ):
+        if cand and cand not in search_dirs:
+            search_dirs.append(cand)
+    for d in search_dirs:
+        tok = _read_token_from_env_file(os.path.join(d, ".env.lichess"))
+        if tok:
+            return tok
     if isinstance(config, dict):
         return str(config.get("lichess_bot_token") or "").strip()
     return ""
 
 
+_KATANA_TAG_STRIP_RE = re.compile(r"\[(?:/)?(?:shake|wave|glitch)\]|\[pause\]", re.IGNORECASE)
+
+
 def sanitize_lichess_chat(text: str, max_chars: int = MAX_LICHESS_CHAT_CHARS) -> str:
     """
     Sanitize outgoing Lichess chat message:
+      - Strip Katana ZERO dialogue tags ([shake], [wave], [glitch], [pause])
       - Strip newlines, tabs, control chars
       - Collapse repeated whitespace
       - Strictly keep length < max_chars (at most 139 chars when max_chars == 140)
     """
-    cleaned = _CTRL_WS_RE.sub(" ", str(text or ""))
+    raw = str(text or "")
+    if _shiro_fp is not None and hasattr(_shiro_fp, "strip_dialogue_tags"):
+        raw = _shiro_fp.strip_dialogue_tags(raw)
+    else:
+        raw = _KATANA_TAG_STRIP_RE.sub("", raw)
+    cleaned = _CTRL_WS_RE.sub(" ", raw)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     limit = max(1, int(max_chars) - 1)
     if len(cleaned) <= limit:
@@ -223,29 +283,100 @@ def extract_perf_rating(user_obj: dict[str, Any], speed: str = "blitz") -> Optio
     return None
 
 
+def extract_perf_rating_info(user_obj: dict[str, Any], speed: str = "blitz") -> tuple[Optional[int], bool]:
+    """Return (rating, is_provisional) from Lichess user perfs dict."""
+    if not isinstance(user_obj, dict):
+        return None, True
+    perfs = user_obj.get("perfs")
+    if not isinstance(perfs, dict):
+        return None, True
+    for key in (speed, "blitz", "rapid"):
+        perf = perfs.get(key)
+        if not isinstance(perf, dict):
+            continue
+        raw = perf.get("rating")
+        try:
+            if raw is not None:
+                val = int(raw)
+                if 400 <= val <= 4000:
+                    prov = bool(perf.get("prov", False))
+                    try:
+                        games = int(perf.get("games", 20))
+                        if games < 15:
+                            prov = True
+                    except Exception:
+                        pass
+                    return val, prov
+        except Exception:
+            continue
+    return None, True
+
+
+def _extract_error_text(err: Any) -> str:
+    """Flatten Lichess JSON/dict/string error payloads into searchable text."""
+    if err is None:
+        return ""
+    if isinstance(err, str):
+        return err.strip()
+    if isinstance(err, dict):
+        for key in ("error", "message", "raw"):
+            if key in err and err[key]:
+                return _extract_error_text(err[key])
+        try:
+            return json.dumps(err, ensure_ascii=False)
+        except Exception:
+            return str(err)
+    return str(err)
+
+
+def _is_daily_bot_limit_error(err: Any) -> bool:
+    """Detect Lichess daily Bot-vs-Bot limit ('bot.vsBot.day') in HTTP 429 payloads."""
+    txt = _extract_error_text(err).lower()
+    return "bot.vsbot.day" in txt
+
+
+def _extract_decline_reason(event: dict[str, Any]) -> str:
+    """Extract normalized decline reason key from a Lichess challengeDeclined event."""
+    ch = event.get("challenge") if isinstance(event.get("challenge"), dict) else {}
+    for src, keys in (
+        (ch, ("declineReasonKey", "declineReason", "reason")),
+        (event, ("declineReasonKey", "declineReason", "reason")),
+    ):
+        for k in keys:
+            val = src.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return "generic"
+
+
 def filter_online_bots(
     bots: list[dict[str, Any]],
     *,
     bot_username: str = "",
     shiro_elo: Optional[int] = None,
+    shiro_elo_provisional: bool = False,
     speed: str = "blitz",
     rating_window: int = DEFAULT_RATING_WINDOW,
     min_elo: int = DEFAULT_MATCH_MIN_ELO,
     max_elo: int = DEFAULT_MATCH_MAX_ELO,
     exclude_usernames: Optional[set[str] | list[str] | tuple[str, ...]] = None,
+    shuffle: bool = True,
+    shuffle_fn: Optional[Callable[[list[dict[str, Any]]], None]] = None,
 ) -> list[dict[str, Any]]:
     """
     Strictly filter /api/bot/online entries for polite Auto-Matchmaking:
       - MUST have title == "BOT" (NEVER auto-challenge human accounts!)
-      - Skips disabled / tosViolation / currently playing entries
-      - Skips self and recently played/declined opponents
-      - Filters rating within shiro_elo ± rating_window (or 1300-2200 when uninitialized)
+      - Skips disabled / tosViolation / currently playing / botGames.maxedOut == True
+      - Skips self and blacklisted/recently declined opponents
+      - Filters rating within shiro_elo ± 350 (±600 when provisional) or min..max when unset
+      - Orders proximity groups closest-first, then random.shuffles INSIDE each group
     """
     self_low = str(bot_username or "").strip().lower()
     excluded = {str(u or "").strip().lower() for u in (exclude_usernames or ()) if str(u or "").strip()}
     if shiro_elo is not None and int(shiro_elo) > 0:
-        lo = max(400, int(shiro_elo) - max(50, int(rating_window)))
-        hi = min(4000, int(shiro_elo) + max(50, int(rating_window)))
+        eff_window = max(50, int(PROVISIONAL_RATING_WINDOW if shiro_elo_provisional else rating_window))
+        lo = max(400, int(shiro_elo) - eff_window)
+        hi = min(4000, int(shiro_elo) + eff_window)
         target = int(shiro_elo)
     else:
         lo = int(min_elo)
@@ -259,6 +390,9 @@ def filter_online_bots(
         if str(entry.get("title") or "").strip().upper() != "BOT":
             continue
         if entry.get("tosViolation") or entry.get("disabled") or entry.get("playing") is True:
+            continue
+        bot_games = entry.get("botGames")
+        if isinstance(bot_games, dict) and bot_games.get("maxedOut") is True:
             continue
         uname = validate_lichess_username(str(entry.get("username") or entry.get("id") or ""))
         if not uname:
@@ -275,8 +409,31 @@ def filter_online_bots(
         enriched["_rating_gap"] = abs(rating - target)
         candidates.append(enriched)
 
-    candidates.sort(key=lambda b: (int(b["_rating_gap"]), str(b["_match_username"]).lower()))
-    return candidates
+    if not shuffle:
+        candidates.sort(key=lambda b: (int(b["_rating_gap"]), str(b["_match_username"]).lower()))
+        return candidates
+
+    # Proximity buckets: close (<=150), near (<=300), mid (<=450), wide (>450)
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    for cand in candidates:
+        gap = int(cand["_rating_gap"])
+        if gap <= 150:
+            tier = 0
+        elif gap <= 300:
+            tier = 1
+        elif gap <= 450:
+            tier = 2
+        else:
+            tier = 3
+        buckets.setdefault(tier, []).append(cand)
+
+    shuffler = shuffle_fn if shuffle_fn is not None else random.shuffle
+    ordered: list[dict[str, Any]] = []
+    for tier in sorted(buckets.keys()):
+        group = buckets[tier]
+        shuffler(group)
+        ordered.extend(group)
+    return ordered
 
 
 def _build_pgn_from_moves(
@@ -569,7 +726,17 @@ class LichessHttpClient:
                 body = json.loads(raw) if raw.strip() else {}
                 return {"ok": True, "status": getattr(resp, "status", 200), "data": body}
         except urllib.error.HTTPError as e:
-            return {"ok": False, "status": e.code, "error": str(e)}
+            err_body: Any = str(e)
+            try:
+                raw_err = e.read().decode("utf-8", errors="ignore")
+                if raw_err.strip():
+                    try:
+                        err_body = json.loads(raw_err)
+                    except Exception:
+                        err_body = {"raw": raw_err[:240]}
+            except Exception:
+                pass
+            return {"ok": False, "status": e.code, "error": err_body}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -611,14 +778,24 @@ class LichessHttpClient:
         return self._request_json("POST", f"/bot/game/{urllib.parse.quote(str(game_id), safe='')}/resign")
 
     def list_online_bots(self, nb: int = 100, stop_event: Optional[threading.Event] = None) -> list[dict[str, Any]]:
-        """Read official ND-JSON list of online BOT accounts from /api/bot/online."""
+        """Read official ND-JSON list of online BOT accounts from /api/bot/online with short non-blocking timeout."""
         limit = max(1, min(200, int(nb)))
         out: list[dict[str, Any]] = []
-        for item in self.iter_ndjson(f"/bot/online?nb={limit}", stop_event=stop_event):
-            if isinstance(item, dict):
-                out.append(item)
-            if len(out) >= limit:
-                break
+        stream = self.iter_ndjson(
+            f"/bot/online?nb={limit}",
+            stop_event=stop_event,
+            timeout=ONLINE_BOTS_TIMEOUT,
+        )
+        try:
+            for item in stream:
+                if isinstance(item, dict):
+                    out.append(item)
+                if len(out) >= limit:
+                    break
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                close_fn()
         return out
 
     def create_challenge(
@@ -631,7 +808,7 @@ class LichessHttpClient:
         variant: str = "standard",
         color: str = "random",
     ) -> dict[str, Any]:
-        """Send a standard challenge via POST /api/challenge/{username}."""
+        """Send a standard challenge via POST /api/challenge/{username} (no keepAliveStream)."""
         clean_user = validate_lichess_username(username)
         if not clean_user:
             return {"ok": False, "error": "invalid_username"}
@@ -652,14 +829,20 @@ class LichessHttpClient:
             return {"ok": False, "error": "missing_challenge_id"}
         return self._request_json("POST", f"/challenge/{urllib.parse.quote(cid, safe='')}/cancel")
 
-    def iter_ndjson(self, path: str, stop_event: Optional[threading.Event] = None):
+    def iter_ndjson(
+        self,
+        path: str,
+        stop_event: Optional[threading.Event] = None,
+        timeout: Optional[float | tuple[float, float]] = None,
+    ):
         """Yield parsed ND-JSON dicts from a streaming Lichess endpoint."""
         if not self.token:
             return
         url = f"{self.base_url}{path}"
         headers = self._headers(stream=True)
+        eff_timeout = STREAM_TIMEOUT_SEC if timeout is None else timeout
         if _requests is not None:
-            with _requests.get(url, headers=headers, stream=True, timeout=STREAM_TIMEOUT_SEC) as resp:
+            with _requests.get(url, headers=headers, stream=True, timeout=eff_timeout) as resp:
                 resp.raise_for_status()
                 for raw in resp.iter_lines(decode_unicode=True):
                     if stop_event is not None and stop_event.is_set():
@@ -669,7 +852,12 @@ class LichessHttpClient:
                         yield ev
             return
         if _httpx is not None:
-            with _httpx.stream("GET", url, headers=headers, timeout=STREAM_TIMEOUT_SEC) as resp:
+            if isinstance(eff_timeout, tuple):
+                c_to, r_to = float(eff_timeout[0]), float(eff_timeout[1])
+                httpx_to: Any = _httpx.Timeout(connect=c_to, read=r_to, write=r_to, pool=c_to)
+            else:
+                httpx_to = eff_timeout
+            with _httpx.stream("GET", url, headers=headers, timeout=httpx_to) as resp:
                 resp.raise_for_status()
                 for raw in resp.iter_lines():
                     if stop_event is not None and stop_event.is_set():
@@ -678,8 +866,9 @@ class LichessHttpClient:
                     if ev is not None:
                         yield ev
             return
+        urllib_to = float(eff_timeout[1] if isinstance(eff_timeout, tuple) else eff_timeout)
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=STREAM_TIMEOUT_SEC) as resp:
+        with urllib.request.urlopen(req, timeout=urllib_to) as resp:
             for raw in resp:
                 if stop_event is not None and stop_event.is_set():
                     break
@@ -736,6 +925,7 @@ class ShiroLichessGate:
         mirror_callback: Optional[Callable[[dict[str, Any]], None]] = None,
         spectator_callback: Optional[Callable[[dict[str, Any]], None]] = None,
         chat_log_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        log_callback: Optional[Callable[[str], None]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         rng_fn: Callable[[float, float], float] = random.uniform,
@@ -743,8 +933,10 @@ class ShiroLichessGate:
         auto_matchmaking: bool = DEFAULT_AUTO_MATCHMAKING,
         time_control: str = DEFAULT_TIME_CONTROL,
         rated: bool = True,
+        rated_locked: bool = False,
         rating_window: int = DEFAULT_RATING_WINDOW,
         shiro_elo: Optional[int] = None,
+        shiro_elo_provisional: bool = False,
         max_concurrent_games: int = MAX_CONCURRENT_GAMES,
         reconnect_base_delay_s: float = RECONNECT_BASE_DELAY_S,
         reconnect_max_delay_s: float = RECONNECT_MAX_DELAY_S,
@@ -760,6 +952,7 @@ class ShiroLichessGate:
         self.mirror_callback = mirror_callback
         self.spectator_callback = spectator_callback
         self.chat_log_callback = chat_log_callback
+        self.log_callback = log_callback
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._rng = rng_fn
@@ -770,8 +963,10 @@ class ShiroLichessGate:
         self.clock_limit: int = tc_lim
         self.clock_increment: int = tc_inc
         self.rated: bool = bool(rated)
+        self.rated_locked: bool = bool(rated_locked)
         self.rating_window: int = max(50, int(rating_window))
         self.shiro_elo: Optional[int] = shiro_elo
+        self.shiro_elo_provisional: bool = bool(shiro_elo_provisional)
         self.max_concurrent_games = max(1, int(max_concurrent_games))
         self.reconnect_base_delay_s = max(0.0, float(reconnect_base_delay_s))
         self.reconnect_max_delay_s = max(self.reconnect_base_delay_s, float(reconnect_max_delay_s))
@@ -791,7 +986,11 @@ class ShiroLichessGate:
         self.pending_target: str = ""
         self.pending_since_ts: float = 0.0
         self.next_match_allowed_ts: float = 0.0
+        self.declined_or_unavailable_bots: dict[str, float] = {}
         self._recent_declined: deque[str] = deque(maxlen=12)
+        self._rated_mismatch_streak: int = 0
+        self._rated_mismatch_reason: str = ""
+        self.daily_limit_hit: bool = False
         self.last_fen: str = ""
         self.last_moves_list: list[str] = []
         self.last_wtime_ms: Optional[int] = None
@@ -811,6 +1010,15 @@ class ShiroLichessGate:
         self._lock = threading.Lock()
         self._event_thread: Optional[threading.Thread] = None
         self._match_thread: Optional[threading.Thread] = None
+
+    def _emit_log(self, message: str) -> None:
+        msg = str(message or "").strip()
+        if not msg or self.log_callback is None:
+            return
+        try:
+            self.log_callback(msg)
+        except Exception:
+            pass
 
     def _emit_status(self) -> None:
         if self.status_callback is not None:
@@ -925,19 +1133,36 @@ class ShiroLichessGate:
             "status_text": self.status_text,
             "auto_matchmaking": self.auto_matchmaking,
             "time_control": self.time_control,
+            "rated": self.rated,
+            "rated_locked": self.rated_locked,
             "pending_challenge_id": self.pending_challenge_id,
             "pending_target": self.pending_target,
             "cooldown_remaining_s": round(self.get_cooldown_remaining(), 1),
             "shiro_elo": self.shiro_elo,
+            "shiro_elo_provisional": self.shiro_elo_provisional,
+            "blacklist_count": len(self.declined_or_unavailable_bots),
+            "daily_limit_hit": self.daily_limit_hit,
         }
 
     def set_auto_matchmaking(self, enabled: bool) -> None:
         with self._lock:
             self.auto_matchmaking = bool(enabled)
+            if self.auto_matchmaking:
+                self.daily_limit_hit = False
         if self.auto_matchmaking and not self.is_busy() and not self.pending_challenge_id:
-            self.status_text = f"Auto-Matchmaking ON ({self.time_control}, BOT only)"
+            mode_lbl = "rated" if self.rated else "casual"
+            self.status_text = f"Auto-Matchmaking ON ({self.time_control}, {mode_lbl}, BOT only)"
         elif not self.auto_matchmaking and self.running and not self.is_busy():
             self.status_text = "Listening for challenges"
+        self._emit_status()
+
+    def set_rated(self, rated: bool, *, locked: Optional[bool] = None) -> None:
+        with self._lock:
+            self.rated = bool(rated)
+            if locked is not None:
+                self.rated_locked = bool(locked)
+            self._rated_mismatch_streak = 0
+            self._rated_mismatch_reason = ""
         self._emit_status()
 
     def set_time_control(self, label: str) -> str:
@@ -949,14 +1174,70 @@ class ShiroLichessGate:
         self._emit_status()
         return lbl
 
-    def _schedule_retry_cooldown(self, now_ts: Optional[float] = None) -> float:
+    def _blacklist_bot(self, username: str, duration_sec: float, now_ts: Optional[float] = None) -> None:
+        ulow = str(username or "").strip().lower()
+        if not ulow:
+            return
         t = self._clock() if now_ts is None else float(now_ts)
-        wait_s = max(
-            MATCH_RETRY_COOLDOWN_MIN_SEC,
-            min(MATCH_RETRY_COOLDOWN_MAX_SEC, float(self._rng(MATCH_RETRY_COOLDOWN_MIN_SEC, MATCH_RETRY_COOLDOWN_MAX_SEC))),
-        )
+        expire = t + max(0.0, float(duration_sec))
+        with self._lock:
+            prev = self.declined_or_unavailable_bots.get(ulow, 0.0)
+            self.declined_or_unavailable_bots[ulow] = max(prev, expire)
+            self._recent_declined.append(ulow)
+
+    def _get_active_blacklist(self, now_ts: Optional[float] = None) -> set[str]:
+        t = self._clock() if now_ts is None else float(now_ts)
+        active: set[str] = set()
+        expired: list[str] = []
+        with self._lock:
+            for uname, expire_ts in self.declined_or_unavailable_bots.items():
+                if expire_ts > t:
+                    active.add(uname)
+                else:
+                    expired.append(uname)
+            for uname in expired:
+                self.declined_or_unavailable_bots.pop(uname, None)
+        return active
+
+    def _schedule_retry_cooldown(self, now_ts: Optional[float] = None, fixed_sec: Optional[float] = None) -> float:
+        t = self._clock() if now_ts is None else float(now_ts)
+        if fixed_sec is not None:
+            wait_s = max(0.0, float(fixed_sec))
+        else:
+            wait_s = max(
+                MATCH_RETRY_COOLDOWN_MIN_SEC,
+                min(MATCH_RETRY_COOLDOWN_MAX_SEC, float(self._rng(MATCH_RETRY_COOLDOWN_MIN_SEC, MATCH_RETRY_COOLDOWN_MAX_SEC))),
+            )
         self.next_match_allowed_ts = max(self.next_match_allowed_ts, t + wait_s)
         return wait_s
+
+    def _track_decline_for_rated_flip(self, reason: str) -> Optional[bool]:
+        r_low = str(reason or "").strip().lower()
+        expected = "casual" if self.rated else "rated"
+        if r_low == expected:
+            if self._rated_mismatch_reason == r_low:
+                self._rated_mismatch_streak += 1
+            else:
+                self._rated_mismatch_reason = r_low
+                self._rated_mismatch_streak = 1
+            if self._rated_mismatch_streak >= RATED_AUTO_FLIP_STREAK and not self.rated_locked:
+                old_lbl = "rated" if self.rated else "casual"
+                self.rated = not self.rated
+                new_lbl = "rated" if self.rated else "casual"
+                self._rated_mismatch_streak = 0
+                self._rated_mismatch_reason = ""
+                msg = (
+                    f"[Auto-Match] {RATED_AUTO_FLIP_STREAK} lần liên tiếp bị từ chối ({reason}) "
+                    f"-> tự động đảo {old_lbl} -> {new_lbl}"
+                )
+                self.status_text = msg
+                self._emit_log(msg)
+                self._emit_status()
+                return self.rated
+        else:
+            self._rated_mismatch_streak = 0
+            self._rated_mismatch_reason = ""
+        return None
 
     def cancel_pending_challenge(self, reason: str = "timeout", now_ts: Optional[float] = None) -> dict[str, Any]:
         with self._lock:
@@ -968,12 +1249,25 @@ class ShiroLichessGate:
         if not cid:
             return {"action": "no_pending"}
         if target:
-            self._recent_declined.append(target.lower())
+            self._blacklist_bot(target, BLACKLIST_TIMEOUT_SEC, now_ts=now_ts)
         res = self.client.cancel_challenge(cid)
-        cooldown_s = self._schedule_retry_cooldown(now_ts)
-        self.status_text = f"Cancelled {target} ({reason}) · cooldown {int(round(cooldown_s))}s"
+        cooldown_s = self._schedule_retry_cooldown(now_ts, fixed_sec=FAST_RETRY_AFTER_TIMEOUT_SEC)
+        msg = (
+            f"[Auto-Match] @{target} không phản hồi sau {int(CHALLENGE_PENDING_TIMEOUT_SEC)}s ({reason}) "
+            f"-> hủy & blacklist 20 phút, thử lại sau {cooldown_s:.1f}s"
+        )
+        self.status_text = msg
+        self._emit_log(msg)
         self._emit_status()
-        return {"action": "cancelled", "challenge_id": cid, "target": target, "cooldown_s": round(cooldown_s, 1), "api_ok": bool(res.get("ok"))}
+        return {
+            "action": "cancelled",
+            "challenge_id": cid,
+            "target": target,
+            "reason": reason,
+            "cooldown_s": round(cooldown_s, 1),
+            "blacklisted_s": int(BLACKLIST_TIMEOUT_SEC),
+            "api_ok": bool(res.get("ok")),
+        }
 
     def challenge_player(
         self,
@@ -999,30 +1293,94 @@ class ShiroLichessGate:
         lim = self.clock_limit if clock_limit is None else int(clock_limit)
         inc = self.clock_increment if clock_increment is None else int(clock_increment)
         is_rated = self.rated if rated is None else bool(rated)
-        res = self.client.create_challenge(clean_user, rated=is_rated, clock_limit=lim, clock_increment=inc)
+        t_now = self._clock() if now_ts is None else float(now_ts)
+        res = self.client.create_challenge(
+            clean_user,
+            rated=is_rated,
+            clock_limit=lim,
+            clock_increment=inc,
+            variant="standard",
+        )
         if not res.get("ok"):
+            status_code = int(res.get("status") or 0)
+            err_raw = res.get("error", "challenge_failed")
+            err_txt = _extract_error_text(err_raw)
+            if status_code == 429 and _is_daily_bot_limit_error(err_raw):
+                with self._lock:
+                    self.auto_matchmaking = False
+                    self.daily_limit_hit = True
+                self.status_text = DAILY_BOT_LIMIT_MESSAGE_VI
+                self._emit_log(f"[Auto-Match] {DAILY_BOT_LIMIT_MESSAGE_VI}")
+                self._emit_status()
+                return {
+                    "ok": False,
+                    "status": 429,
+                    "daily_limit_hit": True,
+                    "error": err_txt or "bot.vsBot.day",
+                    "target": clean_user,
+                }
+            if status_code == 429:
+                cd = self._schedule_retry_cooldown(t_now, fixed_sec=RATE_LIMIT_BACKOFF_SEC)
+                msg = f"[Auto-Match] HTTP 429 rate-limit khi thách đấu @{clean_user} -> backoff {int(round(cd))}s"
+                self.status_text = msg
+                self._emit_log(msg)
+                self._emit_status()
+                return {
+                    "ok": False,
+                    "status": 429,
+                    "daily_limit_hit": False,
+                    "cooldown_s": round(cd, 1),
+                    "error": err_txt or "rate_limited",
+                    "target": clean_user,
+                }
+            if status_code == 400:
+                if is_auto:
+                    self._blacklist_bot(clean_user, BLACKLIST_HTTP_400_SEC, now_ts=t_now)
+                    cd = self._schedule_retry_cooldown(t_now)
+                    reason_disp = (err_txt[:80] if err_txt else "HTTP 400 / hết quota 100 ván")
+                    msg = f"[Auto-Match] @{clean_user} HTTP 400 ({reason_disp}) -> blacklist 45 phút, thử bot khác sau {cd:.1f}s"
+                else:
+                    cd = 0.0
+                    msg = f"Challenge @{clean_user} thất bại (HTTP 400): {err_txt[:80]}"
+                self.status_text = msg
+                self._emit_log(msg)
+                self._emit_status()
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "error": err_txt or "http_400",
+                    "target": clean_user,
+                    "blacklisted_s": int(BLACKLIST_HTTP_400_SEC) if is_auto else 0,
+                    "cooldown_s": round(cd, 1),
+                }
             if is_auto:
-                self._recent_declined.append(clean_user.lower())
-                self._schedule_retry_cooldown(now_ts)
-            self.status_text = f"Challenge {clean_user} failed"
+                self._blacklist_bot(clean_user, BLACKLIST_TIMEOUT_SEC, now_ts=t_now)
+                cd = self._schedule_retry_cooldown(t_now)
+                msg = f"[Auto-Match] @{clean_user} lỗi ({err_txt[:60]}) -> blacklist 20 phút, thử lại sau {cd:.1f}s"
+            else:
+                cd = 0.0
+                msg = f"Challenge {clean_user} failed: {err_txt[:60]}"
+            self.status_text = msg
+            self._emit_log(msg)
             self._emit_status()
-            return {"ok": False, "error": res.get("error", "challenge_failed"), "target": clean_user}
+            return {"ok": False, "status": status_code, "error": err_raw, "target": clean_user, "cooldown_s": round(cd, 1)}
 
         data = res.get("data") or {}
         ch_obj = data.get("challenge") if isinstance(data.get("challenge"), dict) else data
         cid = str((ch_obj or {}).get("id") or "")
-        t_now = self._clock() if now_ts is None else float(now_ts)
         with self._lock:
             self.pending_challenge_id = cid or f"pending:{clean_user}"
             self.pending_target = clean_user
             self.pending_since_ts = t_now
         tag = "Auto" if is_auto else "Manual"
-        self.status_text = f"{tag} challenging {clean_user} ({self.time_control})..."
-        self._emit_status()
-        return {"ok": True, "challenge_id": self.pending_challenge_id, "target": clean_user, "is_auto": is_auto}
+        mode_lbl = "rated" if is_rated else "casual"
+        if not is_auto:
+            self.status_text = f"{tag} challenging @{clean_user} ({self.time_control}, {mode_lbl})..."
+            self._emit_status()
+        return {"ok": True, "challenge_id": self.pending_challenge_id, "target": clean_user, "is_auto": is_auto, "rated": is_rated}
 
     def matchmaker_tick(self, now_ts: Optional[float] = None) -> dict[str, Any]:
-        """One non-blocking Auto-Matchmaker step (BOT-only, polite cooldowns)."""
+        """One non-blocking Auto-Matchmaker step (BOT-only, fast-retry + smart blacklist)."""
         t_now = self._clock() if now_ts is None else float(now_ts)
         if self.pending_challenge_id and self.pending_since_ts > 0.0:
             if (t_now - self.pending_since_ts) >= CHALLENGE_PENDING_TIMEOUT_SEC:
@@ -1038,9 +1396,14 @@ class ShiroLichessGate:
         try:
             online_bots = self.client.list_online_bots(nb=100, stop_event=self._stop_event)
         except Exception as e:
-            self._schedule_retry_cooldown(t_now)
-            return {"action": "error", "error": str(e)[:80]}
-        excluded = set(self._recent_declined)
+            cd = self._schedule_retry_cooldown(t_now)
+            msg = f"[Auto-Match] Lỗi tải /api/bot/online ({str(e)[:60]}) -> thử lại sau {cd:.1f}s"
+            self.status_text = msg
+            self._emit_log(msg)
+            self._emit_status()
+            return {"action": "error", "error": str(e)[:80], "cooldown_s": round(cd, 1)}
+        total_online = len(online_bots)
+        excluded = self._get_active_blacklist(t_now)
         if self.last_opponent_username:
             excluded.add(self.last_opponent_username.lower())
         speed = "blitz" if self.clock_limit < 480 else "rapid"
@@ -1048,25 +1411,48 @@ class ShiroLichessGate:
             online_bots,
             bot_username=self.bot_username,
             shiro_elo=self.shiro_elo,
+            shiro_elo_provisional=self.shiro_elo_provisional,
             speed=speed,
             rating_window=self.rating_window,
             exclude_usernames=excluded,
+            shuffle=True,
         )
         if not candidates:
             cd = self._schedule_retry_cooldown(t_now)
-            self.status_text = f"No matching BOT online · retry {int(round(cd))}s"
+            msg = f"[Auto-Match] Đã tải {total_online} bot online (0 bot hợp lệ) -> thử lại sau {cd:.1f}s"
+            self.status_text = msg
+            self._emit_log(msg)
             self._emit_status()
-            return {"action": "no_candidates", "cooldown_s": round(cd, 1)}
+            return {"action": "no_candidates", "total_online": total_online, "valid_count": 0, "cooldown_s": round(cd, 1)}
         target_bot = candidates[0]
         target_name = str(target_bot["_match_username"])
+        mode_lbl = "rated" if self.rated else "casual"
+        progress_msg = (
+            f"[Auto-Match] Đã tải {total_online} bot online ({len(candidates)} bot hợp lệ) "
+            f"-> Đang thách đấu @{target_name} ({self.time_control}, {mode_lbl})..."
+        )
+        self.status_text = progress_msg
+        self._emit_log(progress_msg)
+        self._emit_status()
         res = self.challenge_player(target_name, is_auto=True, now_ts=t_now)
         if not res.get("ok"):
-            return {"action": "challenge_failed", "target": target_name, "error": res.get("error")}
+            return {
+                "action": "daily_limit_reached" if res.get("daily_limit_hit") else "challenge_failed",
+                "target": target_name,
+                "status": res.get("status"),
+                "daily_limit_hit": bool(res.get("daily_limit_hit", False)),
+                "error": res.get("error"),
+                "total_online": total_online,
+                "valid_count": len(candidates),
+            }
         return {
             "action": "challenged",
             "target": target_name,
             "target_rating": target_bot.get("_match_rating"),
             "challenge_id": res.get("challenge_id"),
+            "total_online": total_online,
+            "valid_count": len(candidates),
+            "rated": self.rated,
         }
 
     def is_busy(self) -> bool:
@@ -1092,7 +1478,7 @@ class ShiroLichessGate:
                 return ShiroGateDecision(uci=chosen.uci(), planned_wait_s=0.0)
         return ShiroGateDecision(uci="", planned_wait_s=0.0)
 
-    def handle_event(self, event: dict[str, Any]) -> dict[str, Any]:
+    def handle_event(self, event: dict[str, Any], now_ts: Optional[float] = None) -> dict[str, Any]:
         """Handle one event from /api/stream/event."""
         ev_type = str(event.get("type") or "")
         if ev_type == "challenge":
@@ -1114,16 +1500,42 @@ class ShiroLichessGate:
             cid = str(ch.get("id") or "")
             if cid and cid == self.pending_challenge_id:
                 target = self.pending_target
+                reason = _extract_decline_reason(event)
                 with self._lock:
                     self.pending_challenge_id = ""
                     self.pending_target = ""
                     self.pending_since_ts = 0.0
                 if target:
-                    self._recent_declined.append(target.lower())
-                cd = self._schedule_retry_cooldown()
-                self.status_text = f"{target or 'Opponent'} declined · cooldown {int(round(cd))}s"
-                self._emit_status()
-                return {"action": "outgoing_closed", "challenge_id": cid, "cooldown_s": round(cd, 1)}
+                    self._blacklist_bot(target, BLACKLIST_DECLINED_SEC, now_ts=now_ts)
+                cd = self._schedule_retry_cooldown(now_ts, fixed_sec=FAST_RETRY_AFTER_DECLINE_SEC)
+                if ev_type == "challengeDeclined":
+                    msg = (
+                        f"[Auto-Match] @{target or 'Opponent'} từ chối ({reason}) "
+                        f"-> blacklist 30 phút, thử bot khác sau {cd:.1f}s"
+                    )
+                    self.status_text = msg
+                    self._emit_log(msg)
+                    self._emit_status()
+                    flipped_to = self._track_decline_for_rated_flip(reason)
+                else:
+                    msg = (
+                        f"[Auto-Match] Lời thách đấu @{target or 'Opponent'} đã hủy ({reason}) "
+                        f"-> thử bot khác sau {cd:.1f}s"
+                    )
+                    self.status_text = msg
+                    self._emit_log(msg)
+                    self._emit_status()
+                    flipped_to = None
+                out: dict[str, Any] = {
+                    "action": "outgoing_closed",
+                    "challenge_id": cid,
+                    "reason": reason,
+                    "cooldown_s": round(cd, 1),
+                    "blacklisted_s": int(BLACKLIST_DECLINED_SEC),
+                }
+                if flipped_to is not None:
+                    out["rated_flipped_to"] = flipped_to
+                return out
             return {"action": "ignored", "type": ev_type}
 
         if ev_type == "gameStart":
@@ -1138,6 +1550,8 @@ class ShiroLichessGate:
                 self.pending_challenge_id = ""
                 self.pending_target = ""
                 self.pending_since_ts = 0.0
+                self._rated_mismatch_streak = 0
+                self._rated_mismatch_reason = ""
                 self.last_processed_ply = -1
                 self.bot_moves_played = 0
                 self.last_moves_list = []
@@ -1479,10 +1893,18 @@ class ShiroLichessGate:
         delay = self.reconnect_base_delay_s
         while not self._stop_event.is_set():
             try:
-                if not self.bot_username:
+                if not self.bot_username or self.shiro_elo is None:
                     acct = self.client.get_account()
                     if acct.get("ok"):
-                        self.bot_username = str((acct.get("data") or {}).get("username") or "")
+                        acct_data = acct.get("data") or {}
+                        if not self.bot_username:
+                            self.bot_username = str(acct_data.get("username") or "")
+                        if self.shiro_elo is None:
+                            speed = "blitz" if self.clock_limit < 480 else "rapid"
+                            elo_val, is_prov = extract_perf_rating_info(acct_data, speed=speed)
+                            if elo_val is not None:
+                                self.shiro_elo = elo_val
+                                self.shiro_elo_provisional = is_prov
                 self.status_text = "Listening for challenges"
                 self._emit_status()
                 delay = self.reconnect_base_delay_s
@@ -1754,7 +2176,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not token:
             print("ERROR: Set LICHESS_BOT_TOKEN env var first.", file=sys.stderr)
             return 1
-        gate = ShiroLichessGate(token=token)
+        gate = ShiroLichessGate(token=token, log_callback=lambda m: print(m, flush=True))
         if not gate.start():
             return 1
         try:

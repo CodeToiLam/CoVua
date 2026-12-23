@@ -14,7 +14,7 @@ import {
   HumiliationLevel,
   HumiliationTaunt,
 } from './engine/humiliationEngine';
-import { EARLY_PRECISION_SHIELD_MAX_MOVE, HumanMimicrySession, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
+import { EARLY_PRECISION_SHIELD_MAX_MOVE, HumanMimicrySession, PERSONA_ARCHETYPES, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
 import { BulletPredictionEngine, BulletTelemetrySnapshot } from './engine/bulletPredictor';
 import {
   applyPlayerReaction,
@@ -37,6 +37,7 @@ import {
   buildOfflineShiroReply,
   classifyFadingMemory,
   computePostStreamWaitMs,
+  computeTalkSyncPlan,
   DEFAULT_VOICE_ENABLED,
   describeMoveNaturalEn,
   describeMoveNaturalVi,
@@ -46,7 +47,7 @@ import {
   extractHesitateMarker,
   extractKingZoneChunk,
   normalizeShiroChatLang,
-  SHIRO_HARD_TIMEOUT_MS,
+  SHIRO_ASYNC_TALK_TIMEOUT_MS,
   ShiroClientQuotaGuard,
   ShiroCognitiveMeta,
   ShiroHistoryTurn,
@@ -79,6 +80,19 @@ import {
   translateIfLineEn,
 } from './engine/shiroFacetsPlan';
 import {
+  applyBondInteractionToStore,
+  clearRelationalMemory,
+  formatGambitLoreBlock,
+  getOrCreateRelationship,
+  loadRelationalMemory,
+  markMemoryRecalledInStore,
+  recordGameBondAndEpisode,
+  RelationalMemoryStore,
+  saveRelationalMemory,
+  selectRecallableMemory,
+} from './engine/shiroRelationalMemory';
+import { decorateOfflineDialogue } from './engine/shiroDialogueTags';
+import {
   buildInstantCoachReaction,
   buildPostGameMiniReview,
   detectPlayerMoveTriggers,
@@ -86,20 +100,31 @@ import {
   ShiroCoachReaction,
   ShiroReactionCooldown,
 } from './engine/shiroCoachReactor';
-import { TitleScreen, WorkspaceMode } from './components/TitleScreen';
-import { BoardArrow, ChessBoardView } from './components/ChessBoardView';
-import { ShiroCoachBubble } from './components/ShiroCoachBubble';
-import { ChatEntry, HumiliationPanel, MoveRecord } from './components/HumiliationPanel';
+import { CommandHubDock, HubTab } from './components/tabs/CommandHubDock';
+import { CloudHealthSnapshot, GateApiPanel, LlmProviderMode } from './components/tabs/GateApiPanel';
+import { BrainSuitePanel } from './components/tabs/BrainSuitePanel';
+import { BoardArrow, BoardCircle, ChessBoardView } from './components/board/ChessBoardView';
+import {
+  buildArrowLineWaypoints,
+  buildIntentArrowsFromPosition,
+  shouldAutoSketchArrows,
+} from './engine/shiroIntentArrows';
+import { pickIdleChatterLine } from './engine/shiroTauntBanks';
+import {
+  SHIRO_IDLE_CHATTER_MAX_MS,
+  SHIRO_IDLE_CHATTER_MIN_MS,
+} from './engine/shiroTalkEngine';
+import { ShiroCoachBubble } from './components/board/ShiroCoachBubble';
+import { ChatEntry, HumiliationPanel, MoveRecord } from './components/board/HumiliationPanel';
 import {
   AutoClickVisualState,
   ChatBoxLockStatus,
   GlassOverlayWorkspace,
   LiveTypingState,
   OverlayPreset,
-} from './components/GlassOverlayWorkspace';
-import { LocalExportModal } from './components/LocalExportModal';
-import { GameOverModal, PauseModal } from './components/GameModals';
-import { PhantomCrestSvg } from './components/ChessPieces';
+} from './components/tabs/GlassOverlayWorkspace';
+import { LocalExportModal } from './components/modals/LocalExportModal';
+import { GameOverModal, PauseModal } from './components/modals/GameModals';
 import {
   AdaptiveMemoryData,
   clearAdaptiveMemory,
@@ -111,21 +136,9 @@ import {
   squareToBoardXY,
 } from './engine/sigmaDriftCursor';
 import { soundFx } from './utils/soundFx';
-import {
-  Code2,
-  Flag,
-  Flame,
-  Layers,
-  Pause,
-  RefreshCw,
-  RotateCcw,
-  Swords,
-  Undo2,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import { Eye, RotateCcw } from 'lucide-react';
 
-type GameState = 'title' | 'playing' | 'paused' | 'gameover';
+type GameState = 'playing' | 'paused' | 'gameover';
 
 const INITIAL_CLOCK_SECS = 300; // 5+0 Blitz
 // Realistic blunder scenario: White just played Qd5?? hanging the Queen on d5 to Black's Qxd5
@@ -158,8 +171,33 @@ function computeMaterialBalance(fen: string): { whiteAdv: number; blackAdv: numb
 }
 
 export default function App() {
-  const [gameState, setGameState] = useState<GameState>('title');
-  const [appMode, setAppMode] = useState<WorkspaceMode>('overlay');
+  const [gameState, setGameState] = useState<GameState>('playing');
+  const [activeTab, setActiveTab] = useState<HubTab>(() => {
+    if (typeof window === 'undefined') return 'board';
+    const mp = new URLSearchParams(window.location.search).get('mode');
+    if (mp === 'overlay') return 'overlay';
+    if (mp === 'gate') return 'gate';
+    if (mp === 'brain') return 'brain';
+    return 'board';
+  });
+  const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
+  const [lichessGateEnabled, setLichessGateEnabled] = useState<boolean>(false);
+  const lichessGateEnabledRef = useRef<boolean>(false);
+  const [lichessAutoMatch, setLichessAutoMatch] = useState<boolean>(false);
+  const [lichessTc, setLichessTc] = useState<'3+2' | '5+3'>('3+2');
+  const [gateLogs, setGateLogs] = useState<string[]>([
+    '[GATE] Sẵn sàng điều khiển trạng thái cổng Lichess Bot (OFF · Auto-Click độc lập).',
+  ]);
+  const [cloudStatus, setCloudStatus] = useState<CloudHealthSnapshot>({
+    configured: false,
+    totalNodes: 3,
+    healthyNodes: 0,
+    cooldownCount: 0,
+    timeoutMs: 3500,
+    ttftTimeoutMs: 2200,
+    checkedAt: null,
+  });
+  const [isCheckingCloud, setIsCheckingCloud] = useState<boolean>(false);
   const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>('HUMILIATE');
   const [timeControlMins, setTimeControlMins] = useState<number>(5);
   const [autoClickEnabled, setAutoClickEnabled] = useState<boolean>(false);
@@ -176,10 +214,16 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess v4.1 sẵn sàng (Maia3-79M · Brain-Soul-Arm · Khóa An Toàn 4 Lớp · Auto OFF mặc định).',
+    '[SYSTEM] Phantom Chess Command Hub sẵn sàng (Khóa An Toàn 4 Lớp · Auto OFF mặc định).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
   const [brainSoulState, setBrainSoulState] = useState<BrainSoulPersistedState>(() => loadBrainSoulState());
+  const [relationalStore, setRelationalStore] = useState<RelationalMemoryStore>(() => loadRelationalMemory());
+  const relationalStoreRef = useRef<RelationalMemoryStore>(relationalStore);
+  relationalStoreRef.current = relationalStore;
+  const recalledMemoryIdsRef = useRef<Set<string>>(new Set());
+  const maxEvalSwingRef = useRef<number>(0);
+  const hadPromotionWinRef = useRef<boolean>(false);
   const [safetyAlert, setSafetyAlert] = useState<string>('');
   const [aiChatEnabled, setAiChatEnabled] = useState<boolean>(true);
   // Non-destructive: voice/TTS hooks stay intact if added, defaulted OFF (text-chat only)
@@ -202,6 +246,21 @@ export default function App() {
   const neuralRewardPulseRef = useRef<number>(0);
   const neuralProvokePulseRef = useRef<number>(0);
   const [cloudShiroConfigured, setCloudShiroConfigured] = useState<boolean>(false);
+  const [llmProvider, setLlmProvider] = useState<LlmProviderMode>('local');
+  const llmProviderRef = useRef<LlmProviderMode>('local');
+  llmProviderRef.current = llmProvider;
+  const [pingSummary, setPingSummary] = useState<{ activeRoute: 'local' | 'offline'; latencyMs: number } | null>(null);
+  const [sfxBlip, setSfxBlip] = useState<boolean>(false);
+  const [sketchArrowsEnabled, setSketchArrowsEnabled] = useState<boolean>(true);
+  const arrowsWereActiveRef = useRef<boolean>(true);
+  const [virtualArrowCursor, setVirtualArrowCursor] = useState<{ x: number; y: number } | null>(null);
+  const lastArrowSigRef = useRef<string>('');
+  const latestArrowTagRef = useRef<string>('');
+  const lastIdleChatterTsRef = useRef<number>(0);
+  const isShiroTypingRef = useRef<boolean>(false);
+  const interruptStreakRef = useRef<number>(0);
+  const wasInterruptedRef = useRef<boolean>(false);
+  const [interruptSignal, setInterruptSignal] = useState<number>(0);
   const [streamingThought, setStreamingThought] = useState<string | null>(null);
   const aiChatEnabledRef = useRef<boolean>(true);
   const shiroAgencyEnabledRef = useRef<boolean>(true);
@@ -213,6 +272,10 @@ export default function App() {
   }>({ flavor: 'NONE', tempoIntent: 'NONE', ttl: 0, fromChat: false });
   const cloudShiroConfiguredRef = useRef<boolean>(false);
   const shiroQuotaRef = useRef<ShiroClientQuotaGuard>(new ShiroClientQuotaGuard());
+  const quietMovesSinceTalkRef = useRef<number>(0);
+  const lastShiroEvalRef = useRef<number | null>(null);
+  const lastShiroFacetRef = useRef<string>('TRICKSTER');
+  const shiroGameSeqRef = useRef<number>(0);
   const pendingUserChatRef = useRef<string>('');
   const brainSoulRef = useRef<BrainSoulPersistedState>(brainSoulState);
   useEffect(() => {
@@ -228,21 +291,120 @@ export default function App() {
     cloudShiroConfiguredRef.current = cloudShiroConfigured;
   }, [cloudShiroConfigured]);
   useEffect(() => {
-    let active = true;
-    fetch('/api/shiro-status')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { configured?: boolean } | null) => {
-        if (active && data && typeof data.configured === 'boolean') {
-          setCloudShiroConfigured(data.configured);
-        }
-      })
-      .catch(() => {
-        // Silent fallback to offline mode
-      });
-    return () => {
-      active = false;
-    };
+    lichessGateEnabledRef.current = lichessGateEnabled;
+  }, [lichessGateEnabled]);
+
+  const appendGateLog = useCallback((line: string) => {
+    const stamp = new Date().toLocaleTimeString('vi-VN', { hour12: false });
+    setGateLogs((prev) => [...prev.slice(-119), `[${stamp}] ${line}`]);
   }, []);
+
+  const refreshCloudStatus = useCallback(async () => {
+    setIsCheckingCloud(true);
+    try {
+      const r = await fetch('/api/shiro-status');
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        configured?: boolean;
+        localReady?: boolean;
+        timeoutMs?: number;
+        ttftTimeoutMs?: number;
+      };
+      const ready = Boolean(data.localReady ?? data.configured);
+      setCloudShiroConfigured(ready);
+      setCloudStatus({
+        configured: ready,
+        totalNodes: 1,
+        healthyNodes: ready ? 1 : 0,
+        cooldownCount: 0,
+        timeoutMs: typeof data.timeoutMs === 'number' ? data.timeoutMs : 3500,
+        ttftTimeoutMs: typeof data.ttftTimeoutMs === 'number' ? data.ttftTimeoutMs : 2200,
+        checkedAt: new Date().toLocaleTimeString('vi-VN', { hour12: false }),
+      });
+    } catch {
+      // Silent fallback to offline mode
+    } finally {
+      setIsCheckingCloud(false);
+    }
+  }, []);
+
+  const handleTestPing = useCallback(async () => {
+    setIsCheckingCloud(true);
+    try {
+      const r = await fetch('/api/shiro-ping', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ llmProvider: llmProviderRef.current }),
+      });
+      if (r.ok) {
+        const data = (await r.json()) as {
+          activeRoute?: 'local' | 'offline';
+          localReady?: boolean;
+          latencyMs?: number;
+        };
+        const route: 'local' | 'offline' = data.activeRoute === 'local' ? 'local' : 'offline';
+        setPingSummary({ activeRoute: route, latencyMs: Math.round(data.latencyMs || 0) });
+        setCloudShiroConfigured(Boolean(data.localReady));
+        setCloudStatus((prev) => ({
+          ...prev,
+          configured: Boolean(data.localReady),
+          totalNodes: 1,
+          healthyNodes: data.localReady ? 1 : 0,
+          cooldownCount: 0,
+          checkedAt: new Date().toLocaleTimeString('vi-VN', { hour12: false }),
+        }));
+      }
+    } catch {
+      setPingSummary({ activeRoute: 'offline', latencyMs: 0 });
+    } finally {
+      setIsCheckingCloud(false);
+    }
+  }, []);
+
+  const handleShiroInterrupt = useCallback(() => {
+    interruptStreakRef.current += 1;
+    wasInterruptedRef.current = true;
+    setInterruptSignal((n) => n + 1);
+    const upd = applyBondInteractionToStore(relationalStoreRef.current, 'interrupt');
+    relationalStoreRef.current = upd;
+    saveRelationalMemory(upd);
+    setRelationalStore(upd);
+    if (interruptStreakRef.current >= 3) {
+      interruptStreakRef.current = 0;
+      setBrainSoulState((prev) => {
+        const nextSoul = { ...prev.soul, tilt: Math.min(10, prev.soul.tilt + 0.8) };
+        const nextState = { ...prev, soul: nextSoul };
+        brainSoulRef.current = nextState;
+        return nextState;
+      });
+    }
+    const curLang = normalizeShiroChatLang(chatLang);
+    const glareLine = decorateOfflineDialogue(
+      curLang === 'en'
+        ? "Don't cut me off mid-sentence! Fine, let's see your move."
+        : 'Đừng cắt lời em giữa chừng chứ! Được thôi, để xem anh đi gì.',
+      facetControllerRef.current.snapshot().facet,
+      'interrupt'
+    );
+    setCoachReaction((prev) => ({
+      trigger: null,
+      avatarMood: 'yandere',
+      badgeSym: prev?.badgeSym ?? '',
+      badgeLabel: prev?.badgeLabel ?? '',
+      badgeColor: prev?.badgeColor ?? '#FB7185',
+      bubbleText: glareLine,
+      promptTag: 'interrupt',
+      shouldCallLlm: false,
+      throttled: false,
+      isHighImpact: true,
+      moveNumber: prev?.moveNumber ?? 0,
+      timestampMs: Date.now(),
+    }));
+  }, [chatLang]);
+
+  useEffect(() => {
+    void refreshCloudStatus();
+  }, [refreshCloudStatus]);
 
   // [NEURAL v4.4] Offline Sleep Consolidation (>= 6h rest): cool Cortisol/Adrenaline, reset LIF, fortify top-2 traps
   useEffect(() => {
@@ -645,8 +807,32 @@ export default function App() {
       neuralCoreRef.current.applyOjaPlasticity(rMod);
       saveNeuralCore(neuralCoreRef.current);
       setNeuralReadout(neuralCoreRef.current.getReadout());
+      // [BOND & MEMORY v4] Update long-term player relationship & record 1 zero-LLM episodic memory
+      const firstBlunder = pMoves.find((m) => m.classification.sym === '??' || m.classification.sym === '?');
+      const blPhase: 'opening' | 'middlegame' | 'endgame' | '' = firstBlunder
+        ? firstBlunder.moveNumber <= 10
+          ? 'opening'
+          : firstBlunder.moveNumber <= 28
+            ? 'middlegame'
+            : 'endgame'
+        : '';
+      const relOutcome: 'player_win' | 'player_loss' | 'draw' =
+        resStr === '1/2-1/2' ? 'draw' : playerWon ? 'player_win' : 'player_loss';
+      const relUpdated = recordGameBondAndEpisode(relationalStoreRef.current, {
+        outcome: relOutcome,
+        openingTag: activeOpeningLine || '',
+        gambitPlayed: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
+        blunderPhase: blPhase,
+        brilliantCount: pMoves.filter((m) => m.classification.sym === '!!' || m.classification.sym === '!').length,
+        blunderCount: pMoves.filter((m) => m.classification.sym === '??').length,
+        maxEvalSwing: maxEvalSwingRef.current,
+        promotionWin: hadPromotionWinRef.current,
+      });
+      relationalStoreRef.current = relUpdated.nextStore;
+      saveRelationalMemory(relUpdated.nextStore);
+      setRelationalStore(relUpdated.nextStore);
       appendOverlayLog(
-        `[MEMORY] Đã ghi nhận ván đấu (${resStr} · Acc ${Math.round(myAcc)}%) · Cay cú ${nextBS.soul.tilt.toFixed(1)} · Mệt mỏi ${nextBS.soul.fatigue.toFixed(1)}.`
+        `[MEMORY] Đã ghi nhận ván đấu (${resStr} · Acc ${Math.round(myAcc)}%) · Cay cú ${nextBS.soul.tilt.toFixed(1)} · Mệt mỏi ${nextBS.soul.fatigue.toFixed(1)} · Bond ${relUpdated.relationship.affinity >= 0 ? '+' : ''}${relUpdated.relationship.affinity}/${relUpdated.relationship.respect}.`
       );
       return true;
     },
@@ -898,6 +1084,7 @@ export default function App() {
           .board()
           .flat()
           .filter((cell) => cell && cell.type !== 'p' && cell.type !== 'k').length;
+        const curBondRel = getOrCreateRelationship(relationalStoreRef.current);
         const nextFacet = facetControllerRef.current.update({
           dopamine: nReadout.dopamine,
           cortisol: nReadout.cortisol,
@@ -908,6 +1095,8 @@ export default function App() {
           planStatus: planCont.status,
           isEndgame: pieceCountNow <= 6,
           evalAbs: Math.abs(botTopEval),
+          affinity: curBondRel.affinity,
+          respect: curBondRel.respect,
         });
         setFacetState(nextFacet);
         const effectiveTilt =
@@ -1261,6 +1450,15 @@ export default function App() {
           );
         }
 
+        const isGambitSacNow = decision.candidate.motifs.some((m) => m.type === 'SACRIFICE');
+        const isBigCaptureNow = Boolean(
+          decision.candidate.move.captured && decision.candidate.move.captured !== 'p'
+        );
+        const givesCheckNow = decision.candidate.san.includes('+') || decision.candidate.san.includes('#');
+        const evalNow = decision.candidate.evalWhite;
+        const evalSwingNow = lastShiroEvalRef.current !== null ? evalNow - lastShiroEvalRef.current : 0;
+        const facetSwitchedNow = nextFacet.facet !== lastShiroFacetRef.current;
+        const isFirstMoveNow = simChess.history().length <= 1;
         const isPeakTurn = Boolean(
           activeSweetTrap ||
           memoryCue.tier !== 'NONE' ||
@@ -1278,18 +1476,63 @@ export default function App() {
           isRecaptureOrPremove: decision.isFastReflex,
           isUserChat: Boolean(pendingMsg),
           isPeakEvent: isPeakTurn,
+          moveBadge: oppLastClassification?.sym || '',
+          isGambitSac: isGambitSacNow,
+          isBigCapture: isBigCaptureNow,
+          givesCheck: givesCheckNow,
+          evalSwing: evalSwingNow,
+          facetSwitched: facetSwitchedNow,
+          yandereSpike: nReadout.yandereSpike,
+          quietMovesSinceLastTalk: quietMovesSinceTalkRef.current,
           quotaGuard: shiroQuotaRef.current,
         });
+        lastShiroEvalRef.current = evalNow;
+        lastShiroFacetRef.current = nextFacet.facet;
 
-        const fallbackCognitiveReply =
-          !nReadout.yandereRefractory && (activeSweetTrap || memoryCue.tier !== 'NONE' || milestoneTag || nReadout.yandereSpike)
+        const mvDesc = (shiroLangNow === 'en' ? describeMoveNaturalEn : describeMoveNaturalVi)({
+          san: decision.candidate.san,
+          uci: decision.candidate.uci,
+          isCapture: Boolean(decision.candidate.move.captured),
+          isCheck: givesCheckNow,
+          isCastling: decision.candidate.san === 'O-O' || decision.candidate.san === 'O-O-O',
+          isGambitSac: isGambitSacNow,
+          openingLabel: decision.openingLineVi,
+        });
+        const evalTextNow = `${evalNow >= 0 ? '+' : ''}${evalNow.toFixed(2)}`;
+        if (Math.abs(evalSwingNow) > maxEvalSwingRef.current) {
+          maxEvalSwingRef.current = Math.abs(evalSwingNow);
+        }
+        const curBondRelForTalk = getOrCreateRelationship(relationalStoreRef.current);
+        const activeGameKey = `web-g-${shiroGameSeqRef.current}`;
+        const pickedMem = selectRecallableMemory(relationalStoreRef.current.memories, {
+          opponentId: curBondRelForTalk.opponentId,
+          openingTag: decision.openingLineVi || activeOpeningLine || '',
+          recalledIdsInGame: recalledMemoryIdsRef.current,
+          currentGameKey: activeGameKey,
+        });
+        const bondMemoryLineNow = formatGambitLoreBlock(
+          curBondRelForTalk,
+          decision.openingLineVi || activeOpeningLine || '',
+          pickedMem
+        );
+        if (pickedMem) {
+          recalledMemoryIdsRef.current.add(pickedMem.id);
+          const markedStore = markMemoryRecalledInStore(relationalStoreRef.current, pickedMem.id, activeGameKey);
+          relationalStoreRef.current = markedStore;
+          saveRelationalMemory(markedStore);
+          setRelationalStore(markedStore);
+        }
+        const interruptedThisTurn = wasInterruptedRef.current;
+        wasInterruptedRef.current = false;
+        const rawFallbackCog =
+          !nReadout.yandereRefractory && (activeSweetTrap || memoryCue.tier !== 'NONE' || milestoneTag || nReadout.yandereSpike || interruptedThisTurn)
             ? buildOfflineShiroReply({
                 userMessage: pendingMsg,
                 tilt: bsNow.soul.tilt,
                 confidence: bsNow.soul.confidence,
                 fatigue: bsNow.soul.fatigue,
                 isMoveContext: true,
-                isGambitSac: decision.candidate.motifs.some((m) => m.type === 'SACRIFICE'),
+                isGambitSac: isGambitSacNow,
                 eventFlag: activeSweetTrap?.eventFlag || '',
                 memoryTier: memoryCue.tier,
                 memoryMotifLabel: memoryCue.motifLabel,
@@ -1297,26 +1540,57 @@ export default function App() {
                 neuralTagVi: nReadout.neuralTagVi || undefined,
                 neuralTagEn: nReadout.neuralTagEn || undefined,
                 boardFact: boardFact?.line,
+                ifLine: ifLineEn || undefined,
+                gambitName: decision.openingLineVi || undefined,
+                evalText: evalTextNow,
+                evalSwing: evalSwingNow,
+                moveDesc: mvDesc,
                 facet: nextFacet.facet,
                 planStatus: planStatusNow,
+                bondMemoryLine: bondMemoryLineNow,
                 chatLanguage: shiroLangNow,
               })
             : '';
+        const fallbackCognitiveReply = rawFallbackCog
+          ? decorateOfflineDialogue(
+              rawFallbackCog,
+              nextFacet.facet,
+              interruptedThisTurn
+                ? 'interrupt'
+                : activeSweetTrap
+                  ? 'sweet_trap'
+                  : nReadout.yandereSpike
+                    ? 'blunder'
+                    : 'quiet'
+            )
+          : '';
 
         if (invokeCheck.ok) {
+          quietMovesSinceTalkRef.current = 0;
           const mvStartMs = Date.now();
+          const syncPlan = computeTalkSyncPlan({
+            secsLeft: botSecsRef.current,
+            isFirstMove: isFirstMoveNow,
+          });
+          const gameSeq = shiroGameSeqRef.current;
+          const startPly = simChess.history().length;
+          let moveCommitted = false;
+          let budgetTimerId: ReturnType<typeof setTimeout> | null = null;
+          const safeCommitBotMove = () => {
+            if (moveCommitted) return;
+            moveCommitted = true;
+            if (budgetTimerId !== null) {
+              clearTimeout(budgetTimerId);
+              budgetTimerId = null;
+            }
+            commitBotMove();
+          };
+          const isTurnStillRelevant = () =>
+            shiroGameSeqRef.current === gameSeq && chessRef.current.history().length - startPly <= 2;
+
           const moodInfo = getCuteMoodDisplay(bsNow.soul, {
             isGambitHunt: Boolean(decision.isManicMode || decision.openingLineVi?.toLowerCase().includes('gambit')),
             isAfterBlunder: Boolean(decision.isBlunderDoubleTake),
-          });
-          const mvDesc = (shiroLangNow === 'en' ? describeMoveNaturalEn : describeMoveNaturalVi)({
-            san: decision.candidate.san,
-            uci: decision.candidate.uci,
-            isCapture: Boolean(decision.candidate.move.captured),
-            isCheck: decision.candidate.san.includes('+') || decision.candidate.san.includes('#'),
-            isCastling: decision.candidate.san === 'O-O' || decision.candidate.san === 'O-O-O',
-            isGambitSac: decision.candidate.motifs.some((m) => m.type === 'SACRIFICE'),
-            openingLabel: decision.openingLineVi,
           });
           const fallbackTxt =
             fallbackCognitiveReply ||
@@ -1327,10 +1601,16 @@ export default function App() {
               confidence: bsNow.soul.confidence,
               fatigue: bsNow.soul.fatigue,
               isMoveContext: true,
-              isGambitSac: decision.candidate.motifs.some((m) => m.type === 'SACRIFICE'),
+              isGambitSac: isGambitSacNow,
               boardFact: boardFact?.line,
+              ifLine: ifLineEn || undefined,
+              gambitName: decision.openingLineVi || undefined,
+              evalText: evalTextNow,
+              evalSwing: evalSwingNow,
+              moveDesc: mvDesc,
               facet: nextFacet.facet,
               planStatus: planStatusNow,
+              bondMemoryLine: bondMemoryLineNow,
               chatLanguage: shiroLangNow,
             });
           shiroQuotaRef.current.record();
@@ -1351,13 +1631,22 @@ export default function App() {
               role: m.sender === 'user' ? 'user' : 'assistant',
               content: m.text.slice(0, 180),
             }));
+
+          if (syncPlan.moveFirstImmediate) {
+            // Dong ho < 60s hoac nuoc dau tien: di quan ngay theo nhip tu nhien, KHONG huy Cloud stream
+            scheduleTimer(safeCommitBotMove, effectiveWaitMs);
+          } else {
+            // Dong ho >= 60s: doi toi da 1.8s truoc khi di quan, van de Cloud chay tiep toi 4.5s
+            budgetTimerId = setTimeout(safeCommitBotMove, syncPlan.waitBudgetMs);
+          }
+
           void streamShiroThought({
             context: {
               moodLabel: moodInfo.labelVi,
               tilt: bsNow.soul.tilt,
               confidence: bsNow.soul.confidence,
               fatigue: bsNow.soul.fatigue,
-              evalText: `${decision.candidate.evalWhite >= 0 ? '+' : ''}${decision.candidate.evalWhite.toFixed(2)}`,
+              evalText: evalTextNow,
               eventFlag: activeSweetTrap?.eventFlag || '',
               maiaTrapProb: activeSweetTrap?.maiaProb,
               evalDrop: activeSweetTrap?.evalDrop,
@@ -1394,50 +1683,59 @@ export default function App() {
               planStatus: planStatusNow,
               playerTriggerTag: lastPlayerTriggerTagRef.current || undefined,
               ifLine: ifLineEn || undefined,
+              bondMemoryLine: bondMemoryLineNow,
               userMessage: pendingMsg || undefined,
               recentHistory,
               chatLanguage: shiroLangNow,
             },
             offlineFallbackText: fallbackTxt,
-            timeoutMs: SHIRO_HARD_TIMEOUT_MS,
+            timeoutMs: syncPlan.asyncTimeoutMs,
             onDelta: (_delta, fullSoFar) => {
-              if (turnTokenRef.current === token) {
+              if (isTurnStillRelevant()) {
                 setStreamingThought(fullSoFar);
               }
             },
           }).then((res) => {
-            if (turnTokenRef.current !== token) return;
-            setStreamingThought(null);
-            if (res.text) {
-              setChatMessages((prev) => [
-                ...prev,
-                {
-                  id: `shiro-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                  sender: 'bot',
-                  senderLabel: 'Kurogane Shiro',
-                  text: res.text,
-                  moveNum: simChess.moveNumber(),
-                  severity: res.usedLlm || activeSweetTrap ? 'smirk' : 'info',
-                  cognitive: {
-                    ...cognitiveMetaBase,
-                    hasHesitate: Boolean(res.hasHesitate || memoryCue.requiresHesitateMarker),
+            if (isTurnStillRelevant()) {
+              setStreamingThought(null);
+              if (res.text) {
+                setChatMessages((prev) => [
+                  ...prev,
+                  {
+                    id: `shiro-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    sender: 'bot',
+                    senderLabel: 'Kurogane Shiro',
+                    text: res.text,
+                    moveNum: simChess.moveNumber(),
+                    severity: res.usedLlm || activeSweetTrap ? 'smirk' : 'info',
+                    cognitive: {
+                      ...cognitiveMetaBase,
+                      hasHesitate: Boolean(res.hasHesitate || memoryCue.requiresHesitateMarker),
+                    },
                   },
-                },
-              ]);
-              appendOverlayLog(
-                res.usedLlm
-                  ? `[AI-CHAT] Qwen4 (${res.elapsedMs}ms): "${res.text}"`
-                  : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
-              );
+                ]);
+                appendOverlayLog(
+                  res.usedLlm
+                    ? `[AI-CHAT] Cloud (${res.elapsedMs}ms): "${res.text}"`
+                    : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
+                );
+              }
             }
-            const remainingNaturalMs = computePostStreamWaitMs(effectiveWaitMs, Date.now() - mvStartMs);
-            if (remainingNaturalMs > 0) {
-              scheduleTimer(commitBotMove, remainingNaturalMs);
-            } else {
-              commitBotMove();
+            if (!moveCommitted) {
+              if (budgetTimerId !== null) {
+                clearTimeout(budgetTimerId);
+                budgetTimerId = null;
+              }
+              const remainingNaturalMs = computePostStreamWaitMs(effectiveWaitMs, Date.now() - mvStartMs);
+              if (remainingNaturalMs > 0) {
+                scheduleTimer(safeCommitBotMove, remainingNaturalMs);
+              } else {
+                safeCommitBotMove();
+              }
             }
           });
         } else {
+          quietMovesSinceTalkRef.current += 1;
           if (fallbackCognitiveReply) {
             const parsedOff = extractHesitateMarker(fallbackCognitiveReply);
             setChatMessages((prev) => [
@@ -1484,6 +1782,13 @@ export default function App() {
       prevWasEndgameRef.current = false;
       marathon50SeenRef.current = false;
       lastPlayerTriggerTagRef.current = '';
+      quietMovesSinceTalkRef.current = 0;
+      lastShiroEvalRef.current = null;
+      lastShiroFacetRef.current = 'TRICKSTER';
+      recalledMemoryIdsRef.current = new Set();
+      maxEvalSwingRef.current = 0;
+      hadPromotionWinRef.current = false;
+      shiroGameSeqRef.current += 1;
       setCoachReaction(null);
       const fresh = new Chess();
       chessRef.current = fresh;
@@ -1695,6 +2000,19 @@ export default function App() {
 
       if (playerClass.sym === '??' || playerClass.sym === '?' || playerClass.sym === '✖') {
         setCrueltyMeter((prev) => Math.min(100, prev + (playerClass.sym === '??' ? 22 : 12)));
+      }
+      if (applied.promotion) {
+        hadPromotionWinRef.current = true;
+      }
+      if (isShiroTypingRef.current) {
+        handleShiroInterrupt();
+      }
+      if (playerClass.sym === '!!' || playerClass.sym === '!' || playerClass.sym === '??') {
+        const bondEv = playerClass.sym === '!!' ? 'brilliant_move' : playerClass.sym === '!' ? 'great_move' : 'blunder';
+        const updRel = applyBondInteractionToStore(relationalStoreRef.current, bondEv);
+        relationalStoreRef.current = updRel;
+        saveRelationalMemory(updRel);
+        setRelationalStore(updRel);
       }
 
       // [CHESS.COM TRIGGER HOOKS] Tier-1 instant reaction (<0.1s, 0 LLM tokens)
@@ -2189,19 +2507,28 @@ export default function App() {
     scheduleTimer,
   ]);
 
-  // Support ?autostart=1 and ?mode=overlay|arena query params
+  // Support ?autostart=1 and ?mode=overlay|arena|board|gate|brain query params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const modeParam = params.get('mode');
-    if (modeParam === 'arena' || modeParam === 'overlay') {
-      setAppMode(modeParam);
-    }
+    if (modeParam === 'overlay') setActiveTab('overlay');
+    else if (modeParam === 'gate') setActiveTab('gate');
+    else if (modeParam === 'brain') setActiveTab('brain');
+    else if (modeParam === 'arena' || modeParam === 'board') setActiveTab('board');
     if (params.get('autostart') === '1') {
       startNewGame();
     }
     return () => clearPendingTimers();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Hard-lock Auto-Click to OFF whenever Lichess Bot Gate is enabled
+  useEffect(() => {
+    if (!lichessGateEnabled) return;
+    cancelAutoClickAnim();
+    setAutoClickEnabled(false);
+    setSafetyAlert('LOCK:GATE');
+  }, [cancelAutoClickAnim, lichessGateEnabled]);
 
   // Live Chess Clock Ticker (every 250ms while playing and no overlay modal open)
   useEffect(() => {
@@ -2265,8 +2592,20 @@ export default function App() {
           appendOverlayLog(`[SAFETY-LOCK] ⚠️ Phím khẩn cấp ${e.key} -> Ngắt Auto-Click ngay lập tức (${tag})!`);
           return;
         }
+        if ((e.ctrlKey && e.key === '/') || e.key === 'h' || e.key === 'H') {
+          e.preventDefault();
+          setDockCollapsed((prev) => !prev);
+          return;
+        }
         if (e.altKey && e.key === '1') {
           e.preventDefault();
+          if (lichessGateEnabledRef.current) {
+            cancelAutoClickAnim();
+            setAutoClickEnabled(false);
+            setSafetyAlert('LOCK:GATE');
+            appendOverlayLog('[LOCK] Từ chối Alt+1: Auto-Click đã khóa cứng OFF khi Lichess Bot Gate đang hoạt động.');
+            return;
+          }
           setAutoClickEnabled((prev) => {
             const next = !prev;
             if (next) setSafetyAlert('');
@@ -2337,6 +2676,10 @@ export default function App() {
         neuralCoreRef.current.applyOjaPlasticity(action === 'pat' ? 0.6 : -0.35);
         saveNeuralCore(neuralCoreRef.current);
         setNeuralReadout(nro);
+        const updRel = applyBondInteractionToStore(relationalStoreRef.current, action);
+        relationalStoreRef.current = updRel;
+        saveRelationalMemory(updRel);
+        setRelationalStore(updRel);
       }
       appendOverlayLog(`[SOUL] ${res.noteVi}${res.barkText ? ` | "${res.barkText}"` : ''}`);
 
@@ -2373,7 +2716,7 @@ export default function App() {
     setAiChatEnabled((prev) => {
       const next = !prev;
       appendOverlayLog(
-        `[AI-CHAT] ${next ? 'BẬT chế độ thoại Shiro (Qwen4 Cloud / Offline fallback).' : 'TẮT AI Chat → dùng thoại Offline v4.1.'}`
+        `[AI-CHAT] ${next ? 'BẬT chế độ thoại Shiro (Cloud / Offline fallback).' : 'TẮT AI Chat → dùng thoại Offline v4.1.'}`
       );
       return next;
     });
@@ -2488,6 +2831,8 @@ export default function App() {
       const topCandForChat = analysis?.candidates?.[0];
       const factChat = topCandForChat ? extractCaissaLiteFact(curFenForChat, topCandForChat.move, shiroLang) : null;
       const nReadoutChat = neuralCoreRef.current.getReadout();
+      const curRelForChat = getOrCreateRelationship(relationalStoreRef.current);
+      const bondLineChat = formatGambitLoreBlock(curRelForChat, activeOpeningLine || '', null);
       void streamShiroThought({
         context: {
           moodLabel: moodInfo.labelVi,
@@ -2501,6 +2846,9 @@ export default function App() {
           neuralTagEn: nReadoutChat.neuralTagEn || undefined,
           facet: curFacetSnap.facet,
           ifLine: activePlanRef.current ? translateIfLineEn(factChat?.line || '', activePlanRef.current) : undefined,
+          bondMemoryLine: bondLineChat,
+          llmProvider: llmProviderRef.current,
+          arrowTag: latestArrowTagRef.current || undefined,
           eventDesc:
             shiroLang === 'en'
               ? 'Player sent a chat message mid-game'
@@ -2510,7 +2858,7 @@ export default function App() {
           chatLanguage: shiroLang,
         },
         offlineFallbackText: offlineFallback,
-        timeoutMs: SHIRO_HARD_TIMEOUT_MS,
+        timeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
         onDelta: (_d, fullSoFar) => setStreamingThought(fullSoFar),
       }).then((res) => {
         setStreamingThought(null);
@@ -2534,7 +2882,7 @@ export default function App() {
           ]);
           appendOverlayLog(
             res.usedLlm
-              ? `[AI-CHAT] Qwen4 (${res.elapsedMs}ms): "${res.text}"`
+              ? `[AI-CHAT] Cloud (${res.elapsedMs}ms): "${res.text}"`
               : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
           );
         }
@@ -2557,6 +2905,158 @@ export default function App() {
       .map((h) => h.square);
   }, [analysis]);
 
+  const intentSketch = useMemo(() => {
+    const active = shouldAutoSketchArrows(sketchArrowsEnabled, botSecs, arrowsWereActiveRef.current);
+    arrowsWereActiveRef.current = active;
+    if (!active || gameState !== 'playing' || isBotThinking) {
+      return { arrows: [] as BoardArrow[], circles: [] as BoardCircle[], tag: '' };
+    }
+    const shiroColor: Color = playerColor === 'w' ? 'b' : 'w';
+    const planUci = (activePlanRef.current?.steps || []).filter((s) => s.side === 'bot').map((s) => s.uci);
+    const res = buildIntentArrowsFromPosition({
+      fen,
+      shiroColor,
+      facet: facetState.facet,
+      planMovesUci: planUci,
+      hangingSquares,
+      allowDecoy: true,
+    });
+    return {
+      arrows: res.arrows.map((a) => ({
+        from: a.from,
+        to: a.to,
+        color: a.color,
+        dashed: a.dashed,
+      })),
+      circles: res.circles.map((c) => ({
+        square: c.square,
+        color: c.color,
+      })),
+      tag: res.tag,
+    };
+  }, [botSecs, facetState.facet, fen, gameState, hangingSquares, isBotThinking, playerColor, sketchArrowsEnabled]);
+
+  useEffect(() => {
+    latestArrowTagRef.current = intentSketch.tag;
+    if (intentSketch.arrows.length === 0) {
+      setVirtualArrowCursor(null);
+      lastArrowSigRef.current = '';
+      return;
+    }
+    const first = intentSketch.arrows[0];
+    const sig = `${fen}:${first.from}->${first.to}`;
+    if (sig === lastArrowSigRef.current) return;
+    lastArrowSigRef.current = sig;
+    const pts = buildArrowLineWaypoints(first.from, first.to, orientation, 10);
+    let idx = 0;
+    const timer = window.setInterval(() => {
+      if (idx >= pts.length) {
+        window.clearInterval(timer);
+        setVirtualArrowCursor(null);
+        return;
+      }
+      setVirtualArrowCursor(pts[idx]);
+      idx += 1;
+    }, 34);
+    return () => {
+      window.clearInterval(timer);
+      setVirtualArrowCursor(null);
+    };
+  }, [fen, intentSketch, orientation]);
+
+  // Idle & Off-Topic Banter (10.5s - 13.5s while player thinks on a live board)
+  useEffect(() => {
+    if (gameState !== 'playing' || !isPlayerTurn || isBotThinking) return;
+    const delayMs =
+      SHIRO_IDLE_CHATTER_MIN_MS +
+      Math.floor(Math.random() * (SHIRO_IDLE_CHATTER_MAX_MS - SHIRO_IDLE_CHATTER_MIN_MS));
+    const tId = window.setTimeout(() => {
+      if (isShiroTypingRef.current) return;
+      const now = Date.now();
+      if (now - lastIdleChatterTsRef.current < 9500) return;
+      lastIdleChatterTsRef.current = now;
+      const curLang = normalizeShiroChatLang(chatLang);
+      const curFacet = facetControllerRef.current.snapshot().facet;
+      const rel = getOrCreateRelationship(relationalStoreRef.current);
+      const hr = new Date().getHours();
+      const isLate = hr >= 23 || hr < 4;
+      const recentAssistant = chatMessages
+        .filter((m) => m.sender === 'bot')
+        .slice(-5)
+        .map((m) => m.text);
+      const arrowTag = latestArrowTagRef.current || '';
+      const fallbackLine = pickIdleChatterLine(curFacet, curLang, recentAssistant, {
+        arrowTag: arrowTag && Math.random() < 0.45 ? arrowTag : undefined,
+        affinity: rel.affinity,
+        isLateNight: isLate,
+      });
+
+      const commitLine = (text: string) => {
+        setCoachReaction((prev) => ({
+          trigger: null,
+          avatarMood:
+            curFacet === 'YANDERE_BERSERK'
+              ? 'yandere'
+              : curFacet === 'SLEEPY_DEREDERE'
+                ? 'sleepy'
+                : curFacet === 'COLD_PRODIGY'
+                  ? 'focused'
+                  : 'playful',
+          badgeSym: prev?.badgeSym ?? '',
+          badgeLabel: prev?.badgeLabel ?? '',
+          badgeColor: prev?.badgeColor ?? '#F59E0B',
+          bubbleText: text,
+          promptTag: arrowTag ? 'arrow_banter' : 'idle_chatter',
+          shouldCallLlm: false,
+          throttled: false,
+          isHighImpact: false,
+          moveNumber: prev?.moveNumber ?? 0,
+          timestampMs: Date.now(),
+        }));
+        setChatMessages((prev) => [
+          ...prev.slice(-79),
+          {
+            id: `shiro-idle-${Date.now()}`,
+            sender: 'bot',
+            senderLabel: 'Kurogane Shiro',
+            text,
+            moveNum: Math.max(1, Math.ceil(moveHistory.length / 2)),
+            severity: 'info',
+          },
+        ]);
+      };
+
+      if (!aiChatEnabledRef.current || llmProviderRef.current === 'offline' || !cloudShiroConfiguredRef.current) {
+        commitLine(fallbackLine);
+        return;
+      }
+
+      const bs = brainSoulRef.current;
+      void streamShiroThought({
+        context: {
+          moodLabel: getCuteMoodDisplay(bs.soul).labelVi,
+          tilt: bs.soul.tilt,
+          confidence: bs.soul.confidence,
+          fatigue: bs.soul.fatigue,
+          facet: curFacet,
+          idleChatter: true,
+          arrowTag: arrowTag || undefined,
+          bondMemoryLine: formatGambitLoreBlock(rel, activeOpeningLine || '', null),
+          llmProvider: llmProviderRef.current,
+          chatLanguage: curLang,
+          recentHistory: recentAssistant.slice(-4).map((c) => ({ role: 'assistant' as const, content: c.slice(0, 140) })),
+        },
+        offlineFallbackText: fallbackLine,
+        timeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
+        onDelta: (_d, full) => setStreamingThought(full),
+      }).then((res) => {
+        setStreamingThought(null);
+        commitLine(res.text || fallbackLine);
+      });
+    }, delayMs);
+    return () => window.clearTimeout(tId);
+  }, [activeOpeningLine, chatLang, chatMessages, fen, gameState, isBotThinking, isPlayerTurn, moveHistory.length]);
+
   const boardArrows: BoardArrow[] = useMemo(() => {
     if (queuedPremove && isBotThinking) {
       return [
@@ -2568,27 +3068,31 @@ export default function App() {
         },
       ];
     }
-    if (!showHints || !analysis || analysis.candidates.length === 0 || isBotThinking) return [];
-    const list: BoardArrow[] = [];
-    const top1 = analysis.candidates[0];
-    const top2 = analysis.candidates[1];
-    if (top1) {
-      list.push({
-        from: top1.move.from,
-        to: top1.move.to,
-        color: turn === playerColor ? '#C89B54' : '#DC2626',
-      });
-      if (top2 && Math.abs(top1.myEval - top2.myEval) <= 0.45) {
-        list.push({
-          from: top2.move.from,
-          to: top2.move.to,
-          color: '#60A5FA',
-          dashed: true,
+    const base: BoardArrow[] = [];
+    if (showHints && analysis && analysis.candidates.length > 0 && !isBotThinking) {
+      const top1 = analysis.candidates[0];
+      const top2 = analysis.candidates[1];
+      if (top1) {
+        base.push({
+          from: top1.move.from,
+          to: top1.move.to,
+          color: turn === playerColor ? '#C89B54' : '#DC2626',
         });
+        if (top2 && Math.abs(top1.myEval - top2.myEval) <= 0.45) {
+          base.push({
+            from: top2.move.from,
+            to: top2.move.to,
+            color: '#60A5FA',
+            dashed: true,
+          });
+        }
       }
     }
-    return list;
-  }, [analysis, isBotThinking, playerColor, queuedPremove, showHints, turn]);
+    if (intentSketch.arrows.length > 0) {
+      return [...base, ...intentSketch.arrows];
+    }
+    return base;
+  }, [analysis, intentSketch.arrows, isBotThinking, playerColor, queuedPremove, showHints, turn]);
 
   // Game Over accuracy metrics
   const gameStats = useMemo(() => {
@@ -2631,463 +3135,602 @@ export default function App() {
   const evalWhite = analysis?.evalWhite ?? 0;
   const mate = analysis?.mate ?? null;
 
-  return (
-    <>
-      {gameState === 'title' ? (
-        <TitleScreen
-          appMode={appMode}
-          onSelectAppMode={setAppMode}
-          timeControlMins={timeControlMins}
-          onSelectTimeControl={(mins) => {
-            setTimeControlMins(mins);
-            timeControlMinsRef.current = mins;
-          }}
-          selectedArchetype={selectedArchetype}
-          onSelectArchetype={setSelectedArchetype}
-          humiliationLevel={humiliationLevel}
-          onSelectHumiliation={setHumiliationLevel}
-          botElo={botElo}
-          onSelectElo={setBotElo}
-          playerColor={playerColor}
-          onSelectPlayerColor={setPlayerColor}
-          onStartGame={() => startNewGame()}
-          onOpenLocalExport={() => setLocalExportOpen(true)}
-        />
-      ) : (
-        <div className="min-h-screen w-full bg-[#0B0D11] text-[#EDEAE4] flex flex-col">
-          {/* Compact Top Perimeter Utility Strip with 2-in-1 Mode Switcher */}
-          <header className="w-full border-b border-[#EDEAE4]/8 bg-[#0F1219] px-3 sm:px-4 lg:px-6 h-13 flex items-center justify-between gap-2 sm:gap-3 shrink-0">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-              <button
-                type="button"
-                onClick={() => {
-                  clearPendingTimers();
-                  turnTokenRef.current += 1;
-                  setIsBotThinking(false);
-                  setGameState('title');
-                }}
-                className="flex items-center gap-2 text-left cursor-pointer group shrink-0"
-                aria-label="Về màn hình chính"
-                title="Về màn hình chính"
-              >
-                <PhantomCrestSvg className="w-7 h-7" />
-                <span className="hidden md:inline font-display font-bold text-base tracking-tight text-[#F6F2EA] group-hover:text-[#C89B54] transition-colors">
-                  Phantom Chess
-                </span>
-              </button>
+  const handleToggleLichessGate = useCallback(() => {
+    setLichessGateEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        cancelAutoClickAnim();
+        setAutoClickEnabled(false);
+        setSafetyAlert('LOCK:GATE');
+        appendGateLog('[LOCK] Lichess Bot Gate: ON -> Auto-Click màn hình đã khóa cứng OFF.');
+        appendOverlayLog('[LOCK] Lichess Bot Gate ON -> Auto-Click bị khóa cứng OFF để bảo vệ an toàn 4 lớp.');
+      } else {
+        setLichessAutoMatch(false);
+        setSafetyAlert((cur) => (cur === 'LOCK:GATE' ? '' : cur));
+        appendGateLog('[GATE] Lichess Bot Gate: OFF -> Auto-Click trở về trạng thái độc lập.');
+        appendOverlayLog('[GATE] Lichess Bot Gate OFF -> Đã mở lại quyền điều khiển Auto-Click thủ công.');
+      }
+      return next;
+    });
+  }, [appendGateLog, appendOverlayLog, cancelAutoClickAnim]);
 
-              {/* 2-in-1 Workspace Switcher */}
+  const handleToggleAutoMatch = useCallback(() => {
+    if (!lichessGateEnabledRef.current) {
+      appendGateLog('[WARN] Hãy bật Lichess Bot Gate trước khi kích hoạt Auto-Match.');
+      return;
+    }
+    setLichessAutoMatch((prev) => {
+      const next = !prev;
+      appendGateLog(
+        next
+          ? `[MATCH] Bật Auto-Match (${lichessTc}) — hàng đợi sẵn sàng cho Python Daemon (shiro_lichess_gate.py).`
+          : '[MATCH] Đã tắt Auto-Match.'
+      );
+      return next;
+    });
+  }, [appendGateLog, lichessTc]);
+
+  const handleChallengeUsername = useCallback(
+    (rawUser: string): { ok: boolean; message: string } => {
+      const clean = rawUser.replace(/^@/, '').trim();
+      if (!clean) {
+        return { ok: false, message: 'Vui lòng nhập tên tài khoản Lichess.' };
+      }
+      if (!/^[A-Za-z0-9_-]{2,30}$/.test(clean)) {
+        return { ok: false, message: 'Tên tài khoản chỉ gồm chữ, số, dấu gạch ngang hoặc gạch dưới.' };
+      }
+      if (!lichessGateEnabledRef.current) {
+        appendGateLog(`[WARN] Không thể gửi lệnh thách đấu @${clean} khi Gate đang OFF.`);
+        return { ok: false, message: 'Hãy bật Gate: ON trước khi thách đấu.' };
+      }
+      appendGateLog(`[CHALLENGE] Đã ghi nhận lệnh thách đấu @${clean} (${lichessTc}) — thực thi qua Python Daemon cục bộ.`);
+      return { ok: true, message: '' };
+    },
+    [appendGateLog, lichessTc]
+  );
+
+  return (
+    <div className="min-h-screen w-full bg-[#0B0D11] text-[#EDEAE4] flex flex-col">
+      {/* Unified Centered Floating Command Hub Dock */}
+      <CommandHubDock
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        collapsed={dockCollapsed}
+        onToggleCollapse={() => setDockCollapsed((c) => !c)}
+        lichessGateEnabled={lichessGateEnabled}
+        autoClickEnabled={autoClickEnabled}
+        canUndo={moveHistory.length > 0 && !isBotThinking}
+        muted={muted}
+        onUndo={handleUndo}
+        onFlipBoard={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+        onToggleMute={handleToggleMute}
+        onPause={() => setGameState('paused')}
+        onRestart={() => startNewGame()}
+        onResign={handleResign}
+        onBlunderDemo={loadBlunderDemo}
+      />
+
+      {/* TAB 1: UNIFIED BOARD (Arena + Live Spectator Mirror when Gate ON) */}
+      {activeTab === 'board' && (
+        <main className="flex-1 w-full max-w-[1320px] mx-auto px-3 sm:px-5 pb-5 pt-2 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-5 lg:gap-6">
+          <section className="w-full max-w-[630px] flex flex-col gap-2.5">
+            {lichessGateEnabled && (
               <div
-                className="flex items-center p-0.5 rounded-lg bg-[#090C12] border border-[#EDEAE4]/12 shrink-0"
-                role="group"
-                aria-label="Chuyển đổi giao diện 2 trong 1"
+                data-testid="board-spectator-banner"
+                className="rounded-xl bg-[#0D211B] border border-[#34D399]/40 px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-[#A7F3D0]"
               >
+                <span className="inline-flex items-center gap-2 font-semibold truncate">
+                  <Eye className="w-3.5 h-3.5 shrink-0 text-[#34D399]" />
+                  <span>Live Spectator · Gate ON ({lichessTc}) — Auto-Click đã khóa cứng OFF</span>
+                </span>
                 <button
                   type="button"
-                  data-testid="mode-overlay-btn"
-                  onClick={() => setAppMode('overlay')}
-                  className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                    appMode === 'overlay'
-                      ? 'bg-[#0E7490] text-white'
-                      : 'text-[#A39E93] hover:text-[#EDEAE4]'
-                  }`}
+                  onClick={() => setActiveTab('gate')}
+                  className="text-[11px] font-bold text-[#6EE7B7] hover:text-white underline cursor-pointer shrink-0"
                 >
-                  <Layers className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Overlay &amp; Auto</span>
-                  <span className="sm:hidden">Overlay</span>
+                  Quản lý
+                </button>
+              </div>
+            )}
+
+            {/* Top Player Strip (Bot) */}
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-[#131720] border border-[#EDEAE4]/10">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-[#1D2330] border border-[#C89B54]/40 flex items-center justify-center font-display font-bold text-sm text-[#E6C384] shrink-0">
+                  {persona.name.slice(0, 1)}
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F6F2EA] truncate">
+                    <span>{persona.name}</span>
+                    <span className="font-mono-num text-xs text-[#C89B54]">{persona.elo}</span>
+                    {botMatAdv > 0 && (
+                      <span className="font-mono-num text-xs text-[#6EE7B7]">+{botMatAdv}</span>
+                    )}
+                  </div>
+                  <div className="text-xs text-[#FBCFE8] truncate">
+                    {isBotThinking
+                      ? thinkingLabel
+                      : getCuteMoodDisplay(brainSoulState.soul, {
+                          isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                          isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+                        }).labelVi}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                className={`px-3 py-1.5 rounded-lg font-mono-num text-base font-bold border shrink-0 ${
+                  !isPlayerTurn && gameState === 'playing'
+                    ? 'bg-[#261619] border-[#DC2626]/60 text-[#FEF2F2]'
+                    : 'bg-[#0F1219] border-[#EDEAE4]/10 text-[#A39E93]'
+                }`}
+              >
+                {formatClock(botSecs)}
+              </div>
+            </div>
+
+            {/* Integrated ShiroCoachBubble + 3 Quick Reaction Buttons */}
+            <div className="space-y-1.5">
+              <ShiroCoachBubble
+                reaction={coachReaction}
+                facet={facetState.facet}
+                streamingThought={streamingThought}
+                idleText={
+                  normalizeShiroChatLang(chatLang) === 'en'
+                    ? 'Ready when you are—make a move and let us see what you cook~'
+                    : 'Sẵn sàng rồi nè—đi một nước đi để em xem anh tính gì nào~'
+                }
+                lang={normalizeShiroChatLang(chatLang)}
+                sfxBlip={sfxBlip}
+                onToggleSfxBlip={() => setSfxBlip((v) => !v)}
+                onInterrupt={handleShiroInterrupt}
+                onTypingChange={(t) => {
+                  isShiroTypingRef.current = t;
+                }}
+                interruptSignal={interruptSignal}
+              />
+              <div className="flex items-center gap-1.5" data-testid="board-quick-reactions">
+                <button
+                  type="button"
+                  data-testid="board-react-pat-btn"
+                  onClick={() => handlePlayerReaction('pat')}
+                  className="flex-1 inline-flex items-center justify-center gap-1 h-8 rounded-lg bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/35 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <span aria-hidden="true">🍬</span>
+                  <span>Xoa đầu</span>
                 </button>
                 <button
                   type="button"
-                  data-testid="mode-arena-btn"
-                  onClick={() => setAppMode('arena')}
-                  className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                    appMode === 'arena'
-                      ? 'bg-[#C89B54] text-[#0B0D11]'
-                      : 'text-[#A39E93] hover:text-[#EDEAE4]'
+                  data-testid="board-react-tease-btn"
+                  onClick={() => handlePlayerReaction('tease')}
+                  className="flex-1 inline-flex items-center justify-center gap-1 h-8 rounded-lg bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/35 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <span aria-hidden="true">😜</span>
+                  <span>Chọc quê</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="board-react-draw-btn"
+                  onClick={() => handlePlayerReaction('offer_draw')}
+                  className="flex-1 inline-flex items-center justify-center gap-1 h-8 rounded-lg bg-[#172826] hover:bg-[#1E3633] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <span aria-hidden="true">🏳️</span>
+                  <span>Xin hòa</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="board-sketch-arrows-toggle"
+                  onClick={() => setSketchArrowsEnabled((v) => !v)}
+                  aria-pressed={sketchArrowsEnabled}
+                  title={
+                    botSecs < 35
+                      ? 'Đồng hồ < 35s — tự tạm tắt vẽ mũi tên'
+                      : 'Bật/tắt Shiro vẽ mũi tên ý đồ kiểu Chess.com (tự tắt khi < 35s)'
+                  }
+                  className={`inline-flex items-center justify-center gap-1 px-2.5 h-8 rounded-lg border text-[11px] font-semibold cursor-pointer whitespace-nowrap transition-colors shrink-0 ${
+                    sketchArrowsEnabled
+                      ? 'bg-[#2A2012] border-[#F59E0B]/55 text-[#FDE68A]'
+                      : 'bg-[#141821] border-[#EDEAE4]/12 text-[#8E99AD]'
                   }`}
                 >
-                  <Swords className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Đấu Trường</span>
-                  <span className="sm:hidden">Sỉ nhục</span>
+                  <span aria-hidden="true">🎯</span>
+                  <span>Mũi tên</span>
                 </button>
               </div>
             </div>
 
-            {/* Compact Action Controls */}
-            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={loadBlunderDemo}
-                className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg bg-[#261418] hover:bg-[#351A20] border border-[#DC2626]/45 text-[11px] sm:text-xs font-semibold text-[#FCA5A5] cursor-pointer whitespace-nowrap"
-                title="Tải thế cờ treo Hậu để kiểm tra ngay Blunder Double-Take & đòn Sỉ nhục"
-              >
-                <Flame className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden md:inline">Thử thế cờ sai lầm</span>
-                <span className="md:hidden">Sai lầm</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLocalExportOpen(true)}
-                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#191F2C] hover:bg-[#232B3D] border border-[#EDEAE4]/12 text-xs font-semibold text-[#E6C384] cursor-pointer whitespace-nowrap"
-              >
-                <Code2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden md:inline">Mã Python Local</span>
-                <span className="md:hidden">Python</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleUndo}
-                disabled={moveHistory.length === 0 || isBotThinking}
-                aria-label="Đi lại nước trước"
-                title="Đi lại nước trước"
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] disabled:opacity-40 text-[#D6D0C4] flex items-center justify-center cursor-pointer"
-              >
-                <Undo2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-                aria-label="Xoay bàn cờ (F)"
-                title="Xoay bàn cờ (F)"
-                className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                aria-label={muted ? 'Bật âm thanh (M)' : 'Tắt âm thanh (M)'}
-                title={muted ? 'Bật âm thanh (M)' : 'Tắt âm thanh (M)'}
-                className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-4 h-4 text-[#7D786F]" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setGameState('paused')}
-                aria-label="Tạm dừng (P)"
-                title="Tạm dừng (P)"
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] flex items-center justify-center cursor-pointer"
-              >
-                <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => startNewGame()}
-                aria-label="Đánh lại ván mới"
-                title="Đánh lại ván mới"
-                className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleResign}
-                aria-label="Đầu hàng"
-                title="Đầu hàng"
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#161B26] hover:bg-[#2A161A] text-[#A39E93] hover:text-[#FCA5A5] flex items-center justify-center cursor-pointer"
-              >
-                <Flag className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              </button>
-            </div>
-          </header>
-
-          {/* 2-IN-1 WORKSPACE RENDERING */}
-          {appMode === 'overlay' ? (
-            <GlassOverlayWorkspace
+            {/* Unified Interactive Chessboard + Eval Bar */}
+            <ChessBoardView
               fen={fen}
-              pgn={chessRef.current.pgn()}
               orientation={orientation}
               playerColor={playerColor}
               isPlayerTurn={isPlayerTurn}
-              isBotThinking={isBotThinking}
-              thinkingLabel={thinkingLabel}
-              delayFactors={lastDecisionMeta?.delayFactors || []}
-              activeOpeningLine={activeOpeningLine}
+              isThinking={isBotThinking}
               lastMove={lastMove}
               lastMoveBadge={lastMoveBadge}
               evalWhite={evalWhite}
               mate={mate}
               arrows={boardArrows}
+              circles={intentSketch.circles}
               hangingSquares={hangingSquares}
-              analysis={analysis}
-              persona={persona}
-              emotion={emotion}
-              audit={audit}
-              humiliationLevel={humiliationLevel}
-              overlayPreset={overlayPreset}
-              onChangeOverlayPreset={(preset) => {
-                setOverlayPreset(preset);
-                appendOverlayLog(`[MODE] Chuyển chế độ sang ${preset}.`);
-              }}
-              timeControlMins={timeControlMins}
-              onChangeTimeControlMins={(mins) => {
-                setTimeControlMins(mins);
-                timeControlMinsRef.current = mins;
-                setPlayerSecs(mins * 60);
-                setBotSecs(mins * 60);
-                botBulletRef.current.reset();
-                assistantBulletRef.current.reset();
-                if (mins <= 1) {
-                  const curChess = chessRef.current;
-                  const botCol: Color = playerColorRef.current === 'w' ? 'b' : 'w';
-                  if (!curChess.isGameOver() && curChess.turn() === playerColorRef.current) {
-                    botBulletRef.current.planBatch({ fen: curChess.fen(), mySide: botCol, reason: 'INITIAL_BATCH' });
-                  }
-                  refreshBulletTelemetry();
-                  appendOverlayLog(
-                    '[BULLET-1P] Đã bật Bullet 1 phút: Dự đoán chuẩn 1 nước + Hủy/tính lại khi sai + Tự cân bằng chống lộ bot.'
-                  );
-                } else {
-                  setBulletTelemetry(null);
-                  appendOverlayLog(`[CLOCK] Đặt thời gian ván đấu thành ${mins} phút.`);
-                }
-              }}
-              clockText={formatClock(isPlayerTurn ? playerSecs : botSecs)}
-              autoClickEnabled={autoClickEnabled}
-              onToggleAutoClick={() => {
-                setAutoClickEnabled((prev) => {
-                  const next = !prev;
-                  if (!next) cancelAutoClickAnim();
-                  else setSafetyAlert('');
-                  appendOverlayLog(
-                    `[AUTOCLICK] ${next ? 'BẬT tự động đi quân SigmaDrift (WindMouse).' : 'TẮT tự động đi quân.'}`
-                  );
-                  return next;
-                });
-              }}
-              autoClickVisual={autoClickVisual}
-              autoChatEnabled={autoChatEnabled}
-              onToggleAutoChat={() => {
-                setAutoChatEnabled((prev) => {
-                  const next = !prev;
-                  appendOverlayLog(`[CHAT] ${next ? 'BẬT' : 'TẮT'} tự động chat trêu đối thủ (Alt+6).`);
-                  return next;
-                });
-              }}
-              chatLang={chatLang}
-              onChangeChatLang={(lang) => {
-                setChatLang(lang);
-                appendOverlayLog(`[CHAT] Đổi ngôn ngữ cà khịa sang ${lang.toUpperCase()}.`);
-              }}
-              chatBoxStatus={chatBoxStatus}
-              chatBoxMethod={chatBoxMethod}
-              onLocateChatBox={handleLocateChatBox}
-              onQuickTaunt={handleQuickTaunt}
-              liveTypingState={liveTypingState}
-              onSyncBoard={() => startNewGame()}
               onPlayerMove={handlePlayerMove}
-              moveHistory={moveHistory}
-              chatMessages={chatMessages}
-              overlayLogs={overlayLogs}
-              onClearLogs={() => setOverlayLogs([])}
-              onAppendLog={appendOverlayLog}
-              adaptiveMemory={adaptiveMemory}
-              onRefreshMemory={() => setAdaptiveMemory(loadAdaptiveMemory())}
-              onClearMemory={() => {
-                setAdaptiveMemory(clearAdaptiveMemory());
-                appendOverlayLog('[MEMORY] Đã dọn sạch dữ liệu Bộ nhớ tự học!');
-              }}
-              bulletTelemetry={bulletTelemetry}
-              brainSoulState={brainSoulState}
-              onPlayerReaction={handlePlayerReaction}
-              onRefreshBrainSoul={() => {
-                const loaded = loadBrainSoulState();
-                brainSoulRef.current = loaded;
-                setBrainSoulState(loaded);
-              }}
-              onClearBrainSoul={() => {
-                const cleared = clearBrainSoulState();
-                brainSoulRef.current = cleared;
-                setBrainSoulState(cleared);
-                appendOverlayLog('[SOUL] Đã dọn sạch bảng bẫy & đặt lại tâm lý về mặc định.');
-              }}
-              safetyAlert={safetyAlert}
-              aiChatEnabled={aiChatEnabled}
-              cloudShiroConfigured={cloudShiroConfigured}
-              onToggleAiChat={handleToggleAiChat}
-              onToggleChatLang={handleToggleChatLang}
-              onSendShiroChat={handleSendShiroChat}
-              streamingThought={streamingThought}
-              shiroAgencyEnabled={shiroAgencyEnabled}
-              onToggleShiroAgency={() => {
-                setShiroAgencyEnabled((prev) => {
-                  const next = !prev;
-                  appendOverlayLog(
-                    `[AGENCY] ${next ? 'BẬT Gu & Nhịp Shiro (nước ngang cơ ≤0.15 & nhịp an toàn).' : 'TẮT Gu & Nhịp Shiro → quay về nhịp & nước chuẩn.'}`
-                  );
-                  return next;
-                });
-              }}
-              lastAgencyNote={lastAgencyNote}
-              neuralReadout={neuralReadout}
-              neuralSleepNote={neuralSleepNote}
-              facetState={facetState}
-              coachReaction={coachReaction}
-              onResetNeuralCore={() => {
-                const fresh = resetStoredNeuralCore();
-                neuralCoreRef.current = fresh;
-                setNeuralReadout(fresh.getReadout());
-                setNeuralSleepNote('');
-                appendOverlayLog('[NEURAL] Đã đặt lại vi mạch 24 nơ-ron về trọng số gốc.');
-              }}
+              overlayChildren={
+                virtualArrowCursor ? (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute z-30 w-4 h-4 -ml-2 -mt-2 rounded-full bg-[#F59E0B] border-2 border-white shadow-[0_0_12px_rgba(245,158,11,0.9)] transition-all duration-75"
+                    style={{
+                      left: `${(virtualArrowCursor.x / 800) * 100}%`,
+                      top: `${(virtualArrowCursor.y / 800) * 100}%`,
+                    }}
+                  />
+                ) : null
+              }
             />
-          ) : (
-            /* Main Tournament Arena (Mode 2) */
-            <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 lg:px-6 py-4 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-5 lg:gap-7">
-              {/* Center Stage: Opponent Bar + Chessboard + Player Bar */}
-              <section className="w-full max-w-[630px] flex flex-col gap-2.5">
-                {/* Top Player Strip (Bot) */}
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#131720] border border-[#EDEAE4]/10">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-9 h-9 rounded-lg bg-[#1D2330] border border-[#C89B54]/40 flex items-center justify-center font-display font-bold text-sm text-[#E6C384] shrink-0">
-                      {persona.name.slice(0, 1)}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-[#F6F2EA] truncate">
-                        <span>{persona.name}</span>
-                        <span className="font-mono-num text-xs text-[#C89B54]">{persona.elo}</span>
-                        {botMatAdv > 0 && (
-                          <span className="font-mono-num text-xs text-[#6EE7B7]">+{botMatAdv}</span>
-                        )}
-                      </div>
-                      <div className="text-xs text-[#FBCFE8] truncate">
-                        {isBotThinking
-                          ? thinkingLabel
-                          : getCuteMoodDisplay(brainSoulState.soul, {
-                              isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
-                              isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
-                            }).labelVi}
-                      </div>
-                    </div>
-                  </div>
 
-                  <div
-                    className={`px-3 py-1.5 rounded-lg font-mono-num text-base font-bold border shrink-0 ${
-                      !isPlayerTurn && gameState === 'playing'
-                        ? 'bg-[#261619] border-[#DC2626]/60 text-[#FEF2F2]'
-                        : 'bg-[#0F1219] border-[#EDEAE4]/10 text-[#A39E93]'
-                    }`}
-                  >
-                    {formatClock(botSecs)}
+            {/* Bottom Player Strip (Human User) */}
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl bg-[#131720] border border-[#EDEAE4]/10">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-[#EFECE4] text-[#11151E] flex items-center justify-center font-display font-bold text-sm shrink-0">
+                  B
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[#F6F2EA]">
+                    <span>Bạn ({playerColor === 'w' ? 'Trắng' : 'Đen'})</span>
+                    {playerMatAdv > 0 && (
+                      <span className="font-mono-num text-xs text-[#6EE7B7]">+{playerMatAdv}</span>
+                    )}
+                  </div>
+                  <div className="text-xs text-[#A39E93]">
+                    {isPlayerTurn ? 'Lượt của bạn — chọn quân để đi' : isBotThinking ? 'Đối thủ đang suy nghĩ...' : 'Chờ lượt'}
                   </div>
                 </div>
+              </div>
 
-                {/* Shiro Personality Bot Cluster (Avatar + Pointer Speech Bubble + Player Move Badge) */}
-                <ShiroCoachBubble
-                  reaction={coachReaction}
-                  facet={facetState.facet}
-                  streamingThought={streamingThought}
-                  idleText={
-                    normalizeShiroChatLang(chatLang) === 'en'
-                      ? 'Ready when you are—make a move and let us see what you cook~'
-                      : 'Sẵn sàng rồi nè—đi một nước đi để em xem anh tính gì nào~'
-                  }
-                  lang={normalizeShiroChatLang(chatLang)}
-                />
+              <div
+                className={`px-3 py-1.5 rounded-lg font-mono-num text-base font-bold border shrink-0 ${
+                  isPlayerTurn && gameState === 'playing'
+                    ? 'bg-[#241E14] border-[#C89B54]/70 text-[#F6F2EA]'
+                    : 'bg-[#0F1219] border-[#EDEAE4]/10 text-[#A39E93]'
+                }`}
+              >
+                {formatClock(playerSecs)}
+              </div>
+            </div>
 
-                {/* Interactive Chessboard + Eval Bar */}
-                <ChessBoardView
-                  fen={fen}
-                  orientation={orientation}
-                  playerColor={playerColor}
-                  isPlayerTurn={isPlayerTurn}
-                  isThinking={isBotThinking}
-                  lastMove={lastMove}
-                  lastMoveBadge={lastMoveBadge}
-                  evalWhite={evalWhite}
-                  mate={mate}
-                  arrows={boardArrows}
-                  hangingSquares={hangingSquares}
-                  onPlayerMove={handlePlayerMove}
-                />
+            {/* Compact Inline Setup Bar (replaces removed TitleScreen) */}
+            <div
+              data-testid="board-inline-setup"
+              className="rounded-xl bg-[#11151E] border border-[#EDEAE4]/10 px-3 py-2 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <div className="flex items-center rounded-lg bg-[#090C12] border border-[#EDEAE4]/10 p-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlayerColor('w');
+                    startNewGame({ color: 'w' });
+                  }}
+                  className={`px-2.5 h-7 rounded-md font-semibold cursor-pointer ${
+                    playerColor === 'w' ? 'bg-[#EDEAE4] text-[#0B0D11]' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Trắng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlayerColor('b');
+                    startNewGame({ color: 'b' });
+                  }}
+                  className={`px-2.5 h-7 rounded-md font-semibold cursor-pointer ${
+                    playerColor === 'b' ? 'bg-[#334155] text-white' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Đen
+                </button>
+              </div>
 
-                {/* Bottom Player Strip (Human User) */}
-                <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#131720] border border-[#EDEAE4]/10">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-9 h-9 rounded-lg bg-[#EFECE4] text-[#11151E] flex items-center justify-center font-display font-bold text-sm shrink-0">
-                      B
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-[#F6F2EA]">
-                        <span>Bạn ({playerColor === 'w' ? 'Trắng' : 'Đen'})</span>
-                        {playerMatAdv > 0 && (
-                          <span className="font-mono-num text-xs text-[#6EE7B7]">+{playerMatAdv}</span>
-                        )}
-                      </div>
-                      <div className="text-xs text-[#A39E93]">
-                        {isPlayerTurn ? 'Lượt của bạn — chọn quân để đi' : isBotThinking ? 'Đối thủ đang suy nghĩ...' : 'Chờ lượt'}
-                      </div>
-                    </div>
-                  </div>
+              <select
+                aria-label="Chọn Elo đối thủ"
+                value={botElo}
+                onChange={(e) => {
+                  const nextElo = Number(e.target.value);
+                  setBotElo(nextElo);
+                  startNewGame({ elo: nextElo });
+                }}
+                className="h-8 px-2 rounded-lg bg-[#090C12] border border-[#EDEAE4]/12 font-mono-num text-[#E6C384] font-semibold cursor-pointer"
+              >
+                {[1500, 1850, 2150, 2350].map((elo) => (
+                  <option key={elo} value={elo}>
+                    {elo} Elo
+                  </option>
+                ))}
+              </select>
 
-                  <div
-                    className={`px-3 py-1.5 rounded-lg font-mono-num text-base font-bold border shrink-0 ${
-                      isPlayerTurn && gameState === 'playing'
-                        ? 'bg-[#241E14] border-[#C89B54]/70 text-[#F6F2EA]'
-                        : 'bg-[#0F1219] border-[#EDEAE4]/10 text-[#A39E93]'
-                    }`}
-                  >
-                    {formatClock(playerSecs)}
-                  </div>
-                </div>
-              </section>
+              <select
+                aria-label="Chọn thời gian ván đấu"
+                value={timeControlMins}
+                onChange={(e) => {
+                  const mins = Number(e.target.value);
+                  setTimeControlMins(mins);
+                  timeControlMinsRef.current = mins;
+                  setPlayerSecs(mins * 60);
+                  setBotSecs(mins * 60);
+                }}
+                className="h-8 px-2 rounded-lg bg-[#090C12] border border-[#EDEAE4]/12 font-mono-num text-[#99F6E4] font-semibold cursor-pointer"
+              >
+                <option value={1}>1p Bullet</option>
+                <option value={3}>3p Blitz</option>
+                <option value={5}>5p Blitz</option>
+                <option value={10}>10p Rapid</option>
+              </select>
 
-              {/* Right Dock: Humiliation Chat, MultiPV Analysis & Human Mimicry Audit */}
-              <HumiliationPanel
-                persona={persona}
-                emotion={emotion}
-                humiliationLevel={humiliationLevel}
-                onChangeHumiliationLevel={setHumiliationLevel}
-                chatLang={chatLang}
-                onChangeChatLang={setChatLang}
-                crueltyMeter={crueltyMeter}
-                chatMessages={chatMessages}
-                isBotTypingChat={isBotTypingChat}
-                isBotThinking={isBotThinking}
-                thinkingLabel={thinkingLabel}
-                activeOpeningLine={activeOpeningLine}
-                lastDecisionMeta={lastDecisionMeta}
-                analysis={analysis}
-                moveHistory={moveHistory}
-                thinkHistorySec={thinkHistorySec}
-                audit={audit}
-                showHints={showHints}
-                onToggleHints={() => setShowHints((s) => !s)}
-                timeControlMins={timeControlMins}
-                bulletTelemetry={bulletTelemetry}
-                cuteMoodLabel={
-                  getCuteMoodDisplay(brainSoulState.soul, {
-                    isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
-                    isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
-                  }).labelVi
-                }
-                cuteMoodTone={
-                  getCuteMoodDisplay(brainSoulState.soul, {
-                    isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
-                    isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
-                  }).tone
-                }
-                isAutopilot={getCuteMoodDisplay(brainSoulState.soul).isAutopilot}
-                aiChatEnabled={aiChatEnabled}
-                cloudShiroConfigured={cloudShiroConfigured}
-                onToggleAiChat={handleToggleAiChat}
-                onToggleChatLang={handleToggleChatLang}
-                onSendShiroChat={handleSendShiroChat}
-                onPlayerReaction={handlePlayerReaction}
-                streamingThought={streamingThought}
-                facetState={facetState}
-              />
-            </main>
-          )}
-        </div>
+              <select
+                aria-label="Chọn phong cách nhân cách"
+                value={selectedArchetype}
+                onChange={(e) => {
+                  const arch = e.target.value;
+                  setSelectedArchetype(arch);
+                  startNewGame({ archetype: arch });
+                }}
+                className="h-8 px-2 rounded-lg bg-[#090C12] border border-[#EDEAE4]/12 text-[#EDEAE4] font-semibold cursor-pointer flex-1 min-w-[120px]"
+              >
+                {PERSONA_ARCHETYPES.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.archetypeVi}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => startNewGame()}
+                className="inline-flex items-center gap-1 px-3 h-8 rounded-lg bg-[#C89B54] hover:bg-[#D8AB64] text-[#0B0D11] font-bold cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Ván mới</span>
+              </button>
+            </div>
+          </section>
+
+          {/* Right Dock: Chat, MultiPV Analysis & Turing Audit */}
+          <HumiliationPanel
+            persona={persona}
+            emotion={emotion}
+            humiliationLevel={humiliationLevel}
+            onChangeHumiliationLevel={setHumiliationLevel}
+            chatLang={chatLang}
+            onChangeChatLang={setChatLang}
+            crueltyMeter={crueltyMeter}
+            chatMessages={chatMessages}
+            isBotTypingChat={isBotTypingChat}
+            isBotThinking={isBotThinking}
+            thinkingLabel={thinkingLabel}
+            activeOpeningLine={activeOpeningLine}
+            lastDecisionMeta={lastDecisionMeta}
+            analysis={analysis}
+            moveHistory={moveHistory}
+            thinkHistorySec={thinkHistorySec}
+            audit={audit}
+            showHints={showHints}
+            onToggleHints={() => setShowHints((s) => !s)}
+            timeControlMins={timeControlMins}
+            bulletTelemetry={bulletTelemetry}
+            cuteMoodLabel={
+              getCuteMoodDisplay(brainSoulState.soul, {
+                isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+              }).labelVi
+            }
+            cuteMoodTone={
+              getCuteMoodDisplay(brainSoulState.soul, {
+                isGambitHunt: Boolean(lastDecisionMeta?.isManicMode || activeOpeningLine?.toLowerCase().includes('gambit')),
+                isAfterBlunder: Boolean(lastDecisionMeta?.isBlunderDoubleTake),
+              }).tone
+            }
+            isAutopilot={getCuteMoodDisplay(brainSoulState.soul).isAutopilot}
+            aiChatEnabled={aiChatEnabled}
+            cloudShiroConfigured={cloudShiroConfigured}
+            onToggleAiChat={handleToggleAiChat}
+            onToggleChatLang={handleToggleChatLang}
+            onSendShiroChat={handleSendShiroChat}
+            onPlayerReaction={handlePlayerReaction}
+            streamingThought={streamingThought}
+            facetState={facetState}
+          />
+        </main>
+      )}
+
+      {/* TAB 2: TRANSPARENT GLASS OVERLAY */}
+      {activeTab === 'overlay' && (
+        <GlassOverlayWorkspace
+          fen={fen}
+          pgn={chessRef.current.pgn()}
+          orientation={orientation}
+          playerColor={playerColor}
+          isPlayerTurn={isPlayerTurn}
+          isBotThinking={isBotThinking}
+          thinkingLabel={thinkingLabel}
+          delayFactors={lastDecisionMeta?.delayFactors || []}
+          activeOpeningLine={activeOpeningLine}
+          lastMove={lastMove}
+          lastMoveBadge={lastMoveBadge}
+          evalWhite={evalWhite}
+          mate={mate}
+          arrows={boardArrows}
+          hangingSquares={hangingSquares}
+          analysis={analysis}
+          persona={persona}
+          audit={audit}
+          overlayPreset={overlayPreset}
+          onChangeOverlayPreset={(preset) => {
+            setOverlayPreset(preset);
+            appendOverlayLog(`[MODE] Chuyển chế độ sang ${preset}.`);
+          }}
+          timeControlMins={timeControlMins}
+          onChangeTimeControlMins={(mins) => {
+            setTimeControlMins(mins);
+            timeControlMinsRef.current = mins;
+            setPlayerSecs(mins * 60);
+            setBotSecs(mins * 60);
+            botBulletRef.current.reset();
+            assistantBulletRef.current.reset();
+            if (mins <= 1) {
+              const curChess = chessRef.current;
+              const botCol: Color = playerColorRef.current === 'w' ? 'b' : 'w';
+              if (!curChess.isGameOver() && curChess.turn() === playerColorRef.current) {
+                botBulletRef.current.planBatch({ fen: curChess.fen(), mySide: botCol, reason: 'INITIAL_BATCH' });
+              }
+              refreshBulletTelemetry();
+              appendOverlayLog('[BULLET-1P] Đã bật Bullet 1 phút.');
+            } else {
+              setBulletTelemetry(null);
+              appendOverlayLog(`[CLOCK] Đặt thời gian ván đấu thành ${mins} phút.`);
+            }
+          }}
+          clockText={formatClock(isPlayerTurn ? playerSecs : botSecs)}
+          autoClickEnabled={autoClickEnabled}
+          lichessGateEnabled={lichessGateEnabled}
+          onToggleAutoClick={() => {
+            if (lichessGateEnabledRef.current) {
+              cancelAutoClickAnim();
+              setAutoClickEnabled(false);
+              setSafetyAlert('LOCK:GATE');
+              appendOverlayLog('[LOCK] Từ chối bật Auto-Click: Lichess Bot Gate đang hoạt động.');
+              return;
+            }
+            setAutoClickEnabled((prev) => {
+              const next = !prev;
+              if (!next) cancelAutoClickAnim();
+              else setSafetyAlert('');
+              appendOverlayLog(`[AUTOCLICK] ${next ? 'BẬT tự động đi quân SigmaDrift.' : 'TẮT tự động đi quân.'}`);
+              return next;
+            });
+          }}
+          autoClickVisual={autoClickVisual}
+          autoChatEnabled={autoChatEnabled}
+          onToggleAutoChat={() => {
+            setAutoChatEnabled((prev) => {
+              const next = !prev;
+              appendOverlayLog(`[CHAT] ${next ? 'BẬT' : 'TẮT'} tự động chat trêu đối thủ (Alt+6).`);
+              return next;
+            });
+          }}
+          chatLang={chatLang}
+          onChangeChatLang={(lang) => {
+            setChatLang(lang);
+            appendOverlayLog(`[CHAT] Đổi ngôn ngữ sang ${lang.toUpperCase()}.`);
+          }}
+          chatBoxStatus={chatBoxStatus}
+          chatBoxMethod={chatBoxMethod}
+          onLocateChatBox={handleLocateChatBox}
+          onQuickTaunt={handleQuickTaunt}
+          liveTypingState={liveTypingState}
+          onSyncBoard={() => startNewGame()}
+          onPlayerMove={handlePlayerMove}
+          moveHistory={moveHistory}
+          chatMessages={chatMessages}
+          overlayLogs={overlayLogs}
+          onClearLogs={() => setOverlayLogs([])}
+          onAppendLog={appendOverlayLog}
+          bulletTelemetry={bulletTelemetry}
+          safetyAlert={safetyAlert}
+        />
+      )}
+
+      {/* TAB 3: GATE & API */}
+      {activeTab === 'gate' && (
+        <GateApiPanel
+          lichessGateEnabled={lichessGateEnabled}
+          onToggleLichessGate={handleToggleLichessGate}
+          lichessAutoMatch={lichessAutoMatch}
+          onToggleAutoMatch={handleToggleAutoMatch}
+          lichessTc={lichessTc}
+          onChangeLichessTc={(tc) => {
+            setLichessTc(tc);
+            appendGateLog(`[GATE] Chuyển thể thức tìm trận sang ${tc}.`);
+          }}
+          onChallengeUsername={handleChallengeUsername}
+          gateLogs={gateLogs}
+          onClearGateLogs={() => setGateLogs([])}
+          cloudStatus={cloudStatus}
+          isCheckingCloud={isCheckingCloud}
+          onRefreshCloudStatus={() => void refreshCloudStatus()}
+          llmProvider={llmProvider}
+          onChangeLlmProvider={(m) => {
+            setLlmProvider(m);
+            setPingSummary(null);
+          }}
+          pingSummary={pingSummary}
+          onTestPing={() => void handleTestPing()}
+          aiChatEnabled={aiChatEnabled}
+          onToggleAiChat={handleToggleAiChat}
+          chatLang={chatLang}
+          onToggleChatLang={handleToggleChatLang}
+          onOpenLocalExport={() => setLocalExportOpen(true)}
+        />
+      )}
+
+      {/* TAB 4: BRAIN & SUITE */}
+      {activeTab === 'brain' && (
+        <BrainSuitePanel
+          brainSoulState={brainSoulState}
+          activeOpeningLine={activeOpeningLine}
+          facetState={facetState}
+          neuralReadout={neuralReadout}
+          neuralSleepNote={neuralSleepNote}
+          adaptiveMemory={adaptiveMemory}
+          postGameMiniReview={postGameMiniReview}
+          gameStats={gameStats}
+          moveCount={moveHistory.length}
+          audit={audit}
+          shiroAgencyEnabled={shiroAgencyEnabled}
+          lastAgencyNote={lastAgencyNote}
+          onToggleShiroAgency={() => {
+            setShiroAgencyEnabled((prev) => {
+              const next = !prev;
+              appendOverlayLog(`[AGENCY] ${next ? 'BẬT' : 'TẮT'} Gu & Nhịp Shiro.`);
+              return next;
+            });
+          }}
+          onPlayerReaction={handlePlayerReaction}
+          onResetNeuralCore={() => {
+            const fresh = resetStoredNeuralCore();
+            neuralCoreRef.current = fresh;
+            setNeuralReadout(fresh.getReadout());
+            setNeuralSleepNote('');
+            appendOverlayLog('[NEURAL] Đã đặt lại vi mạch 24 nơ-ron về trọng số gốc.');
+          }}
+          relationalStore={relationalStore}
+          onResetBond={() => {
+            const freshBond = clearRelationalMemory();
+            relationalStoreRef.current = freshBond;
+            recalledMemoryIdsRef.current = new Set();
+            setRelationalStore(freshBond);
+            appendOverlayLog('[BOND] Đã đặt lại Long-Term Bond & Episodic Memories.');
+          }}
+          onRefreshAll={() => {
+            setAdaptiveMemory(loadAdaptiveMemory());
+            const loaded = loadBrainSoulState();
+            brainSoulRef.current = loaded;
+            setBrainSoulState(loaded);
+            const relLoaded = loadRelationalMemory();
+            relationalStoreRef.current = relLoaded;
+            setRelationalStore(relLoaded);
+          }}
+          onClearAllMemory={() => {
+            setAdaptiveMemory(clearAdaptiveMemory());
+            const cleared = clearBrainSoulState();
+            brainSoulRef.current = cleared;
+            setBrainSoulState(cleared);
+            const freshBond = clearRelationalMemory();
+            relationalStoreRef.current = freshBond;
+            recalledMemoryIdsRef.current = new Set();
+            setRelationalStore(freshBond);
+            appendOverlayLog('[MEMORY] Đã dọn sạch dữ liệu Bộ nhớ tự học, Soul & Long-Term Bond.');
+          }}
+          onOpenLocalExport={() => setLocalExportOpen(true)}
+        />
       )}
 
       {/* Modals */}
@@ -3096,10 +3739,8 @@ export default function App() {
         onResume={handleResume}
         onRestart={() => startNewGame()}
         onReturnTitle={() => {
-          clearPendingTimers();
-          turnTokenRef.current += 1;
-          setIsBotThinking(false);
-          setGameState('title');
+          setGameState('playing');
+          setActiveTab('board');
         }}
       />
 
@@ -3115,10 +3756,8 @@ export default function App() {
         miniReview={postGameMiniReview}
         onPlayAgain={() => startNewGame()}
         onReturnTitle={() => {
-          clearPendingTimers();
-          turnTokenRef.current += 1;
-          setIsBotThinking(false);
-          setGameState('title');
+          setGameState('playing');
+          setActiveTab('board');
         }}
       />
 
@@ -3128,6 +3767,6 @@ export default function App() {
         humiliationLevel={humiliationLevel}
         defaultElo={botElo}
       />
-    </>
+    </div>
   );
 }

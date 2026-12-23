@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { LocalPythonFile, loadUpgradedPythonSuite } from '../engine/pythonSuiteGenerator';
-import { HumiliationLevel } from '../engine/humiliationEngine';
-import { PhantomCrestSvg } from './ChessPieces';
+import { LocalPythonFile, loadUpgradedPythonSuite } from '../../engine/pythonSuiteGenerator';
+import { HumiliationLevel } from '../../engine/humiliationEngine';
+import { PhantomCrestSvg } from '../board/ChessPieces';
 import { Check, Copy, Download, X, Terminal, ShieldAlert } from 'lucide-react';
 
 interface LocalExportModalProps {
@@ -213,7 +213,7 @@ export const LocalExportModal: React.FC<LocalExportModalProps> = ({
         <div className="px-6 py-2 border-t border-[#EDEAE4]/8 bg-[#0F1219] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8E99AD]">
           <span className="inline-flex items-center gap-1.5">
             <ShieldAlert className="w-3.5 h-3.5 text-[#C89B54]" />
-            Đặt đủ {files.length || 7} file cùng thư mục với <code className="font-mono-num text-[#EDEAE4]">chess_assistant.py</code> rồi chạy <code className="font-mono-num text-[#C89B54]">build.bat</code> (hoặc <code className="font-mono-num text-[#C89B54]">upgrade_and_build.bat</code>).
+            Đặt đủ {files.length || 8} file cùng thư mục với <code className="font-mono-num text-[#EDEAE4]">chess_assistant.py</code> rồi chạy <code className="font-mono-num text-[#C89B54]">build.bat</code> (hoặc <code className="font-mono-num text-[#C89B54]">upgrade_and_build.bat</code>).
           </span>
           <span className="font-mono-num text-[#C89B54]">
             Alt+6 Chat · Alt+7 Tìm ô chat · Shift+Alt+7 Ghim tay · Alt+8 Trêu ngay

@@ -276,12 +276,27 @@ export function buildInstantCoachReaction(params: {
   moveNumber: number;
   nowMs?: number;
   promptTag?: string;
+  evalSwing?: number;
+  facetSwitched?: boolean;
+  yandereSpike?: boolean;
+  givesCheck?: boolean;
+  isBigCapture?: boolean;
+  isGambitSac?: boolean;
+  quietMovesSinceLastTalk?: number;
 }): ShiroCoachReaction {
   const nowMs = params.nowMs ?? Date.now();
   const { trigger, classification, facet, lang, cooldown, moveNumber } = params;
   const avatarMood = resolveAvatarMood(trigger, facet);
   const badgeLabel = getBadgeLabelShort(classification.sym, lang);
-  const isHighImpact = Boolean(trigger && HIGH_IMPACT_TRIGGERS.has(trigger));
+  const isHighImpact = Boolean(
+    (trigger && HIGH_IMPACT_TRIGGERS.has(trigger)) ||
+      params.givesCheck ||
+      params.isBigCapture ||
+      params.isGambitSac ||
+      Math.abs(params.evalSwing ?? 0) >= 0.9 ||
+      params.facetSwitched ||
+      params.yandereSpike
+  );
   const promptTag = params.promptTag || (trigger ? COMPACT_PROMPT_TAG[trigger] : '');
 
   const allowed = cooldown.canSpeak({ moveNumber, nowMs, trigger });
@@ -292,6 +307,19 @@ export function buildInstantCoachReaction(params: {
     cooldown.recordSpoke(moveNumber, nowMs);
   }
 
+  const isSalientTrigger = Boolean(
+    trigger === 'player_great' ||
+      trigger === 'player_inaccuracy' ||
+      trigger === 'enter_endgame' ||
+      trigger === 'marathon_50_moves'
+  );
+  const isPeriodicQuiet = (params.quietMovesSinceLastTalk ?? 0) >= 4;
+  const shouldCallLlm = Boolean(
+    (isHighImpact && (allowed || !trigger)) ||
+      (allowed && isSalientTrigger) ||
+      isPeriodicQuiet
+  );
+
   return {
     trigger,
     avatarMood,
@@ -300,7 +328,7 @@ export function buildInstantCoachReaction(params: {
     badgeColor: classification.color,
     bubbleText,
     promptTag,
-    shouldCallLlm: Boolean(trigger && allowed && (isHighImpact || trigger === 'enter_endgame' || trigger === 'marathon_50_moves')),
+    shouldCallLlm,
     throttled: Boolean(trigger && !allowed),
     isHighImpact,
     moveNumber,

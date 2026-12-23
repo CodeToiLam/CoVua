@@ -1,13 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, Color, Move, PieceSymbol, Square } from 'chess.js';
 import { ChessPieceSvg } from './ChessPieces';
-import { MoveClassification, PIECE_NAMES_VI } from '../engine/chessCore';
+import { MoveClassification, PIECE_NAMES_VI } from '../../engine/chessCore';
 
 export interface BoardArrow {
   from: Square;
   to: Square;
   color: string;
   dashed?: boolean;
+}
+
+export interface BoardCircle {
+  square: Square;
+  color: string;
 }
 
 interface ChessBoardViewProps {
@@ -21,6 +26,7 @@ interface ChessBoardViewProps {
   evalWhite: number;
   mate: number | null;
   arrows: BoardArrow[];
+  circles?: BoardCircle[];
   hangingSquares: Square[];
   onPlayerMove: (from: Square, to: Square, promotion?: PieceSymbol) => void;
   overlayChildren?: React.ReactNode;
@@ -48,12 +54,22 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   evalWhite,
   mate,
   arrows,
+  circles = [],
   hangingSquares,
   onPlayerMove,
   overlayChildren,
 }) => {
   const [selectedSq, setSelectedSq] = useState<Square | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{ from: Square; to: Square } | null>(null);
+  const [playerArrows, setPlayerArrows] = useState<BoardArrow[]>([]);
+  const [playerCircles, setPlayerCircles] = useState<BoardCircle[]>([]);
+  const rightDragFromRef = useRef<Square | null>(null);
+
+  useEffect(() => {
+    // Clear player right-click drawings automatically when a new move is played
+    setPlayerArrows([]);
+    setPlayerCircles([]);
+  }, [lastMove?.from, lastMove?.to, fen]);
 
   const chess = useMemo(() => new Chess(fen), [fen]);
   const board = chess.board();
@@ -88,6 +104,10 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   const hangingSet = useMemo(() => new Set(hangingSquares), [hangingSquares]);
 
   const handleSquareClick = (sq: Square) => {
+    if (playerArrows.length > 0 || playerCircles.length > 0) {
+      setPlayerArrows([]);
+      setPlayerCircles([]);
+    }
     if (!isPlayerTurn || isThinking) {
       setSelectedSq(null);
       return;
@@ -183,6 +203,7 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
       {/* 8x8 Interactive Chessboard */}
       <div
         data-testid="chess-board"
+        onContextMenu={(e) => e.preventDefault()}
         className="relative flex-1 aspect-square rounded-xl overflow-hidden border border-[#EDEAE4]/14 shadow-[0_18px_50px_rgba(0,0,0,0.55)] bg-[#131720]"
       >
         <div className="w-full h-full grid grid-cols-8 grid-rows-8">
@@ -216,6 +237,30 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
                   data-square={sq}
                   aria-label={ariaLabel}
                   onClick={() => handleSquareClick(sq)}
+                  onMouseDown={(e) => {
+                    if (e.button === 2) {
+                      rightDragFromRef.current = sq;
+                    }
+                  }}
+                  onMouseUp={(e) => {
+                    if (e.button === 2 && rightDragFromRef.current) {
+                      const fromSq = rightDragFromRef.current;
+                      rightDragFromRef.current = null;
+                      if (fromSq === sq) {
+                        setPlayerCircles((prev) =>
+                          prev.some((c) => c.square === sq)
+                            ? prev.filter((c) => c.square !== sq)
+                            : [...prev, { square: sq, color: '#F59E0B' }]
+                        );
+                      } else {
+                        setPlayerArrows((prev) =>
+                          prev.some((a) => a.from === fromSq && a.to === sq)
+                            ? prev.filter((a) => !(a.from === fromSq && a.to === sq))
+                            : [...prev, { from: fromSq, to: sq, color: '#F59E0B' }]
+                        );
+                      }
+                    }
+                  }}
                   className="relative w-full h-full flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#C89B54] focus-visible:z-20 cursor-pointer p-0 border-0"
                   style={{ backgroundColor: bgColor }}
                 >
@@ -286,11 +331,11 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
           )}
         </div>
 
-        {/* SVG Tactical / Best Move Arrows */}
-        {arrows.length > 0 && (
-          <svg viewBox="0 0 800 800" className="pointer-events-none absolute inset-0 w-full h-full z-20">
+        {/* SVG Tactical / Intent Arrows & Target Circles (Chess.com style) */}
+        {(arrows.length > 0 || playerArrows.length > 0 || circles.length > 0 || playerCircles.length > 0) && (
+          <svg viewBox="0 0 800 800" className="pointer-events-none absolute inset-0 w-full h-full z-20" data-testid="board-arrows-svg">
             <defs>
-              {arrows.map((a, idx) => (
+              {[...arrows, ...playerArrows].map((a, idx) => (
                 <marker
                   key={`m-${idx}`}
                   id={`arrow-head-${idx}`}
@@ -304,7 +349,22 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
                 </marker>
               ))}
             </defs>
-            {arrows.map((a, idx) => {
+            {[...circles, ...playerCircles].map((c, idx) => {
+              const p = squareToCoord(c.square, orientation);
+              return (
+                <circle
+                  key={`c-${idx}-${c.square}`}
+                  cx={p.x}
+                  cy={p.y}
+                  r={42}
+                  fill="none"
+                  stroke={c.color}
+                  strokeWidth={6}
+                  strokeOpacity={0.82}
+                />
+              );
+            })}
+            {[...arrows, ...playerArrows].map((a, idx) => {
               const p1 = squareToCoord(a.from, orientation);
               const p2 = squareToCoord(a.to, orientation);
               const dx = p2.x - p1.x;
@@ -315,7 +375,7 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
               const y2 = p2.y - (dy / len) * shrink;
               return (
                 <line
-                  key={`a-${idx}`}
+                  key={`a-${idx}-${a.from}-${a.to}`}
                   x1={p1.x}
                   y1={p1.y}
                   x2={x2}

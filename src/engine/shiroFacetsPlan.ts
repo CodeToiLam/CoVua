@@ -9,6 +9,12 @@ export const PLAN_SAFE_EVAL_TOL = 0.8;
 export const LATE_NIGHT_START_HOUR = 23;
 export const LATE_NIGHT_END_HOUR = 4;
 export const SINGLE_TURN_TOKEN_CEILING = 220;
+export const BOND_GRUDGE_AFFINITY = -35;
+export const BOND_RIVAL_DERE_AFFINITY = 40;
+export const BOND_RIVAL_DERE_RESPECT = 50;
+export const EPISODIC_MAX_LRU = 80;
+export const EPISODIC_SUMMARY_MAX_WORDS = 18;
+export const HABITS_MAX_COUNT = 3;
 
 export type ShiroFacet = 'TRICKSTER' | 'COLD_PRODIGY' | 'YANDERE_BERSERK' | 'SLEEPY_DEREDERE';
 export type PlanStatus = 'NONE' | 'SNAP' | 'DISRUPTED' | 'OPPORTUNITY_OVERRIDE';
@@ -186,6 +192,8 @@ export interface FacetState {
   tempoMult: number;
   allowEasyDraw: boolean;
   isColdNoEmoji: boolean;
+  isRivalDere: boolean;
+  isGrudge: boolean;
   badgeLabel: string;
 }
 
@@ -311,11 +319,33 @@ export class FacetController {
     isEndgame: boolean;
     evalAbs: number;
     dailySeed: number;
+    affinity?: number;
+    respect?: number;
   }): ShiroFacet {
+    const hasAff = typeof params.affinity === 'number' && Number.isFinite(params.affinity);
+    const hasRes = typeof params.respect === 'number' && Number.isFinite(params.respect);
+    const aff = hasAff ? (params.affinity as number) : 0;
+    const res = hasRes ? (params.respect as number) : 25;
+    const isGrudge = hasAff && aff <= BOND_GRUDGE_AFFINITY;
+    const isRivalDere = hasAff && hasRes && aff >= BOND_RIVAL_DERE_AFFINITY && res >= BOND_RIVAL_DERE_RESPECT;
+
     if (params.yandereSpike) return 'YANDERE_BERSERK';
     if (isLateNightHour(params.hour) || params.yandereRefractory) return 'SLEEPY_DEREDERE';
+    if (isGrudge) {
+      // Long-term grudge biases toward colder prodigy or fiercer yandere tone
+      if (params.cortisol >= 0.42 || params.adrenaline >= 0.48) {
+        return 'YANDERE_BERSERK';
+      }
+      return 'COLD_PRODIGY';
+    }
     if (params.planStatus === 'DISRUPTED' || (params.isEndgame && params.evalAbs <= 2.2) || params.cortisol >= 0.6) {
       return 'COLD_PRODIGY';
+    }
+    if (isRivalDere) {
+      if (params.hour >= 21 || params.dopamine >= 0.72) {
+        return 'SLEEPY_DEREDERE';
+      }
+      return 'TRICKSTER';
     }
     if (params.dailySeed >= 0.86 && params.dopamine < 0.55 && params.adrenaline < 0.55) {
       return 'COLD_PRODIGY';
@@ -337,10 +367,20 @@ export class FacetController {
     isEndgame?: boolean;
     evalAbs?: number;
     dailySeed?: number;
+    affinity?: number;
+    respect?: number;
   } = {}): FacetState {
     const hour = params.hour === undefined ? new Date().getHours() : ((Math.trunc(params.hour) % 24) + 24) % 24;
     const dailySeed = params.dailySeed === undefined ? computeDailyMoodSeed() : params.dailySeed;
     const yandereSpike = Boolean(params.yandereSpike);
+    const isGrudge = typeof params.affinity === 'number' && Number.isFinite(params.affinity) && params.affinity <= BOND_GRUDGE_AFFINITY;
+    const isRivalDere =
+      typeof params.affinity === 'number' &&
+      typeof params.respect === 'number' &&
+      Number.isFinite(params.affinity) &&
+      Number.isFinite(params.respect) &&
+      params.affinity >= BOND_RIVAL_DERE_AFFINITY &&
+      params.respect >= BOND_RIVAL_DERE_RESPECT;
 
     const desired = this.selectCandidate({
       dopamine: params.dopamine ?? 0.5,
@@ -353,6 +393,8 @@ export class FacetController {
       isEndgame: Boolean(params.isEndgame),
       evalAbs: params.evalAbs ?? 0,
       dailySeed,
+      affinity: params.affinity,
+      respect: params.respect,
     });
 
     let bypassedLock = false;
@@ -372,6 +414,7 @@ export class FacetController {
     }
 
     const locked = this.movesHeld < this.minHoldMoves;
+    const mods = getFacetModifiers(this.currentFacet, this.movesHeld, locked);
     return {
       facet: this.currentFacet,
       desiredFacet: desired,
@@ -381,7 +424,10 @@ export class FacetController {
       switched,
       bypassedLock,
       dailySeed: Number(dailySeed.toFixed(4)),
-      ...getFacetModifiers(this.currentFacet, this.movesHeld, locked),
+      ...mods,
+      isRivalDere,
+      isGrudge,
+      badgeLabel: isRivalDere ? `${mods.badgeLabel} · Rival-Dere` : isGrudge ? `${mods.badgeLabel} · Grudge` : mods.badgeLabel,
     };
   }
 
@@ -397,6 +443,8 @@ export class FacetController {
       bypassedLock: false,
       dailySeed: computeDailyMoodSeed(),
       ...getFacetModifiers(this.currentFacet, Math.max(1, this.movesHeld), locked),
+      isRivalDere: false,
+      isGrudge: false,
     };
   }
 }

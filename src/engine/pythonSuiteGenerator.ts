@@ -19,6 +19,7 @@ export type PythonSuiteFilename =
   | 'local_upgrade_bridge.py'
   | 'shiro_neural_core.py'
   | 'shiro_facets_plan.py'
+  | 'shiro_nim_client.py'
   | 'shiro_lichess_gate.py'
   | 'generate_phantom_icon.py'
   | 'build.bat';
@@ -78,6 +79,18 @@ export const PYTHON_SUITE_META: readonly PythonSuiteMetaEntry[] = [
       'Greedy 1-Line Rollout kẹp cứng ≤3 ply + Opportunity Override bỏ kế hoạch chộp quân treo',
       'Hysteresis Lock giữ mặt nạ tối thiểu 4 nước (trừ Yandere Spike khẩn cấp)',
       'Streamer If-Line dùng tên quân + giả định If... & cắt sạch emoji khi COLD_PRODIGY',
+    ],
+  },
+  {
+    filename: 'shiro_nim_client.py',
+    titleVi: 'Cổng Local-First Hybrid LLM (Ollama · Cloud NIM Failover · Offline)',
+    badge: 'Hybrid LLM',
+    descriptionVi:
+      'Kết nối ưu tiên Ollama cục bộ (probe 250ms, giữ máy mát num_ctx=2048, tắt thinking), tự động failover sang Cloud NIM với Circuit-Breaker 3 phút rồi về Offline động nếu mất mạng.',
+    highlightsVi: [
+      'Local-first auto: probe 250ms Ollama/LM Studio trước khi gọi Cloud',
+      'Khóa trần token gọn (<380 local / <220 cloud) + lọc sạch <think>',
+      'Hỗ trợ tag cảm xúc Katana ZERO & cắt tag an toàn trước khi ra Lichess',
     ],
   },
   {
@@ -152,6 +165,7 @@ const RAW_FILE_LOADERS: Record<PythonSuiteFilename, () => Promise<{ default: str
   'local_upgrade_bridge.py': () => import('../../local_upgrade_bridge.py?raw'),
   'shiro_neural_core.py': () => import('../../shiro_neural_core.py?raw'),
   'shiro_facets_plan.py': () => import('../../shiro_facets_plan.py?raw'),
+  'shiro_nim_client.py': () => import('../../shiro_nim_client.py?raw'),
   'shiro_lichess_gate.py': () => import('../../shiro_lichess_gate.py?raw'),
   'generate_phantom_icon.py': () => import('../../generate_phantom_icon.py?raw'),
   'build.bat': () => import('../../build.bat?raw'),

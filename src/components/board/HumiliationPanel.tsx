@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MoveClassification, PositionAnalysis } from '../engine/chessCore';
-import { ChatLanguage, HumiliationLevel } from '../engine/humiliationEngine';
-import { EmotionState, HumanLikenessAudit, HumanPersona } from '../engine/humanMimicry';
-import { BulletTelemetrySnapshot } from '../engine/bulletPredictor';
-import { ShiroCognitiveMeta } from '../engine/shiroTalkEngine';
-import { FacetState } from '../engine/shiroFacetsPlan';
-import { PlayerReactionAction } from '../engine/brainSoulArm';
+import { MoveClassification, PositionAnalysis } from '../../engine/chessCore';
+import { ChatLanguage, HumiliationLevel } from '../../engine/humiliationEngine';
+import { EmotionState, HumanLikenessAudit, HumanPersona } from '../../engine/humanMimicry';
+import { BulletTelemetrySnapshot } from '../../engine/bulletPredictor';
+import { ShiroCognitiveMeta } from '../../engine/shiroTalkEngine';
+import { FacetState } from '../../engine/shiroFacetsPlan';
+import { PlayerReactionAction } from '../../engine/brainSoulArm';
 import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap, Cloud, Globe, Send } from 'lucide-react';
 
 export interface ChatEntry {
@@ -501,45 +501,9 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
             <div ref={chatEndRef} />
           </div>
 
-          {/* Shiro Quick Interaction Bar + 2-Way Chat Input */}
-          {(onPlayerReaction || onSendShiroChat) && (
-            <div className="border-t border-[#EDEAE4]/10 bg-[#0C1018] px-3 py-2 space-y-1.5">
-              {onPlayerReaction && (
-                <div className="flex items-center gap-1.5 overflow-x-auto" data-testid="soul-reaction-bar">
-                  <button
-                    type="button"
-                    data-testid="react-pat-btn"
-                    onClick={() => onPlayerReaction('pat')}
-                    title="Xoa đầu khen bé (-2.0 Cay cú, +2.2 Tự tin → Autopilot)"
-                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/40 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
-                  >
-                    <span aria-hidden="true">🍬</span>
-                    <span>Xoa đầu khen</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="react-tease-btn"
-                    onClick={() => onPlayerReaction('tease')}
-                    title="Chọc quê bé (+2.0 Cay cú → Yandere khô máu)"
-                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/40 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
-                  >
-                    <span aria-hidden="true">😜</span>
-                    <span>Chọc quê bé</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="react-draw-btn"
-                    onClick={() => onPlayerReaction('offer_draw')}
-                    title="Xin bé tha (Hòa)"
-                    className="inline-flex items-center gap-1 px-2 h-6 rounded-md bg-[#1C1F2B] hover:bg-[#172826] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54]"
-                  >
-                    <span aria-hidden="true">🏳️</span>
-                    <span>Xin bé tha (Hòa)</span>
-                  </button>
-                </div>
-              )}
-
-              {onSendShiroChat && (
+          {/* 2-Way Chat Input (quick reaction buttons live beneath ShiroCoachBubble on Board) */}
+          {onSendShiroChat && (
+            <div className="border-t border-[#EDEAE4]/10 bg-[#0C1018] px-3 py-2">
                 <form
                   onSubmit={submitChatDraft}
                   className="flex items-center gap-1.5"
@@ -569,8 +533,8 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                       onClick={onToggleAiChat}
                       title={
                         cloudShiroConfigured
-                          ? 'Bật/Tắt cloud Qwen4-35B-A3B (NVIDIA NIM)'
-                          : 'Chưa cấu hình NVIDIA_API_KEY trên server — đang dùng Offline v4.1'
+                          ? 'Bật/Tắt thoại AI trực tuyến (tự chuyển Offline khi mất kết nối)'
+                          : 'Chưa cấu hình khóa AI trên server — tự dùng Offline'
                       }
                       className={`inline-flex items-center gap-1 px-2 h-8 rounded-lg border text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
                         aiChatEnabled
@@ -597,7 +561,6 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                     <span>{chatLang === 'vi' ? 'VI' : 'EN'}</span>
                   </button>
                 </form>
-              )}
             </div>
           )}
 

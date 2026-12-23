@@ -22,6 +22,7 @@ Quy tac song con:
 from collections import deque
 import http.client
 import json
+import logging
 import os
 import random
 import re
@@ -35,18 +36,44 @@ try:
 except Exception:
     _shiro_fp = None
 
+_NIM_LOGGER = logging.getLogger("shiro_nim_client")
+
 NVIDIA_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
-SHIRO_MODEL = "qwen/qwen4-35b-a3b"
+DEFAULT_NIM_MODELS: tuple[str, ...] = (
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+)
+SHIRO_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+LOCAL_LLM_DEFAULT_URL = "http://127.0.0.1:11434"
+DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
+LOCAL_PROBE_TIMEOUT_SEC = 0.25
+LOCAL_LLM_KEEP_ALIVE = "30m"
+LOCAL_LLM_NUM_CTX = 2048
+LOCAL_TOKEN_CEILING = 380
+LOCAL_CHAT_MIN_INTERVAL_SEC = 1.5
+LLM_PROVIDERS: tuple[str, ...] = ("local", "offline")
+MODEL_COOLDOWN_SEC = 180.0
+TTFT_TIMEOUT_SEC = 2.2
+FAILOVER_HTTP_STATUSES = frozenset({202, 429, 500, 502, 503, 504})
 HARD_TIMEOUT_SEC = 3.5
+MOVE_WAIT_BUDGET_SEC = 1.8
+ASYNC_TALK_TIMEOUT_SEC = 4.5
+MOVE_FIRST_CLOCK_THRESHOLD_SEC = 60.0
 USER_CHAT_TIMEOUT_SEC = 9.0
 MAX_ALLOWED_TIMEOUT_SEC = 12.0
 FAILURE_COOLDOWN_SEC = 25.0
 MIN_NATURAL_TIME_SEC = 0.8
 LOW_CLOCK_BYPASS_SEC = 15.0
 FAST_RECAPTURE_BYPASS_SEC = 0.4
-MAX_TOKENS = 90
-TEMPERATURE = 0.75
+MAX_TOKENS = 75
+TEMPERATURE = 0.78
+TOP_P = 0.9
+FREQUENCY_PENALTY = 0.35
+PRESENCE_PENALTY = 0.15
 AUTO_SPEAK_PROB = 0.40
+QUIET_MOVE_TALK_INTERVAL = 4
+HIGH_SALIENCE_EVAL_SWING = 0.9
 MAX_REQS_PER_MINUTE = 36
 
 SWEET_TRAP_MIN_MAIA_PROB = 0.25
@@ -93,20 +120,24 @@ _FILE_VI = {
 SHIRO_SYSTEM_PROMPT = (
     "Bạn là Kurogane Shiro, streamer cờ vua Anime dễ thương nhưng đánh Gambit cực gắt. "
     "Xưng 'em', gọi 'anh'. Đã CHỐT CỨNG nước đi (không đổi nước, không đọc mã tọa độ robot). "
-    "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó; không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. "
+    "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó và nhắc ít nhất 1 chi tiết cụ thể (quân/ô/ăn/chiếu/kế hoạch); "
+    "không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. "
     "[KÝ ỨC MỜ NHẠT]: lẩm bẩm nhớ mang máng + chèn [HESITATE]. "
     "SWEET_TRAP: hào hứng bắt thóp khi anh đi nước tự nhiên mà sụp thế. "
     "Giọng STREAMER tự lẩm bẩm 1-2 câu ngắn (20-38 từ tiếng Việt). "
-    "[CHỐNG LẶP]: Đổi cấu trúc câu mỗi lượt; cấm spam 'hihi~', 'nha ♡', 'anh ơi'. "
-    "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown."
+    "Có thể gắn tối đa 1-2 tag cảm xúc [shake]...[/shake], [wave]...[/wave], [glitch]...[/glitch], [pause]. "
+    "[CHỐNG LẶP]: Đổi cấu trúc mở câu; cấm lặp 'Hmph', 'Oh?', 'Predictable', 'hihi~', 'nha ♡', 'anh ơi' và tránh ý trong [RECENT_LINES_DO_NOT_REPEAT]. "
+    "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown/<think>."
 )
 
 SHIRO_SYSTEM_PROMPT_EN = (
-    "You are Kurogane Shiro, English Chess VTuber (cute, sharp, teasing). "
-    "Reply 100% English (even to Vietnamese). Move locked; never read UCI. "
-    "Slang: juicer, hanging, hope chess, sacking the rook, tempo, dead lost, 'takes, takes, check'. "
-    "Ban 'Great move!'. [FACT]=truth; [IF-PLAN]=hypothetical, never claim it happened! "
-    "1-2 lines (<30 words), plain text, no JSON/markdown."
+    "Kurogane Shiro, English Chess VTuber (cute, sharp). "
+    "100% English (even to Vietnamese). Move locked, no UCI. "
+    "Slang: juicer, hanging, hope chess, tempo, dead lost. "
+    "Ban 'Great move!' & Hmph/Oh?/Predictable. "
+    "[FACT]=truth(cite 1+); [IF-PLAN]=hypothetical. "
+    "Optional 1 tag: [shake], [wave], [glitch], [pause]. "
+    "1-2 lines(<30w), plain text, no JSON/<think>."
 )
 
 
@@ -274,6 +305,71 @@ def extract_recent_openings(recent_history: Optional[list[dict]], max_items: int
         if len(openings) >= max_items:
             break
     return openings
+
+
+def extract_recent_assistant_lines(
+    recent_history: Optional[list[dict]],
+    max_items: int = 4,
+    max_chars: int = 46,
+    skip_vietnamese: bool = False,
+) -> list[str]:
+    """Lay toi da 4 cau thoai Shiro gan nhat de dua vao [RECENT_LINES_DO_NOT_REPEAT]."""
+    if not isinstance(recent_history, list):
+        return []
+    lines: list[str] = []
+    for item in reversed(recent_history):
+        if not isinstance(item, dict) or str(item.get("role", "")).strip() != "assistant":
+            continue
+        txt = re.sub(r"\s+", " ", str(item.get("content", "") or "")).strip()
+        if not txt:
+            continue
+        if skip_vietnamese and contains_vietnamese_text(txt):
+            continue
+        compact = txt[:max_chars].strip()
+        if compact and compact not in lines:
+            lines.append(compact)
+        if len(lines) >= max_items:
+            break
+    return lines
+
+
+_THINK_COMPLETE_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.IGNORECASE | re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
+_THINK_PARTIAL_TAIL_RE = re.compile(r"<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$", re.IGNORECASE)
+
+
+def strip_thinking_blocks(text: str, *, hide_partial_tag: bool = False) -> str:
+    """Loai bo sach khoi <think>...</think> (ca tag chua dong cuoi chuoi) de khong ro ra UI."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _THINK_COMPLETE_RE.sub("", s)
+    s = _THINK_UNCLOSED_RE.sub("", s)
+    if hide_partial_tag:
+        s = _THINK_PARTIAL_TAIL_RE.sub("", s)
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def compute_talk_sync_plan(secs_left: float, *, is_first_move: bool = False) -> dict:
+    """
+    Chien luoc Move-First / Talk-Async:
+      - Dong ho du da (>= 60s) va khong phai nuoc dau tien: cho stream toi da 1.8s truoc khi di quan.
+      - Dong ho < 60s hoac nuoc dau tien: DI QUAN NGAY, Cloud tiep tuc chay nen toi da 4.5s de cap nhat bong bong.
+    """
+    sl = float(secs_left)
+    if (not is_first_move) and sl >= MOVE_FIRST_CLOCK_THRESHOLD_SEC:
+        return {
+            "move_first_immediate": False,
+            "wait_budget_sec": MOVE_WAIT_BUDGET_SEC,
+            "async_timeout_sec": ASYNC_TALK_TIMEOUT_SEC,
+            "reason": "wait_budget_1_8s",
+        }
+    return {
+        "move_first_immediate": True,
+        "wait_budget_sec": 0.0,
+        "async_timeout_sec": ASYNC_TALK_TIMEOUT_SEC,
+        "reason": "first_move_async" if is_first_move else "low_clock_move_first",
+    }
 
 
 def detect_sweet_trap(maia_prob: Optional[float], sf_eval_drop: Optional[float]) -> dict:
@@ -529,6 +625,107 @@ def resolve_nvidia_api_key(config: Optional[dict] = None) -> str:
     return ""
 
 
+def resolve_nim_models(config: Optional[dict] = None, override_model: str = "") -> list[str]:
+    """Xac dinh thu tu uu tien model NVIDIA NIM (env NVIDIA_NIM_MODEL > config shiro_nim_model > DEFAULT_NIM_MODELS)."""
+    candidates: list[str] = []
+    raw_override = str(override_model or "").strip()
+    if not raw_override:
+        raw_override = str(os.environ.get("NVIDIA_NIM_MODEL", "") or "").strip()
+    if not raw_override and isinstance(config, dict):
+        raw_override = str(config.get("shiro_nim_model", "") or "").strip()
+    if raw_override:
+        candidates.append(raw_override)
+    for m in DEFAULT_NIM_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
+class NimModelCircuitBreaker:
+    """Circuit-breaker theo tung model NVIDIA NIM: loi/TTFT >2.2s -> tam khoa 3 phut, het han tu mo lai #1."""
+
+    def __init__(self, cooldown_sec: float = MODEL_COOLDOWN_SEC):
+        self.cooldown_sec = max(1.0, float(cooldown_sec))
+        self._lock = threading.Lock()
+        self._cooldown_until: dict[str, float] = {}
+        self._last_reasons: dict[str, str] = {}
+        self._last_active_model: str = SHIRO_MODEL
+
+    def _prune_unlocked(self, now_t: float) -> None:
+        expired = [m for m, until in self._cooldown_until.items() if now_t >= until]
+        for m in expired:
+            self._cooldown_until.pop(m, None)
+
+    def mark_failed(self, model: str, reason: str = "", now: Optional[float] = None) -> float:
+        m = str(model or "").strip()
+        if not m:
+            return 0.0
+        t = time.monotonic() if now is None else float(now)
+        until = t + self.cooldown_sec
+        with self._lock:
+            self._cooldown_until[m] = until
+            self._last_reasons[m] = str(reason or "error")[:80]
+        return until
+
+    def mark_success(self, model: str) -> None:
+        m = str(model or "").strip()
+        if not m:
+            return
+        with self._lock:
+            self._cooldown_until.pop(m, None)
+            self._last_reasons.pop(m, None)
+            self._last_active_model = m
+
+    def is_open(self, model: str, now: Optional[float] = None) -> bool:
+        m = str(model or "").strip()
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(t)
+            return m in self._cooldown_until
+
+    def cooldown_remaining(self, model: str, now: Optional[float] = None) -> float:
+        m = str(model or "").strip()
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(t)
+            until = self._cooldown_until.get(m, 0.0)
+            return max(0.0, until - t)
+
+    def get_candidate_models(self, models: Optional[list[str]] = None, now: Optional[float] = None) -> list[str]:
+        base = list(models) if models else list(DEFAULT_NIM_MODELS)
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(t)
+            return [m for m in base if m not in self._cooldown_until]
+
+    def get_active_model(self, models: Optional[list[str]] = None, now: Optional[float] = None) -> str:
+        base = list(models) if models else list(DEFAULT_NIM_MODELS)
+        healthy = self.get_candidate_models(base, now=now)
+        return healthy[0] if healthy else (base[0] if base else SHIRO_MODEL)
+
+    def snapshot(self, models: Optional[list[str]] = None, now: Optional[float] = None) -> dict:
+        base = list(models) if models else list(DEFAULT_NIM_MODELS)
+        t = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_unlocked(t)
+            cooldowns = {m: round(max(0.0, until - t), 1) for m, until in self._cooldown_until.items() if m in base}
+            healthy = [m for m in base if m not in self._cooldown_until]
+            active = healthy[0] if healthy else (base[0] if base else SHIRO_MODEL)
+            return {
+                "active_model": active,
+                "last_active_model": self._last_active_model,
+                "models": base,
+                "cooldowns": cooldowns,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cooldown_until.clear()
+            self._last_reasons.clear()
+            self._last_active_model = SHIRO_MODEL
+
+
+
 def describe_move_natural_vi(
     san: str = "",
     uci: str = "",
@@ -699,6 +896,191 @@ OFFLINE_FALLBACK_EN: dict[str, list[str]] = {
 }
 
 
+_DYNAMIC_TEMPLATES_EN: list[str] = [
+    "Locking {move_ref}—watch how sharp this {gambit_ref} pressure gets{eval_sfx}.",
+    "That {move_ref} lands right on the nerve{cap_sfx}{plan_sfx}.",
+    "Tempo secured with {move_ref}{eval_sfx}; your king won't breathe easily.",
+    "Sneaky geometry on {move_ref}{cap_sfx}{gambit_sfx}—good luck untangling that.",
+    "No bluffing here: {move_ref} keeps the initiative loud{eval_sfx}.",
+    "Dropping {move_ref} straight into the mix{plan_sfx}.",
+    "Your board just got cramped after {move_ref}{eval_sfx}.",
+    "Sharp eyes spotted {move_ref}{cap_sfx}; keeping the attack rolling.",
+    "Love the chaos on {move_ref}{gambit_sfx}{plan_sfx}.",
+    "Quietly sliding {move_ref} into place{eval_sfx}—don't blink.",
+    "That {move_ref} feels criminally natural{cap_sfx}.",
+    "Stepping on the gas via {move_ref}{eval_sfx}{gambit_sfx}.",
+    "Cutting off your counterplay right at {move_ref}{plan_sfx}.",
+    "One crisp swing: {move_ref}{cap_sfx}{eval_sfx}.",
+    "Adding more spice with {move_ref}{gambit_sfx}—hope chess stops here.",
+    "Watch the diagonals tighten after {move_ref}{plan_sfx}.",
+    "Already committed to {move_ref}{cap_sfx}; let's test your defense.",
+    "Every piece wakes up after {move_ref}{eval_sfx}.",
+    "Pushing the clock and the board with {move_ref}{gambit_sfx}.",
+    "No free turns left once {move_ref} hits the felt{eval_sfx}.",
+    "Turning the screws gently on {move_ref}{plan_sfx}.",
+    "Classic VTuber greed: {move_ref}{cap_sfx} and zero regrets.",
+    "Check the eval bar wobble after {move_ref}{eval_sfx}.",
+    "Claiming the juicy squares with {move_ref}{gambit_sfx}.",
+    "Let's see how you dodge {move_ref}{cap_sfx}{plan_sfx}.",
+    "Crisp, ruthless, locked in: {move_ref}{eval_sfx}.",
+    "Shiro likes the tension after {move_ref}{gambit_sfx}.",
+    "Small detail, big bite—{move_ref} stays on target{eval_sfx}.",
+]
+
+_DYNAMIC_TEMPLATES_VI: list[str] = [
+    "Em chốt {move_ref} nha{eval_sfx}{gambit_sfx}—thế này bắt đầu căng rồi đó.",
+    "Đặt {move_ref} xuống bàn{cap_sfx}{plan_sfx}, anh xoay xở thử coi.",
+    "Giữ nhịp bằng {move_ref}{eval_sfx}, đừng để Vua hở thêm đó nha.",
+    "Nước {move_ref} nhìn hiền vậy thôi chứ siết thế gắt lắm{gambit_sfx}.",
+    "Không nói suông đâu: {move_ref}{cap_sfx} giữ nguyên sức ép luôn.",
+    "Thả nhẹ {move_ref} vào điểm nóng{plan_sfx}, anh nhớ soi kỹ nhé.",
+    "Thế cờ tự dưng chật lại sau {move_ref}{eval_sfx}.",
+    "Bắt trúng góc sáng với {move_ref}{cap_sfx}, em giữ đà công tiếp.",
+    "Mình thích vị này ghê—{move_ref}{gambit_sfx}{plan_sfx}.",
+    "Lặng lẽ gài {move_ref} vô trận{eval_sfx}, chớp mắt là trễ đó.",
+    "Cảm giác tay cực thuận trên {move_ref}{cap_sfx} luôn.",
+    "Đạp ga thêm chút bằng {move_ref}{eval_sfx}{gambit_sfx}.",
+    "Chặn đường phản công ngay từ {move_ref}{plan_sfx}.",
+    "Một nhịp gọn gàng: {move_ref}{cap_sfx}{eval_sfx}.",
+    "Chêm thêm gia vị {gambit_ref} bằng {move_ref}, hết cửa cầu may nha.",
+    "Các đường chéo siết dần sau {move_ref}{plan_sfx}.",
+    "Em khóa cứng {move_ref}{cap_sfx} rồi, thử xem anh đỡ sao.",
+    "Cả dàn quân tỉnh ngủ ngay khi {move_ref} chạm bàn{eval_sfx}.",
+    "Ép cả đồng hồ lẫn thế cờ với {move_ref}{gambit_sfx}.",
+    "Hết lượt nghỉ rồi kể từ {move_ref}{eval_sfx}.",
+    "Vặn chặt thế trận thêm một nấc ở {move_ref}{plan_sfx}.",
+    "Đúng kiểu tham công của Shiro: {move_ref}{cap_sfx} mà chẳng rén.",
+    "Thanh đánh giá vừa rung nhẹ sau {move_ref}{eval_sfx} kìa.",
+    "Chiếm trọn ô ngon bằng {move_ref}{gambit_sfx}.",
+    "Để xem anh né {move_ref}{cap_sfx}{plan_sfx} kiểu gì đây.",
+    "Gọn tay, sắc lẹm, chốt luôn {move_ref}{eval_sfx}.",
+]
+
+_GLOBAL_DYN_BAG_EN = ShuffleBag(_DYNAMIC_TEMPLATES_EN)
+_GLOBAL_DYN_BAG_VI = ShuffleBag(_DYNAMIC_TEMPLATES_VI)
+_DYN_BAG_LOCK = threading.Lock()
+
+
+def _parse_fact_tokens(board_fact: str) -> dict[str, str]:
+    """Trich piece/square/capture/check/tactic tu chuoi Caïssa-Lite."""
+    out = {"move_ref": "", "captured": "", "tactic": "", "is_check": ""}
+    raw = str(board_fact or "").strip()
+    if not raw:
+        return out
+    parts = [p.strip() for p in raw.split("|")]
+    if parts:
+        head = parts[0]
+        if "→" in head:
+            piece, sq = head.split("→", 1)
+            out["move_ref"] = f"{piece.strip()} to {sq.strip()}" if not contains_vietnamese_text(piece) else f"{piece.strip()} lên {sq.strip()}"
+        else:
+            out["move_ref"] = head
+    for seg in parts[1:]:
+        low = seg.lower()
+        if low.startswith("cap:") or low.startswith("ăn:"):
+            val = seg.split(":", 1)[1].strip()
+            if val.lower() not in ("none", "không", ""):
+                out["captured"] = val
+        elif low.startswith("check:") or low.startswith("chiếu:"):
+            val = seg.split(":", 1)[1].strip()
+            if val.lower() not in ("none", "không", ""):
+                out["is_check"] = val
+        elif low.startswith("tactic:") or low.startswith("chiến thuật:"):
+            val = seg.split(":", 1)[1].strip()
+            if val.lower() not in ("none", "không", ""):
+                out["tactic"] = val
+    return out
+
+
+def _format_dynamic_offline_line(
+    *,
+    is_en: bool,
+    board_fact: str = "",
+    if_line: str = "",
+    gambit_name: str = "",
+    eval_text: str = "",
+    eval_swing: float = 0.0,
+    move_desc: str = "",
+    facet_u: str = "TRICKSTER",
+    rng: Optional[random.Random] = None,
+) -> str:
+    parsed = _parse_fact_tokens(board_fact)
+    move_ref = parsed["move_ref"] or (move_desc.strip()[:34] if move_desc else "")
+    if not move_ref:
+        move_ref = "this move" if is_en else "nước này"
+    cap_txt = parsed["captured"]
+    tac_txt = parsed["tactic"]
+    g_name = str(gambit_name or "").strip()[:28]
+    ev_clean = str(eval_text or "").strip()[:12]
+    plan_clean = str(if_line or "").strip()
+    if "If-Plan:" in plan_clean:
+        plan_clean = plan_clean.split("If-Plan:", 1)[1].strip()
+    plan_clean = plan_clean.rstrip(".")[:48]
+
+    if is_en:
+        cap_sfx = f" snagging the {cap_txt}" if cap_txt else (f" with a {tac_txt}" if tac_txt else "")
+        gambit_ref = g_name or "tactical"
+        gambit_sfx = f" in this {g_name}" if g_name else ""
+        if ev_clean:
+            eval_sfx = f" ({ev_clean})"
+        elif abs(eval_swing) >= 0.9:
+            eval_sfx = f" (swing {eval_swing:+.1f})"
+        else:
+            eval_sfx = ""
+        plan_sfx = f" — next eye: {plan_clean}" if plan_clean and not contains_vietnamese_text(plan_clean) else ""
+        if rng is not None:
+            tpl = _DYNAMIC_TEMPLATES_EN[int(rng.random() * len(_DYNAMIC_TEMPLATES_EN)) % len(_DYNAMIC_TEMPLATES_EN)]
+        else:
+            with _DYN_BAG_LOCK:
+                tpl = _GLOBAL_DYN_BAG_EN.draw()
+        line = tpl.format(
+            move_ref=move_ref,
+            cap_sfx=cap_sfx,
+            gambit_ref=gambit_ref,
+            gambit_sfx=gambit_sfx,
+            eval_sfx=eval_sfx,
+            plan_sfx=plan_sfx,
+        )
+        if cap_sfx and "{cap_sfx}" not in tpl:
+            line = f"{line.rstrip('.')} — {cap_sfx.strip()}."
+        if eval_sfx and "{eval_sfx}" not in tpl:
+            line = f"{line.rstrip('.')}{eval_sfx}."
+        if facet_u == "YANDERE_BERSERK" and not parsed["captured"] and not parsed["is_check"]:
+            line = f"{line} No escape."
+        elif facet_u == "SLEEPY_DEREDERE":
+            line = f"{line} Keeping it cozy."
+        return re.sub(r"\s{2,}", " ", line).strip()
+
+    cap_sfx = f" ăn gọn {cap_txt}" if cap_txt else (f" gài {tac_txt}" if tac_txt else "")
+    gambit_ref = g_name or "Gambit"
+    gambit_sfx = f" ({g_name})" if g_name else ""
+    if ev_clean:
+        eval_sfx = f" ({ev_clean})"
+    elif abs(eval_swing) >= 0.9:
+        eval_sfx = f" (lật {eval_swing:+.1f})"
+    else:
+        eval_sfx = ""
+    plan_sfx = f" — canh tiếp {plan_clean}" if plan_clean else ""
+    if rng is not None:
+        tpl = _DYNAMIC_TEMPLATES_VI[int(rng.random() * len(_DYNAMIC_TEMPLATES_VI)) % len(_DYNAMIC_TEMPLATES_VI)]
+    else:
+        with _DYN_BAG_LOCK:
+            tpl = _GLOBAL_DYN_BAG_VI.draw()
+    line = tpl.format(
+        move_ref=move_ref,
+        cap_sfx=cap_sfx,
+        gambit_ref=gambit_ref,
+        gambit_sfx=gambit_sfx,
+        eval_sfx=eval_sfx,
+        plan_sfx=plan_sfx,
+    )
+    if cap_sfx and "{cap_sfx}" not in tpl:
+        line = f"{line.rstrip('.')} — {cap_sfx.strip()}."
+    if eval_sfx and "{eval_sfx}" not in tpl:
+        line = f"{line.rstrip('.')}{eval_sfx}."
+    return re.sub(r"\s{2,}", " ", line).strip()
+
+
 def build_offline_shiro_reply(
     *,
     user_message: str = "",
@@ -713,17 +1095,25 @@ def build_offline_shiro_reply(
     memory_motif_label: str = "",
     milestone_tag: str = "",
     neural_tag: str = "",
+    board_fact: str = "",
+    if_line: str = "",
+    gambit_name: str = "",
+    eval_text: str = "",
+    eval_swing: float = 0.0,
+    move_desc: str = "",
     facet: str = "TRICKSTER",
     plan_status: str = "NONE",
+    bond_memory_line: str = "",
     chat_language: str = DEFAULT_CHAT_LANGUAGE,
     rng: Optional[random.Random] = None,
 ) -> str:
-    """Offline persona reply bank supporting both default EN VTuber voice and VI backup."""
+    """Offline persona reply bank voi Dynamic Context Templates + ShuffleBag >=25 luot khong lap."""
     r = rng.random() if rng is not None else random.random()
     is_en = normalize_chat_language(chat_language) == "en"
     msg = str(user_message or "").lower()
     facet_u = str(facet or "TRICKSTER").strip().upper()
     plan_u = str(plan_status or "NONE").strip().upper()
+    has_dyn_ctx = bool(board_fact or if_line or gambit_name or eval_text or abs(eval_swing) >= 0.9 or move_desc)
 
     def _finish_en(text: str) -> str:
         if _shiro_fp is not None:
@@ -737,7 +1127,7 @@ def build_offline_shiro_reply(
         return _finish_en(arr[int(r * len(arr)) % len(arr)])
 
     if not is_en:
-        # Vietnamese backup bank (kept intact)
+        # Vietnamese backup bank + dynamic templates
         if msg:
             if any(k in msg for k in ("khen", "giỏi", "gioi", "ngoan", "đáng yêu", "dang yeu", "xinh", "thương", "thuong")):
                 return "Ư~ anh khen làm em ngại quá đi ♡ ...nhưng em vẫn không nhường Vua cho anh đâu hihi~"
@@ -749,6 +1139,11 @@ def build_offline_shiro_reply(
                 return "Đừng mơ xin hòa nha anh ơi~ đang vào mạch công Vua cực mượt luôn ♡"
             return "Ừm em nghe hết rồi nè~ cứ xem em xử lý nước này cho gọn tay nha ☆"
         if event_flag == "SWEET_TRAP" or event_key == "sweet_trap":
+            if has_dyn_ctx:
+                return _format_dynamic_offline_line(
+                    is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
+                    eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+                )
             return "Hihi bắt thóp được anh rồi nha~ nước đó trông tự nhiên thật mà dính đúng bẫy ngọt của em luôn ☆"
         if event_key == "queen_trade_hate":
             return "Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ"
@@ -759,21 +1154,31 @@ def build_offline_shiro_reply(
         if memory_tier == "FADING_MEMORY":
             return f"Ủa thế này quen quen mà quên mất nhánh sau rồi {HESITATE_MARKER} để em dò lại xíu nha ㅠㅠ"
         if is_gambit_sac or event_key == "gambit_offer":
+            if has_dyn_ctx:
+                return _format_dynamic_offline_line(
+                    is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name or "Gambit",
+                    eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+                )
             return "Nhìn thấy đường mở cột rồi~ em tặng anh thêm quân này luôn cho máu ♡"
         if tilt >= 7.0 or event_key == "yandere_tilt":
             return "Hứ, nay em không hiền nữa đâu... Vua anh tới số rồi đó~ 🔪"
         if event_key == "refractory_tired" or fatigue >= 7.0:
             return "Phù... em hơi mỏi não chút rồi, chờ em lấy lại nhịp nhé ㅠㅠ"
-        return "Hmm~ thấy nước này hợp phom nhất, em chốt luôn nhé ♡" if is_move_context else "Em đang ngọt ngào rình mồi nè~ ☆"
+        if is_move_context or has_dyn_ctx:
+            return _format_dynamic_offline_line(
+                is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
+                eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+            )
+        return "Em đang ngọt ngào rình mồi nè~ ☆"
 
-    # English VTuber default bank (facet-aware + Hikaru/Levy streamer cadence)
+    # English VTuber default bank (facet-aware + dynamic ShuffleBag templates)
     if event_key in OFFLINE_FALLBACK_EN:
         return _finish_en(_pick(event_key))
     if plan_u == "OPPORTUNITY_OVERRIDE":
         return _pick("opportunity")
     if plan_u == "DISRUPTED":
         return _pick("disrupted")
-    if plan_u == "SNAP" and is_move_context and not msg:
+    if plan_u == "SNAP" and is_move_context and not msg and not has_dyn_ctx:
         return _pick("snap")
     if msg:
         if any(k in msg for k in ("good", "cute", "smart", "nice", "proud", "love", "sweet", "headpat", "khen", "gioi", "ngoan", "xinh", "thuong")):
@@ -791,11 +1196,16 @@ def build_offline_shiro_reply(
             return _pick("gambit_offer")
         return _pick("generic")
     if event_flag == "SWEET_TRAP":
+        if has_dyn_ctx:
+            return _finish_en(_format_dynamic_offline_line(
+                is_en=True, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
+                eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+            ))
         return _pick("sweet_trap")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("exploit", "bắt bài")):
         return _finish_en("Ooh, I read your habits now~ straight into my trap again ☆")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("pout", "dỗi")):
-        return _finish_en("Hmph, you memorized that gambit already? Switching flavors~ ♡")
+        return _finish_en("You memorized that gambit already? Switching flavors~ ♡")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("muscle", "phản xạ")):
         return _finish_en("Pure reflex now~ my hand snapped that move in before blinking ☆")
     if memory_tier == "CLEAR_MEMORY":
@@ -804,6 +1214,11 @@ def build_offline_shiro_reply(
     if memory_tier == "FADING_MEMORY":
         return _finish_en(OFFLINE_FALLBACK_EN["memory_fading"][int(r * len(OFFLINE_FALLBACK_EN["memory_fading"])) % len(OFFLINE_FALLBACK_EN["memory_fading"])])
     if is_gambit_sac:
+        if has_dyn_ctx:
+            return _finish_en(_format_dynamic_offline_line(
+                is_en=True, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name or "gambit",
+                eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+            ))
         return _pick("gambit_offer")
     if neural_tag and any(k in neural_tag.lower() for k in ("refractory", "trơ")):
         return _finish_en(OFFLINE_FALLBACK_EN["refractory_tired"][0])
@@ -811,10 +1226,16 @@ def build_offline_shiro_reply(
         return _finish_en(OFFLINE_FALLBACK_EN["yandere_tilt"][0])
     if fatigue >= 7.0:
         return _finish_en(OFFLINE_FALLBACK_EN["refractory_tired"][1])
+    if is_move_context or has_dyn_ctx:
+        return _finish_en(_format_dynamic_offline_line(
+            is_en=True, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
+            eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
+        ))
+    bond_line = str(bond_memory_line or "").strip()
+    if "Rival-Dere" in bond_line and not msg and confidence >= 5.0:
+        return _finish_en("Okay, you actually earn my respect, rival~ let's make this one spicy ☆")
     if confidence >= 8.0:
         return _finish_en("Clean position. Keeping the tempo rolling.")
-    if is_move_context and _shiro_fp is not None:
-        return _shiro_fp.pick_facet_quiet_line_en(facet_u, rng=rng)
     return _pick("generic")
 
 
@@ -865,6 +1286,9 @@ class ShiroQuotaGuard:
         return max(0, self.max_per_minute - len(self._hits))
 
 
+_HIGH_SALIENCE_BADGES = frozenset({"!!", "!", "?", "??", "✖"})
+
+
 def should_invoke_shiro_llm(
     *,
     ai_chat_enabled: bool,
@@ -874,16 +1298,26 @@ def should_invoke_shiro_llm(
     is_recapture_or_premove: bool = False,
     is_user_chat: bool = False,
     is_peak_event: bool = False,
+    move_badge: str = "",
+    is_gambit_sac: bool = False,
+    is_big_capture: bool = False,
+    gives_check: bool = False,
+    eval_swing: float = 0.0,
+    facet_switched: bool = False,
+    yandere_spike: bool = False,
+    quiet_moves_since_last_talk: int = 0,
+    quiet_move_interval: int = QUIET_MOVE_TALK_INTERVAL,
     quota_guard: Optional[ShiroQuotaGuard] = None,
     rng: Optional[random.Random] = None,
-    auto_speak_prob: float = AUTO_SPEAK_PROB,
+    auto_speak_prob: Optional[float] = None,
 ) -> tuple[bool, str]:
     """
-    Quyet dinh co goi Qwen4-35B-A3B hay Smart Bypass ve Offline v4.1:
+    High-Salience gating cho Qwen4-35B-A3B:
       - Tat toggle / khong key / dong ho < 15s / recapture < 0.4s -> BYPASS
-      - Nguoi choi chu dong nhan tin hoac bam nut -> UU TIEN 100%
-      - Su kien cao trao (Gambit, san Vua, bay cu, blunder) -> goi thuong xuyen
-      - Nuoc chuyen tiep yen tinh -> ~40% de giu nhip tu nhien & tiet kiem quota
+      - User chat -> UU TIEN 100%
+      - Chi goi Cloud tai diem nhan: !! / ! / ? / ??, thi quan/gambit, an quan lon,
+        gives_check, |eval_swing| >= 0.9, doi Mat na (Facet switch / Yandere spike),
+        hoac dinh ky moi 4-5 nuoc yen ang.
     """
     if not ai_chat_enabled:
         return False, "ai_chat_off"
@@ -901,9 +1335,25 @@ def should_invoke_shiro_llm(
         return False, "fast_recapture_bypass"
     if is_peak_event:
         return True, "peak_event"
-    r = (rng.random() if rng is not None else random.random())
-    if r <= max(0.0, min(1.0, float(auto_speak_prob))):
-        return True, "autonomous_talk"
+    if str(move_badge or "").strip() in _HIGH_SALIENCE_BADGES:
+        return True, "salience_badge"
+    if is_gambit_sac:
+        return True, "salience_gambit_sac"
+    if is_big_capture:
+        return True, "salience_big_capture"
+    if gives_check:
+        return True, "salience_check"
+    if abs(float(eval_swing or 0.0)) >= HIGH_SALIENCE_EVAL_SWING:
+        return True, "salience_eval_swing"
+    if facet_switched or yandere_spike:
+        return True, "salience_facet_shift"
+    interval = max(4, int(quiet_move_interval or QUIET_MOVE_TALK_INTERVAL))
+    if int(quiet_moves_since_last_talk or 0) >= interval:
+        return True, "periodic_quiet_talk"
+    if auto_speak_prob is not None:
+        r = (rng.random() if rng is not None else random.random())
+        if r <= max(0.0, min(1.0, float(auto_speak_prob))):
+            return True, "autonomous_talk"
     return False, "calm_move_throttled"
 
 
@@ -945,16 +1395,18 @@ def build_shiro_payload(
     if_line: str = "",
     plan_status: str = "NONE",
     player_trigger_tag: str = "",
+    bond_memory_line: str = "",
     recent_history: Optional[list[dict]] = None,
     chat_language: str = DEFAULT_CHAT_LANGUAGE,
     stream: bool = True,
     max_tokens: int = MAX_TOKENS,
     temperature: float = TEMPERATURE,
-    frequency_penalty: float = 0.55,
-    presence_penalty: float = 0.35,
+    top_p: float = TOP_P,
+    frequency_penalty: float = FREQUENCY_PENALTY,
+    presence_penalty: float = PRESENCE_PENALTY,
     style_angle: str = "",
 ) -> dict:
-    """Tao payload chuan NVIDIA NIM qwen/qwen4-35b-a3b (BAT BUOC tat reasoning/thinking, KHONG JSON)."""
+    """Tao payload chuan NVIDIA NIM qwen/qwen4-35b-a3b (chat_template_kwargs.enable_thinking=False, KHONG JSON)."""
     is_en = normalize_chat_language(chat_language) == "en"
     trig_clean = str(player_trigger_tag or "").strip()[:20]
     if is_en:
@@ -1003,17 +1455,17 @@ def build_shiro_payload(
             angle = str(style_angle).strip()
             if not contains_vietnamese_text(angle):
                 parts.append(f"V:{angle[:40]}")
-        openings = [
-            o for o in extract_recent_openings(recent_history, max_items=4)
-            if not contains_vietnamese_text(o)
-        ][:2]
-        if openings:
-            banned = "|".join(f'"{o}"' for o in openings)
-            parts.append(f"NoRepeat:{banned}")
+        if bond_memory_line and str(bond_memory_line).strip():
+            parts.append(str(bond_memory_line).strip()[:115])
+        recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=42, skip_vietnamese=True)
+        if recent_lines:
+            joined = "|".join(f'"{ln}"' for ln in recent_lines)
+            parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{joined}")
         sys_prompt = SHIRO_SYSTEM_PROMPT_EN
     else:
+        facet_u = str(facet or "TRICKSTER").strip().upper()
         parts = [
-            f"Tâm trạng hiện tại: {mood_label} (cay cú {float(tilt):.1f}/10, tự tin {float(confidence):.1f}/10, mệt {float(fatigue):.1f}/10)."
+            f"Mặt nạ: {facet_u}. Tâm trạng hiện tại: {mood_label} (cay cú {float(tilt):.1f}/10, tự tin {float(confidence):.1f}/10, mệt {float(fatigue):.1f}/10)."
         ]
         if eval_text:
             parts.append(f"Thế cờ: {eval_text}.")
@@ -1046,16 +1498,24 @@ def build_shiro_payload(
             parts.append(f"Sự kiện: {event_desc}.")
         if board_fact:
             parts.append(
-                f"[SỰ THẬT BÀN CỜ]: {board_fact}. (CHỈ bình luận theo sự thật này, tuyệt đối không bịa chiếu/ăn quân/ghim/bắt đôi)."
+                f"[SỰ THẬT BÀN CỜ]: {board_fact}. (CHỈ bình luận theo sự thật này, nhắc >=1 chi tiết cụ thể)."
             )
+        if if_line:
+            parts.append(f"[IF-PLAN]: {str(if_line).strip()[:96]}")
         if decided_move_desc:
             parts.append(f"Nước em đã chốt cứng sắp đi: {decided_move_desc} (không đổi nước, không đọc mã tọa độ robot).")
         u_msg = str(user_message or "").strip()[:240]
         if u_msg:
             parts.append(f"Anh vừa nhắn: \"{u_msg}\"")
+        if bond_memory_line and str(bond_memory_line).strip():
+            parts.append(str(bond_memory_line).strip()[:115])
         angle = str(style_angle or "").strip() or pick_next_dialogue_angle()
         parts.append(f"Nhịp:{angle[:48]}")
-        openings = extract_recent_openings(recent_history, max_items=2)
+        recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=44, skip_vietnamese=False)
+        if recent_lines:
+            joined = "|".join(f'"{ln}"' for ln in recent_lines)
+            parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]: {joined}")
+        openings = extract_recent_openings(recent_history, max_items=3)
         if openings:
             banned = "|".join(f'"{o}"' for o in openings)
             parts.append(f"Tránh mở đầu:{banned}.")
@@ -1077,17 +1537,35 @@ def build_shiro_payload(
             messages.append({"role": r, "content": c})
     messages.append({"role": "user", "content": " ".join(parts)})
 
-    return {
+    payload = {
         "model": SHIRO_MODEL,
         "messages": messages,
-        "max_tokens": int(max(30, min(120, max_tokens))),
+        "max_tokens": int(max(60, min(80, max_tokens))),
         "temperature": float(temperature),
+        "top_p": float(max(0.1, min(1.0, top_p))),
         "frequency_penalty": float(max(0.0, min(1.5, frequency_penalty))),
         "presence_penalty": float(max(0.0, min(1.5, presence_penalty))),
         "stream": bool(stream),
         "reasoning_effort": "none",
         "chat_template_kwargs": {"enable_thinking": False},
     }
+
+    # Strictly keep English single-turn payloads with [BOND]/[MEMORY] under SINGLE_TURN_TOKEN_CEILING (220)
+    ceiling = int(getattr(_shiro_fp, "SINGLE_TURN_TOKEN_CEILING", 220)) if _shiro_fp is not None else 220
+    if is_en and bond_memory_line and estimate_payload_tokens(payload) >= ceiling:
+        # 1) Drop oldest history messages first
+        while len(payload["messages"]) > 2 and estimate_payload_tokens(payload) >= ceiling:
+            payload["messages"].pop(1)
+        # 2) Drop RECENT_LINES block if still over budget
+        if estimate_payload_tokens(payload) >= ceiling:
+            u_txt = payload["messages"][-1]["content"]
+            u_txt = re.sub(r"\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$", "", u_txt).strip()
+            payload["messages"][-1]["content"] = u_txt
+        # 3) Hard-trim user content only as final guardrail
+        if estimate_payload_tokens(payload) >= ceiling:
+            max_u = max(60, (ceiling - 1) * 3 - len(sys_prompt) - 30)
+            payload["messages"][-1]["content"] = payload["messages"][-1]["content"][:max_u].strip()
+    return payload
 
 
 def parse_sse_delta_line(raw_line: str) -> tuple[Optional[str], bool]:
@@ -1134,6 +1612,43 @@ def estimate_payload_tokens(payload: dict) -> int:
     return max(1, (total_chars + 2) // 3)
 
 
+class HttpNimError(OSError):
+    """HTTP error tu NVIDIA NIM kem status va trich doan body an toan (khong lo API key)."""
+
+    def __init__(self, status: int, body_snippet: str = ""):
+        self.status = int(status)
+        self.body_snippet = str(body_snippet or "")[:240]
+        super().__init__(f"HTTP_{self.status}")
+
+
+def _sanitize_error_snippet(raw: str, api_key: str = "") -> str:
+    txt = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if api_key:
+        txt = txt.replace(api_key, "[REDACTED]")
+    txt = re.sub(r"nvapi-[A-Za-z0-9_\-]+", "[REDACTED]", txt)
+    txt = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", txt, flags=re.IGNORECASE)
+    return txt[:180]
+
+
+def _should_drop_reasoning_effort(status: int, body_snippet: str) -> bool:
+    if status not in (400, 422):
+        return False
+    low = str(body_snippet or "").lower()
+    if not low:
+        return False
+    return any(
+        k in low
+        for k in (
+            "reasoning_effort",
+            "extra inputs are not permitted",
+            "unknown field",
+            "unexpected keyword",
+            "unrecognized",
+            "not supported",
+        )
+    )
+
+
 class _NimKeepAliveClient:
     """Thread-safe HTTP/1.1 Keep-Alive connection pool cho NVIDIA NIM (giam do tre TLS handshake)."""
 
@@ -1172,45 +1687,94 @@ class _NimKeepAliveClient:
                     pass
                 self._conn = None
 
-    def post_sse_lines(self, headers: dict, body_bytes: bytes, timeout_sec: float) -> tuple[list[bytes], bool]:
-        """Gui POST voi Connection: keep-alive; tu mo lai socket neu ket noi cu bi ngat."""
+    def post_sse_lines(
+        self,
+        headers: dict,
+        body_bytes: bytes,
+        timeout_sec: float,
+        ttft_timeout_sec: Optional[float] = None,
+    ) -> tuple[list[bytes], bool]:
+        """Gui POST voi Connection: keep-alive; bat HTTP 202/4xx/5xx va TTFT timeout."""
         req_headers = dict(headers)
         req_headers["Host"] = self.host
         req_headers["Connection"] = "keep-alive"
         req_headers["Content-Length"] = str(len(body_bytes))
         reused = False
+        first_byte_budget = (
+            max(0.25, min(float(timeout_sec), float(ttft_timeout_sec)))
+            if ttft_timeout_sec is not None
+            else float(timeout_sec)
+        )
         with self._lock:
             for retry_stale in range(2):
                 if self._conn is None:
-                    self._conn = self._new_conn(timeout_sec)
+                    self._conn = self._new_conn(first_byte_budget)
                     reused = False
                 else:
                     reused = True
                     sock = getattr(self._conn, "sock", None)
                     if sock is not None and hasattr(sock, "settimeout"):
                         try:
-                            sock.settimeout(timeout_sec)
+                            sock.settimeout(first_byte_budget)
                         except Exception:
                             pass
                     elif hasattr(self._conn, "timeout"):
                         try:
-                            self._conn.timeout = timeout_sec
+                            self._conn.timeout = first_byte_budget
                         except Exception:
                             pass
                 try:
+                    req_t0 = time.monotonic()
                     self.requests_sent += 1
                     self._conn.request("POST", self.path, body=body_bytes, headers=req_headers)
                     resp = self._conn.getresponse()
                     status = int(getattr(resp, "status", 200))
-                    if status >= 400:
+                    if status == 202 or status >= 400:
+                        snippet = ""
                         try:
-                            resp.read()
+                            err_b = resp.read()
+                            if isinstance(err_b, (bytes, bytearray)):
+                                snippet = err_b.decode("utf-8", errors="ignore")
+                            else:
+                                snippet = str(err_b or "")
+                        except Exception:
+                            snippet = ""
+                        try:
+                            self._conn.close()
                         except Exception:
                             pass
-                        raise OSError(f"HTTP_{status}")
+                        self._conn = None
+                        raise HttpNimError(status, snippet)
                     lines: list[bytes] = []
+                    got_first_data = False
                     for raw_b in resp:
+                        if not got_first_data:
+                            raw_s = raw_b.decode("utf-8", errors="ignore") if isinstance(raw_b, (bytes, bytearray)) else str(raw_b or "")
+                            if ttft_timeout_sec is not None and (time.monotonic() - req_t0) > float(ttft_timeout_sec):
+                                try:
+                                    self._conn.close()
+                                except Exception:
+                                    pass
+                                self._conn = None
+                                raise TimeoutError(f"ttft_timeout>{float(ttft_timeout_sec):.1f}s")
+                            delta_chk, done_chk = parse_sse_delta_line(raw_s)
+                            if delta_chk or done_chk:
+                                got_first_data = True
+                                rem = max(0.4, float(timeout_sec) - (time.monotonic() - req_t0))
+                                sock = getattr(self._conn, "sock", None)
+                                if sock is not None and hasattr(sock, "settimeout"):
+                                    try:
+                                        sock.settimeout(rem)
+                                    except Exception:
+                                        pass
                         lines.append(raw_b)
+                    if not got_first_data and ttft_timeout_sec is not None and (time.monotonic() - req_t0) > float(ttft_timeout_sec):
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
+                        self._conn = None
+                        raise TimeoutError(f"ttft_timeout>{float(ttft_timeout_sec):.1f}s")
                     will_close = bool(getattr(resp, "will_close", False))
                     if will_close:
                         try:
@@ -1228,6 +1792,8 @@ class _NimKeepAliveClient:
                     if retry_stale == 0 and reused:
                         continue
                     raise
+                except HttpNimError:
+                    raise
                 except Exception:
                     try:
                         self._conn.close()
@@ -1239,6 +1805,13 @@ class _NimKeepAliveClient:
 
 
 _DEFAULT_NIM_CLIENT = _NimKeepAliveClient()
+_DEFAULT_CIRCUIT_BREAKER = NimModelCircuitBreaker()
+
+
+def get_nim_status_snapshot(config: Optional[dict] = None) -> dict:
+    """Trang thai model NIM active + danh sach model dang cooldown cho log/diagnostics."""
+    models = resolve_nim_models(config)
+    return _DEFAULT_CIRCUIT_BREAKER.snapshot(models)
 
 
 def stream_shiro_thought(
@@ -1247,126 +1820,650 @@ def stream_shiro_thought(
     payload: dict,
     on_delta: Optional[Callable[[str, str], None]] = None,
     timeout_sec: float = HARD_TIMEOUT_SEC,
+    ttft_timeout_sec: float = TTFT_TIMEOUT_SEC,
     abort_check: Optional[Callable[[], bool]] = None,
     offline_fallback_text: str = "",
     retries: int = 0,
     keep_alive_client: Optional[_NimKeepAliveClient] = None,
+    models: Optional[list[str]] = None,
+    circuit_breaker: Optional[NimModelCircuitBreaker] = None,
+    config: Optional[dict] = None,
     facet: str = "TRICKSTER",
+    log_fn: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """
-    Stream SSE truc tiep tu NVIDIA NIM voi HTTP Keep-Alive & Hard Deadline `timeout_sec` (mac dinh 3.5s, toi da 12s).
-    Co tuy chon `retries` cho chat truc tiep cua nguoi dung; neu thieu key / loi mang / qua han
-    -> huy cho ngay & tra ve offline_fallback_text.
+    Stream SSE truc tiep tu NVIDIA NIM voi Multi-Model Auto-Failover & Circuit-Breaker:
+    - Thu lan luot cac model trong DEFAULT_NIM_MODELS (hoac override NVIDIA_NIM_MODEL / shiro_nim_model).
+    - Dat dung chuan vLLM: chat_template_kwargs={"enable_thinking": False}, reasoning_effort="none".
+    - Neu model nao bao 400/422 vi truong la `reasoning_effort`, tu bo truong do va retry model do 1 lan sach.
+    - Neu model gap HTTP 202/429/500/502/503/504, loi mang, empty stream, hoac TTFT > 2.2s ->
+      danh dau cooldown 3 phut va lap tuc failover sang model ke tiep. Chi ve Offline khi ca 3 model deu loi.
     """
     t0 = time.monotonic()
     hard_limit = max(0.6, min(MAX_ALLOWED_TIMEOUT_SEC, float(timeout_sec)))
+    ttft_limit = max(0.25, min(6.0, float(ttft_timeout_sec)))
     key = str(api_key or "").strip()
+    breaker = circuit_breaker if circuit_breaker is not None else _DEFAULT_CIRCUIT_BREAKER
+    model_list = [str(m).strip() for m in models if str(m).strip()] if models else resolve_nim_models(config)
+    if not model_list:
+        model_list = list(DEFAULT_NIM_MODELS)
+
+    def _warn(msg: str) -> None:
+        safe_msg = f"[SHIRO-NIM] {_sanitize_error_snippet(msg, key)}"
+        _NIM_LOGGER.warning(safe_msg)
+        if log_fn is not None:
+            try:
+                log_fn(safe_msg)
+            except Exception:
+                pass
+
+    fb_clean_early, fb_hes_early = extract_hesitate_marker(strip_thinking_blocks(offline_fallback_text))
+    if _shiro_fp is not None:
+        fb_clean_early = _shiro_fp.sanitize_facet_text(fb_clean_early, facet)
+
     if not key:
         return {
-            "text": offline_fallback_text,
+            "text": fb_clean_early,
             "used_llm": False,
+            "has_hesitate": fb_hes_early,
             "fallback_reason": "missing_api_key",
+            "model": model_list[0],
+            "active_model": breaker.get_active_model(model_list),
+            "attempted_models": [],
             "elapsed_sec": round(time.monotonic() - t0, 3),
         }
 
-    # Dam bao bat buoc tat thinking ngay ca khi caller truyen payload thu cong
-    safe_payload = dict(payload)
-    safe_payload["model"] = SHIRO_MODEL
-    safe_payload["stream"] = True
-    safe_payload["reasoning_effort"] = "none"
-    safe_payload["chat_template_kwargs"] = {"enable_thinking": False}
-    safe_payload["max_tokens"] = min(120, int(safe_payload.get("max_tokens", MAX_TOKENS) or MAX_TOKENS))
+    candidates = breaker.get_candidate_models(model_list)
+    if not candidates:
+        _warn("Tat ca model Cloud dang trong cooldown 3 phut -> dung Dynamic Offline Fallback")
+        return {
+            "text": fb_clean_early,
+            "used_llm": False,
+            "has_hesitate": fb_hes_early,
+            "fallback_reason": "all_models_cooldown",
+            "model": model_list[0],
+            "active_model": breaker.get_active_model(model_list),
+            "attempted_models": [],
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+        }
 
-    body_bytes = json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
+    # Chuan hoa payload nen: KHONG dat enable_thinking o top-level, giu chat_template_kwargs + reasoning_effort
+    base_payload = dict(payload)
+    base_payload.pop("enable_thinking", None)
+    base_payload["stream"] = True
+    base_payload["chat_template_kwargs"] = {"enable_thinking": False}
+    base_payload.setdefault("reasoning_effort", "none")
+    base_payload["max_tokens"] = max(60, min(80, int(base_payload.get("max_tokens", MAX_TOKENS) or MAX_TOKENS)))
+    base_payload.setdefault("temperature", TEMPERATURE)
+    base_payload.setdefault("top_p", TOP_P)
+
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
     }
     client = keep_alive_client or _DEFAULT_NIM_CLIENT
-    max_attempts = 1 + max(0, min(2, int(retries)))
-    acc_parts: list[str] = []
-    reason = ""
-    reused_conn = False
+    extra_retries = max(0, min(2, int(retries)))
+    attempted_models: list[str] = []
+    last_reason = ""
+    last_model_tried = candidates[0]
 
-    for attempt in range(max_attempts):
+    for idx, candidate_model in enumerate(candidates):
         if abort_check is not None and abort_check():
-            reason = "aborted"
+            last_reason = "aborted"
             break
         remaining_budget = hard_limit - (time.monotonic() - t0)
-        if remaining_budget <= 0.4:
-            if not reason:
-                reason = "timeout_deadline"
+        if idx > 0 and remaining_budget <= 0.35:
+            last_reason = last_reason or "timeout_deadline"
+            _warn(f"Het ngan sach thoi gian ({round(time.monotonic() - t0, 2)}s/{hard_limit:.1f}s) truoc khi thu {candidate_model}")
             break
-        acc_parts = []
-        reason = ""
-        try:
-            sock_timeout = max(0.6, min(remaining_budget, 6.0 if max_attempts > 1 else remaining_budget))
-            raw_lines, reused_conn = client.post_sse_lines(headers, body_bytes, sock_timeout)
-            for raw_b in raw_lines:
-                if abort_check is not None and abort_check():
-                    reason = "aborted"
-                    break
-                if (time.monotonic() - t0) >= hard_limit:
-                    reason = "timeout_deadline"
-                    break
+        if idx == 0 and remaining_budget <= 0.35:
+            last_reason = "timeout_deadline"
+            break
+
+        last_model_tried = candidate_model
+        attempted_models.append(candidate_model)
+        safe_payload = dict(base_payload)
+        safe_payload["model"] = candidate_model
+        max_attempts = 1 + (extra_retries if len(candidates) == 1 else 0)
+        dropped_reasoning_effort = False
+        acc_parts: list[str] = []
+        last_emitted_clean = ""
+        model_reason = ""
+        should_failover = False
+
+        attempt = 0
+        while attempt < max_attempts:
+            attempt += 1
+            if abort_check is not None and abort_check():
+                model_reason = "aborted"
+                break
+            rem_now = hard_limit - (time.monotonic() - t0)
+            if rem_now <= 0.3:
+                model_reason = "timeout_deadline"
+                should_failover = True
+                _warn(f"[{candidate_model}] Timeout sau {round(time.monotonic() - t0, 2)}s (deadline {hard_limit:.1f}s)")
+                break
+            acc_parts = []
+            last_emitted_clean = ""
+            model_reason = ""
+            should_failover = False
+            body_bytes = json.dumps(safe_payload, ensure_ascii=False).encode("utf-8")
+            try:
+                per_model_ttft = max(0.25, min(ttft_limit, rem_now))
+                raw_lines, _reused = client.post_sse_lines(
+                    headers,
+                    body_bytes,
+                    rem_now,
+                    ttft_timeout_sec=per_model_ttft,
+                )
+                for raw_b in raw_lines:
+                    if abort_check is not None and abort_check():
+                        model_reason = "aborted"
+                        break
+                    if (time.monotonic() - t0) >= hard_limit:
+                        model_reason = "timeout_deadline"
+                        _warn(f"[{candidate_model}] Stream timeout sau {round(time.monotonic() - t0, 2)}s")
+                        break
+                    try:
+                        line = raw_b.decode("utf-8", errors="ignore")
+                    except Exception:
+                        continue
+                    delta, is_done = parse_sse_delta_line(line)
+                    if delta:
+                        acc_parts.append(delta)
+                        stripped = strip_thinking_blocks("".join(acc_parts), hide_partial_tag=True)
+                        clean_so_far, _ = extract_hesitate_marker(stripped)
+                        if _shiro_fp is not None:
+                            clean_so_far = _shiro_fp.sanitize_facet_text(clean_so_far, facet)
+                        if on_delta is not None and clean_so_far and clean_so_far != last_emitted_clean:
+                            last_emitted_clean = clean_so_far
+                            try:
+                                on_delta(delta, clean_so_far)
+                            except Exception:
+                                pass
+                    if is_done:
+                        break
+            except HttpNimError as exc:
+                snippet = _sanitize_error_snippet(exc.body_snippet, key)
+                model_reason = f"http_{exc.status}"
+                _warn(f"[{candidate_model}] HTTP {exc.status}: {snippet or 'request rejected'}")
+                if (
+                    (not dropped_reasoning_effort)
+                    and ("reasoning_effort" in safe_payload)
+                    and _should_drop_reasoning_effort(exc.status, snippet)
+                ):
+                    dropped_reasoning_effort = True
+                    safe_payload.pop("reasoning_effort", None)
+                    _warn(f"[{candidate_model}] Bo truong reasoning_effort va thu lai sach 1 lan")
+                    if (hard_limit - (time.monotonic() - t0)) > 0.35:
+                        attempt -= 1
+                        continue
+                if exc.status in (401, 403):
+                    should_failover = False
+                else:
+                    should_failover = True
+            except (TimeoutError, OSError, http.client.HTTPException) as exc:
+                exc_msg = _sanitize_error_snippet(str(exc), key)
+                model_reason = f"ttft_timeout" if "ttft_timeout" in exc_msg.lower() else f"net_err:{type(exc).__name__}"
+                should_failover = True
+                _warn(f"[{candidate_model}] {type(exc).__name__}: {exc_msg or 'connection error'}")
+            except Exception as exc:
+                exc_msg = _sanitize_error_snippet(str(exc), key)
+                model_reason = f"err:{type(exc).__name__}"
+                should_failover = True
+                _warn(f"[{candidate_model}] {type(exc).__name__}: {exc_msg or 'unexpected error'}")
+
+            cleaned_candidate = strip_thinking_blocks("".join(acc_parts)).strip()
+            if cleaned_candidate or model_reason == "aborted":
+                break
+            if attempt < max_attempts and not should_failover and (hard_limit - (time.monotonic() - t0)) > 1.8:
+                time.sleep(0.15)
+                continue
+            break
+
+        final_stripped = strip_thinking_blocks("".join(acc_parts))
+        full_text, has_hesitate = extract_hesitate_marker(final_stripped)
+        if _shiro_fp is not None:
+            full_text = _shiro_fp.sanitize_facet_text(full_text, facet)
+
+        if full_text and not model_reason:
+            breaker.mark_success(candidate_model)
+            return {
+                "text": full_text,
+                "used_llm": True,
+                "has_hesitate": has_hesitate,
+                "fallback_reason": "",
+                "model": candidate_model,
+                "active_model": candidate_model,
+                "attempted_models": attempted_models,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        if full_text and model_reason in ("timeout_deadline", "timeout_3_5s"):
+            breaker.mark_success(candidate_model)
+            return {
+                "text": full_text,
+                "used_llm": True,
+                "has_hesitate": has_hesitate,
+                "fallback_reason": "truncated_timeout",
+                "model": candidate_model,
+                "active_model": candidate_model,
+                "attempted_models": attempted_models,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+
+        last_reason = model_reason or "empty_stream"
+        if last_reason in ("aborted", "http_401", "http_403"):
+            break
+        breaker.mark_failed(candidate_model, last_reason)
+        if idx + 1 < len(candidates):
+            _warn(f"Cooldown 3m cho {candidate_model} ({last_reason}) -> failover sang {candidates[idx + 1]}")
+        else:
+            _warn(f"Cooldown 3m cho {candidate_model} ({last_reason}) -> het model Cloud, ve Offline")
+
+    return {
+        "text": fb_clean_early,
+        "used_llm": False,
+        "has_hesitate": fb_hes_early,
+        "fallback_reason": last_reason or "empty_stream",
+        "model": last_model_tried,
+        "active_model": breaker.get_active_model(model_list),
+        "attempted_models": attempted_models,
+        "elapsed_sec": round(time.monotonic() - t0, 3),
+    }
+
+
+def normalize_llm_provider(raw: object) -> str:
+    val = str(raw or "local").strip().lower()
+    if val in ("offline", "off", "none", "nim_cloud", "cloud", "nim"):
+        return "offline"
+    return "local"
+
+
+def resolve_llm_provider(config: Optional[dict] = None) -> str:
+    env_p = str(os.environ.get("SHIRO_LLM_PROVIDER", "") or "").strip()
+    if env_p:
+        return normalize_llm_provider(env_p)
+    if isinstance(config, dict):
+        return normalize_llm_provider(config.get("llm_provider", "local"))
+    return "local"
+
+
+def resolve_local_llm_url(config: Optional[dict] = None) -> str:
+    env_u = str(os.environ.get("SHIRO_LOCAL_LLM_URL", "") or "").strip()
+    if env_u:
+        return env_u.rstrip("/")
+    if isinstance(config, dict):
+        cfg_u = str(config.get("local_llm_url", "") or "").strip()
+        if cfg_u:
+            return cfg_u.rstrip("/")
+    return LOCAL_LLM_DEFAULT_URL
+
+
+def resolve_local_llm_model(config: Optional[dict] = None) -> str:
+    env_m = str(os.environ.get("SHIRO_LOCAL_LLM_MODEL", "") or "").strip()
+    if env_m:
+        return env_m
+    if isinstance(config, dict):
+        cfg_m = str(config.get("local_llm_model", "") or "").strip()
+        if cfg_m:
+            return cfg_m
+    return DEFAULT_LOCAL_MODEL
+
+
+def _is_lm_studio_url(base_url: str) -> bool:
+    low = str(base_url or "").lower()
+    return ":1234" in low or low.endswith("/v1")
+
+
+def _pick_lightweight_local_model(available: list[str], preferred: str) -> str:
+    if not available:
+        return preferred
+    pref_low = str(preferred or "").strip().lower()
+    for m in available:
+        if m.lower() == pref_low or m.lower().startswith(pref_low):
+            return m
+    # Prefer small quantized models (3b/4b/7b/8b/e4b/mini) to keep laptops cool
+    small_hints = ("3b", "4b", "e4b", "2b", "1.5b", "1b", "mini", "7b", "8b")
+    for hint in small_hints:
+        for m in available:
+            if hint in m.lower():
+                return m
+    return available[0]
+
+
+def probe_local_llm(
+    base_url: str = LOCAL_LLM_DEFAULT_URL,
+    preferred_model: str = DEFAULT_LOCAL_MODEL,
+    timeout_sec: float = LOCAL_PROBE_TIMEOUT_SEC,
+) -> dict:
+    """
+    Fast 250ms probe for local Ollama (/api/tags) or LM Studio (/v1/models).
+    Never hangs if local daemon is off.
+    """
+    url_clean = str(base_url or LOCAL_LLM_DEFAULT_URL).strip().rstrip("/")
+    is_lm = _is_lm_studio_url(url_clean)
+    parsed = urlparse(url_clean)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    probe_path = f"{prefix}/models" if (is_lm and prefix.endswith("/v1")) else (f"{prefix}/v1/models" if is_lm else f"{prefix}/api/tags")
+    t0 = time.monotonic()
+    conn = None
+    try:
+        t_out = max(0.05, min(2.0, float(timeout_sec)))
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=t_out)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=t_out)
+        conn.request("GET", probe_path, headers={"Host": host, "Accept": "application/json"})
+        resp = conn.getresponse()
+        status = int(getattr(resp, "status", 0))
+        body_raw = resp.read().decode("utf-8", errors="ignore")
+        if status < 200 or status >= 300:
+            return {
+                "ok": False,
+                "engine": "lmstudio" if is_lm else "ollama",
+                "url": url_clean,
+                "model": "",
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "reason": f"http_{status}",
+            }
+        data = json.loads(body_raw)
+        names: list[str] = []
+        if is_lm:
+            for item in data.get("data", []) if isinstance(data, dict) else []:
+                if isinstance(item, dict) and item.get("id"):
+                    names.append(str(item["id"]))
+        else:
+            for item in data.get("models", []) if isinstance(data, dict) else []:
+                if isinstance(item, dict) and item.get("name"):
+                    names.append(str(item["name"]))
+        chosen = _pick_lightweight_local_model(names, preferred_model)
+        return {
+            "ok": bool(names),
+            "engine": "lmstudio" if is_lm else "ollama",
+            "url": url_clean,
+            "model": chosen if names else "",
+            "available_count": len(names),
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "reason": "" if names else "no_models_pulled",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "engine": "lmstudio" if is_lm else "ollama",
+            "url": url_clean,
+            "model": "",
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "reason": type(exc).__name__,
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def trim_payload_to_ceiling(payload: dict, ceiling_tokens: int) -> dict:
+    """Drop oldest history and trim user prompt cleanly so payload stays under ceiling_tokens."""
+    p = dict(payload)
+    msgs = [dict(m) for m in (payload.get("messages") or []) if isinstance(m, dict)]
+    p["messages"] = msgs
+    cap = max(64, int(ceiling_tokens))
+    while len(msgs) > 2 and estimate_payload_tokens(p) >= cap:
+        msgs.pop(1)
+    if msgs and estimate_payload_tokens(p) >= cap:
+        last = msgs[-1]
+        last["content"] = re.sub(r"\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$", "", str(last.get("content", ""))).strip()
+    if msgs and estimate_payload_tokens(p) >= cap:
+        sys_len = len(str(msgs[0].get("content", ""))) if len(msgs) > 1 else 0
+        max_u = max(60, (cap - 1) * 3 - sys_len - 30)
+        msgs[-1]["content"] = str(msgs[-1].get("content", ""))[:max_u].strip()
+    return p
+
+
+def stream_local_llm_thought(
+    *,
+    base_url: str = LOCAL_LLM_DEFAULT_URL,
+    model: str = DEFAULT_LOCAL_MODEL,
+    payload: dict,
+    on_delta: Optional[Callable[[str, str], None]] = None,
+    timeout_sec: float = HARD_TIMEOUT_SEC,
+    offline_fallback_text: str = "",
+    facet: str = "TRICKSTER",
+    abort_check: Optional[Callable[[], bool]] = None,
+) -> dict:
+    """Stream from local Ollama (/api/chat) or LM Studio (/v1/chat/completions) with cool laptop options."""
+    t0 = time.monotonic()
+    url_clean = str(base_url or LOCAL_LLM_DEFAULT_URL).strip().rstrip("/")
+    is_lm = _is_lm_studio_url(url_clean)
+    parsed = urlparse(url_clean)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    chat_path = f"{prefix}/chat/completions" if (is_lm and prefix.endswith("/v1")) else (f"{prefix}/v1/chat/completions" if is_lm else f"{prefix}/api/chat")
+
+    trimmed = trim_payload_to_ceiling(payload, LOCAL_TOKEN_CEILING)
+    fb_clean, fb_hes = extract_hesitate_marker(strip_thinking_blocks(offline_fallback_text))
+    if _shiro_fp is not None:
+        fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
+
+    max_tok = max(40, min(75, int(trimmed.get("max_tokens", MAX_TOKENS) or MAX_TOKENS)))
+    temp = float(trimmed.get("temperature", TEMPERATURE))
+    if is_lm:
+        req_obj = {
+            "model": model or DEFAULT_LOCAL_MODEL,
+            "messages": trimmed.get("messages", []),
+            "max_tokens": max_tok,
+            "temperature": temp,
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+    else:
+        req_obj = {
+            "model": model or DEFAULT_LOCAL_MODEL,
+            "messages": trimmed.get("messages", []),
+            "stream": True,
+            "think": False,
+            "keep_alive": LOCAL_LLM_KEEP_ALIVE,
+            "options": {
+                "num_ctx": LOCAL_LLM_NUM_CTX,
+                "num_predict": max_tok,
+                "temperature": temp,
+                "top_p": TOP_P,
+            },
+        }
+
+    conn = None
+    acc_parts: list[str] = []
+    last_clean = ""
+    try:
+        t_out = max(0.5, min(6.0, float(timeout_sec)))
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=t_out)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=t_out)
+        body_bytes = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+        conn.request(
+            "POST",
+            chat_path,
+            body=body_bytes,
+            headers={
+                "Host": host,
+                "Content-Type": "application/json",
+                "Accept": "application/x-ndjson, text/event-stream",
+            },
+        )
+        resp = conn.getresponse()
+        status = int(getattr(resp, "status", 0))
+        if status < 200 or status >= 300:
+            return {
+                "text": fb_clean,
+                "used_llm": False,
+                "provider": "local",
+                "has_hesitate": fb_hes,
+                "fallback_reason": f"local_http_{status}",
+                "model": model,
+                "elapsed_sec": round(time.monotonic() - t0, 3),
+            }
+        for raw_b in resp:
+            if abort_check is not None and abort_check():
+                break
+            if (time.monotonic() - t0) >= t_out:
+                break
+            line = raw_b.decode("utf-8", errors="ignore").strip() if isinstance(raw_b, (bytes, bytearray)) else str(raw_b or "").strip()
+            if not line:
+                continue
+            delta = None
+            is_done = False
+            if is_lm:
+                delta, is_done = parse_sse_delta_line(line)
+            else:
                 try:
-                    line = raw_b.decode("utf-8", errors="ignore")
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        msg = obj.get("message") or {}
+                        c = msg.get("content") if isinstance(msg, dict) else None
+                        if isinstance(c, str) and c:
+                            delta = c
+                        is_done = bool(obj.get("done"))
                 except Exception:
                     continue
-                delta, is_done = parse_sse_delta_line(line)
-                if delta:
-                    acc_parts.append(delta)
-                    clean_so_far, _ = extract_hesitate_marker("".join(acc_parts))
-                    if _shiro_fp is not None:
-                        clean_so_far = _shiro_fp.sanitize_facet_text(clean_so_far, facet)
-                    if on_delta is not None:
-                        try:
-                            on_delta(delta, clean_so_far)
-                        except Exception:
-                            pass
-                if is_done:
-                    break
-        except (TimeoutError, OSError, http.client.HTTPException) as exc:
-            reason = f"net_err:{type(exc).__name__}"
-        except Exception as exc:
-            reason = f"err:{type(exc).__name__}"
-
-        if "".join(acc_parts).strip() or reason == "aborted":
-            break
-        # Chi thu lai khi chua co chunk nao & con ngan sach thoi gian
-        if attempt + 1 < max_attempts and (hard_limit - (time.monotonic() - t0)) > 1.8:
-            time.sleep(0.15)
-            continue
-        break
-
-    full_text, has_hesitate = extract_hesitate_marker("".join(acc_parts))
-    fb_clean, fb_hes = extract_hesitate_marker(offline_fallback_text)
-    if _shiro_fp is not None:
-        full_text = _shiro_fp.sanitize_facet_text(full_text, facet)
-        fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
-    if full_text and not reason:
+            if delta:
+                acc_parts.append(delta)
+                stripped = strip_thinking_blocks("".join(acc_parts), hide_partial_tag=True)
+                clean_now, _ = extract_hesitate_marker(stripped)
+                if _shiro_fp is not None:
+                    clean_now = _shiro_fp.sanitize_facet_text(clean_now, facet)
+                if on_delta is not None and clean_now and clean_now != last_clean:
+                    last_clean = clean_now
+                    try:
+                        on_delta(delta, clean_now)
+                    except Exception:
+                        pass
+            if is_done:
+                break
+    except Exception as exc:
         return {
-            "text": full_text,
-            "used_llm": True,
-            "has_hesitate": has_hesitate,
-            "fallback_reason": "",
+            "text": fb_clean,
+            "used_llm": False,
+            "provider": "local",
+            "has_hesitate": fb_hes,
+            "fallback_reason": f"local_err:{type(exc).__name__}",
+            "model": model,
             "elapsed_sec": round(time.monotonic() - t0, 3),
         }
-    if full_text and reason in ("timeout_deadline", "timeout_3_5s"):
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    full_raw = strip_thinking_blocks("".join(acc_parts))
+    full_text, has_hes = extract_hesitate_marker(full_raw)
+    if _shiro_fp is not None:
+        full_text = _shiro_fp.sanitize_facet_text(full_text, facet)
+    if full_text:
         return {
             "text": full_text,
             "used_llm": True,
-            "has_hesitate": has_hesitate,
-            "fallback_reason": "truncated_timeout",
+            "provider": "local",
+            "has_hesitate": has_hes,
+            "fallback_reason": "",
+            "model": model,
             "elapsed_sec": round(time.monotonic() - t0, 3),
         }
     return {
         "text": fb_clean,
         "used_llm": False,
+        "provider": "local",
         "has_hesitate": fb_hes,
-        "fallback_reason": reason or "empty_stream",
+        "fallback_reason": "local_empty",
+        "model": model,
         "elapsed_sec": round(time.monotonic() - t0, 3),
+    }
+
+
+def stream_hybrid_shiro_thought(
+    *,
+    api_key: str,
+    payload: dict,
+    config: Optional[dict] = None,
+    provider: Optional[str] = None,
+    local_url: Optional[str] = None,
+    local_model: Optional[str] = None,
+    on_delta: Optional[Callable[[str, str], None]] = None,
+    timeout_sec: float = HARD_TIMEOUT_SEC,
+    offline_fallback_text: str = "",
+    facet: str = "TRICKSTER",
+    abort_check: Optional[Callable[[], bool]] = None,
+    probe_fn: Optional[Callable[[str, str, float], dict]] = None,
+    local_stream_fn: Optional[Callable[..., dict]] = None,
+    cloud_stream_fn: Optional[Callable[..., dict]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """
+    Pure Local GPU LLM Router (Ollama / LM Studio -> Dynamic Offline Fallback):
+      - 'offline': immediate Dynamic Offline Fallback (0 network calls).
+      - 'local' (default, legacy 'auto' maps here): probe local daemon (250ms) -> stream local -> offline fallback.
+      Zero Cloud NVIDIA NIM calls are made at runtime.
+    """
+    mode = normalize_llm_provider(provider) if provider is not None else resolve_llm_provider(config)
+    u_local = str(local_url or resolve_local_llm_url(config)).strip().rstrip("/")
+    m_local = str(local_model or resolve_local_llm_model(config)).strip()
+    fb_clean, fb_hes = extract_hesitate_marker(strip_thinking_blocks(offline_fallback_text))
+    if _shiro_fp is not None:
+        fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
+
+    if mode == "offline":
+        return {
+            "text": fb_clean,
+            "used_llm": False,
+            "provider": "offline",
+            "has_hesitate": fb_hes,
+            "fallback_reason": "provider_offline",
+            "model": "",
+            "elapsed_sec": 0.0,
+        }
+
+    _probe = probe_fn or probe_local_llm
+    _local_stream = local_stream_fn or stream_local_llm_thought
+
+    pr = _probe(u_local, m_local, LOCAL_PROBE_TIMEOUT_SEC)
+    if pr.get("ok") and pr.get("model"):
+        res_loc = _local_stream(
+            base_url=u_local,
+            model=str(pr["model"]),
+            payload=payload,
+            on_delta=on_delta,
+            timeout_sec=timeout_sec,
+            offline_fallback_text=offline_fallback_text,
+            facet=facet,
+            abort_check=abort_check,
+        )
+        if res_loc.get("used_llm"):
+            return res_loc
+        return {
+            "text": fb_clean,
+            "used_llm": False,
+            "provider": "offline",
+            "has_hesitate": fb_hes,
+            "fallback_reason": str(res_loc.get("fallback_reason") or "local_empty"),
+            "model": str(pr["model"]),
+            "elapsed_sec": float(res_loc.get("elapsed_sec", 0.0)),
+        }
+
+    return {
+        "text": fb_clean,
+        "used_llm": False,
+        "provider": "offline",
+        "has_hesitate": fb_hes,
+        "fallback_reason": str(pr.get("reason") or "local_unreachable"),
+        "model": "",
+        "elapsed_sec": round(float(pr.get("latency_ms", 0.0)) / 1000.0, 3),
     }
 
 

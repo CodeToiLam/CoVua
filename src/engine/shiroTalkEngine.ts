@@ -2,20 +2,133 @@ import { Chess, Color, Move, PieceSymbol, Square } from 'chess.js';
 import { PIECE_VALUES } from './chessCore';
 import {
   PlanStatus,
+  SINGLE_TURN_TOKEN_CEILING,
   ShiroFacet,
   pickFacetOfflineEn,
-  pickFacetQuietLineEn,
   sanitizeFacetText,
 } from './shiroFacetsPlan';
 
-export const SHIRO_MODEL = 'qwen/qwen4-35b-a3b';
+export const DEFAULT_NIM_MODELS = [
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3.5-bolt-e4b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+] as const;
+export const SHIRO_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 export const NVIDIA_NIM_ENDPOINT = 'https://integrate.api.nvidia.com/v1/chat/completions';
+export const SHIRO_MODEL_COOLDOWN_MS = 180_000;
+export const SHIRO_TTFT_TIMEOUT_MS = 2200;
+export const FAILOVER_HTTP_STATUSES = new Set<number>([202, 429, 500, 502, 503, 504]);
 export const SHIRO_HARD_TIMEOUT_MS = 3500;
+export const SHIRO_MOVE_WAIT_BUDGET_MS = 1800;
+export const SHIRO_ASYNC_TALK_TIMEOUT_MS = 4500;
+export const SHIRO_MOVE_FIRST_CLOCK_SEC = 60;
 export const SHIRO_MIN_NATURAL_MS = 800;
 export const SHIRO_LOW_CLOCK_BYPASS_SEC = 15;
 export const SHIRO_FAST_RECAPTURE_BYPASS_MS = 400;
+export const SHIRO_MAX_TOKENS = 75;
+export const SHIRO_TEMPERATURE = 0.78;
+export const SHIRO_TOP_P = 0.9;
+export const SHIRO_FREQUENCY_PENALTY = 0.35;
+export const SHIRO_PRESENCE_PENALTY = 0.15;
 export const SHIRO_AUTO_SPEAK_PROB = 0.4;
+export const SHIRO_QUIET_MOVE_INTERVAL = 4;
+export const SHIRO_LOCAL_CHAT_COOLDOWN_MS = 1800;
+export const SHIRO_LOCAL_QUIET_MOVE_INTERVAL = 2;
+export const SHIRO_IDLE_CHATTER_MIN_MS = 10500;
+export const SHIRO_IDLE_CHATTER_MAX_MS = 13500;
+export const SHIRO_IDLE_QUIET_PROB = 0.28;
+export const SHIRO_HIGH_SALIENCE_EVAL_SWING = 0.9;
 export const SHIRO_MAX_REQS_PER_MIN = 36;
+
+export function resolveNimModels(overrideModel?: string | null): string[] {
+  const out: string[] = [];
+  const custom = String(overrideModel || '').trim();
+  if (custom) out.push(custom);
+  for (const m of DEFAULT_NIM_MODELS) {
+    if (!out.includes(m)) out.push(m);
+  }
+  return out;
+}
+
+export class NimModelCircuitBreaker {
+  readonly cooldownMs: number;
+  private cooldownUntil = new Map<string, number>();
+  private lastReasons = new Map<string, string>();
+  private lastActiveModel: string = SHIRO_MODEL;
+
+  constructor(cooldownMs: number = SHIRO_MODEL_COOLDOWN_MS) {
+    this.cooldownMs = Math.max(1000, cooldownMs);
+  }
+
+  private prune(now: number): void {
+    for (const [model, until] of this.cooldownUntil.entries()) {
+      if (now >= until) {
+        this.cooldownUntil.delete(model);
+      }
+    }
+  }
+
+  markFailed(model: string, reason = 'error', now: number = Date.now()): number {
+    const m = model.trim();
+    if (!m) return 0;
+    const until = now + this.cooldownMs;
+    this.cooldownUntil.set(m, until);
+    this.lastReasons.set(m, reason.slice(0, 80));
+    return until;
+  }
+
+  markSuccess(model: string): void {
+    const m = model.trim();
+    if (!m) return;
+    this.cooldownUntil.delete(m);
+    this.lastReasons.delete(m);
+    this.lastActiveModel = m;
+  }
+
+  isOpen(model: string, now: number = Date.now()): boolean {
+    this.prune(now);
+    return this.cooldownUntil.has(model.trim());
+  }
+
+  getCandidates(models: readonly string[] = DEFAULT_NIM_MODELS, now: number = Date.now()): string[] {
+    this.prune(now);
+    return models.filter((m) => !this.cooldownUntil.has(m));
+  }
+
+  getActiveModel(models: readonly string[] = DEFAULT_NIM_MODELS, now: number = Date.now()): string {
+    const healthy = this.getCandidates(models, now);
+    return healthy[0] ?? models[0] ?? SHIRO_MODEL;
+  }
+
+  snapshot(models: readonly string[] = DEFAULT_NIM_MODELS, now: number = Date.now()): {
+    activeModel: string;
+    lastActiveModel: string;
+    models: string[];
+    cooldowns: Record<string, number>;
+  } {
+    this.prune(now);
+    const cooldowns: Record<string, number> = {};
+    for (const m of models) {
+      const until = this.cooldownUntil.get(m);
+      if (until !== undefined && until > now) {
+        cooldowns[m] = Math.round(((until - now) / 1000) * 10) / 10;
+      }
+    }
+    const healthy = models.filter((m) => !this.cooldownUntil.has(m));
+    return {
+      activeModel: healthy[0] ?? models[0] ?? SHIRO_MODEL,
+      lastActiveModel: this.lastActiveModel,
+      models: [...models],
+      cooldowns,
+    };
+  }
+
+  reset(): void {
+    this.cooldownUntil.clear();
+    this.lastReasons.clear();
+    this.lastActiveModel = SHIRO_MODEL;
+  }
+}
 
 export const SWEET_TRAP_MIN_MAIA_PROB = 0.25;
 export const SWEET_TRAP_MIN_EVAL_DROP = 1.2;
@@ -173,6 +286,10 @@ export interface ShiroChatContext {
   recentHistory?: ShiroHistoryTurn[];
   chatLanguage?: ShiroChatLanguage;
   playerTriggerTag?: string;
+  bondMemoryLine?: string;
+  llmProvider?: 'local' | 'offline';
+  idleChatter?: boolean;
+  arrowTag?: string;
 }
 
 export interface ShiroNimPayload {
@@ -180,8 +297,11 @@ export interface ShiroNimPayload {
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   max_tokens: number;
   temperature: number;
+  top_p: number;
+  frequency_penalty: number;
+  presence_penalty: number;
   stream: boolean;
-  reasoning_effort: 'none';
+  reasoning_effort?: 'none';
   chat_template_kwargs: { enable_thinking: false };
 }
 
@@ -189,20 +309,21 @@ export const SHIRO_SYSTEM_PROMPT =
   "Bạn là Kurogane Shiro, một cô em gái streamer cờ vua Anime dễ thương ngọt ngào nhưng đánh Gambit rất tàn bạo kiểu Yandere nhẹ. " +
   "Luôn xưng 'em' và gọi người xem/đối thủ là 'anh'. " +
   "Bạn vừa CHỐT CỨNG nước đi trong đầu (tuyệt đối không đổi nước cờ, không gợi ý nước khác, không đọc mã tọa độ khô khan như máy). " +
-  "QUY TẮC SỰ THẬT (Caïssa-Lite): Nếu có dòng [SỰ THẬT BÀN CỜ], CHỈ bình luận dựa trên sự thật đó; TUYỆT ĐỐI KHÔNG tự bịa đòn chiếu, ăn quân, ghim hay bắt đôi nếu ghi 'không'. " +
+  "QUY TẮC SỰ THẬT (Caïssa-Lite): Nếu có dòng [SỰ THẬT BÀN CỜ], CHỈ bình luận dựa trên sự thật đó và nhắc >=1 chi tiết cụ thể; TUYỆT ĐỐI KHÔNG tự bịa đòn chiếu, ăn quân, ghim hay bắt đôi nếu ghi 'không'. " +
   "Nếu nhận [KÝ ỨC MỜ NHẠT], hãy lẩm bẩm bối rối nhớ mang máng từng bị đau ở thế này và chèn nhẹ [HESITATE] ở chỗ ngập ngừng. " +
   "Nếu nhận sự kiện SWEET_TRAP, hãy hào hứng kiểu streamer bắt thóp tâm lý khi anh đi nước trông rất tự nhiên nhưng lại dính bẫy tụt thế. " +
-  "Phong cách nói chuyện kiểu STREAMER đang livestream đánh cờ: tự lẩm bẩm suy nghĩ, bắt nhịp theo câu trước và thế cờ, " +
+  "Phong cách nói chuyện kiểu STREAMER đang livestream đánh cờ: tự lẩm bẩm suy nghĩ, bắt nhịp theo câu trước và thế cờ, đổi mở câu, cấm lặp 'Hmph'/'Oh?'/'Predictable' và tránh [RECENT_LINES_DO_NOT_REPEAT], " +
   "nói đúng 1-2 câu ngắn (tối đa 25-40 từ tiếng Việt tự nhiên), chêm nhẹ cảm xúc (~, ♡, ☆, hihi, ư~, ㅠㅠ). " +
   "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI (ưu tiên câu kể, nhận xét, cảm thán tự nhiên; KHÔNG hỏi liên tục). " +
-  "CHỈ xuất văn bản thuần túy để stream chữ mượt mà; KHÔNG dùng JSON, KHÔNG markdown, không giải thích dài dòng.";
+  "CHỈ xuất văn bản thuần túy để stream chữ mượt mà; KHÔNG dùng JSON, KHÔNG markdown, KHÔNG <think>.";
 
 export const SHIRO_SYSTEM_PROMPT_EN =
-  "You are Kurogane Shiro, English Chess VTuber (cute, sharp, teasing). " +
-  "Reply 100% English (even to Vietnamese). Move locked; never read UCI. " +
-  "Slang: juicer, hanging, hope chess, sacking the rook, tempo, dead lost, 'takes, takes, check'. " +
-  "Ban 'Great move!'. [FACT]=truth; [IF-PLAN]=hypothetical, never claim it happened! " +
-  "1-2 lines (<30 words), plain text, no JSON/markdown.";
+  "Kurogane Shiro, English Chess VTuber (cute, sharp). " +
+  "100% English (even to Vietnamese). Move locked, no UCI. " +
+  "Slang: juicer, hanging, hope chess, tempo, dead lost. " +
+  "Ban 'Great move!' & Hmph/Oh?/Predictable. " +
+  "[FACT]=truth(cite 1+); [IF-PLAN]=hypothetical. " +
+  "1-2 lines(<30w), plain text, no JSON/<think>.";
 
 const PIECE_VI: Record<string, string> = {
   P: 'Tốt',
@@ -329,6 +450,93 @@ export class ShiroClientQuotaGuard {
   }
 }
 
+export class ShuffleBag<T> {
+  private bag: T[] = [];
+  private last: T | null = null;
+  constructor(
+    private readonly items: readonly T[],
+    private readonly rng: () => number = Math.random
+  ) {}
+
+  draw(): T {
+    if (this.items.length === 0) {
+      return '' as unknown as T;
+    }
+    if (this.bag.length === 0) {
+      this.bag = [...this.items];
+      for (let i = this.bag.length - 1; i > 0; i--) {
+        const j = Math.floor(this.rng() * (i + 1)) % (i + 1);
+        [this.bag[i], this.bag[j]] = [this.bag[j], this.bag[i]];
+      }
+      if (this.bag.length > 1 && this.bag[this.bag.length - 1] === this.last) {
+        [this.bag[0], this.bag[this.bag.length - 1]] = [this.bag[this.bag.length - 1], this.bag[0]];
+      }
+    }
+    const picked = this.bag.pop() as T;
+    this.last = picked;
+    return picked;
+  }
+}
+
+export function stripThinkingBlocks(rawText: string, options: { hidePartialTag?: boolean } = {}): string {
+  let s = String(rawText || '');
+  if (!s) return '';
+  s = s.replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi, '');
+  s = s.replace(/<think\b[^>]*>[\s\S]*$/gi, '');
+  if (options.hidePartialTag) {
+    s = s.replace(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/i, '');
+  }
+  return s.replace(/\s{2,}/g, ' ').trim();
+}
+
+export function extractRecentAssistantLines(
+  recentHistory: ShiroHistoryTurn[] | undefined,
+  maxItems = 4,
+  maxChars = 44,
+  skipVietnamese = false
+): string[] {
+  if (!Array.isArray(recentHistory)) return [];
+  const out: string[] = [];
+  for (let i = recentHistory.length - 1; i >= 0; i--) {
+    const h = recentHistory[i];
+    if (!h || h.role !== 'assistant' || typeof h.content !== 'string') continue;
+    const cleaned = h.content.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    if (skipVietnamese && containsVietnameseText(cleaned)) continue;
+    const compact = cleaned.slice(0, maxChars).trim();
+    if (compact && !out.includes(compact)) out.push(compact);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export interface TalkSyncPlan {
+  moveFirstImmediate: boolean;
+  waitBudgetMs: number;
+  asyncTimeoutMs: number;
+  reason: string;
+}
+
+export function computeTalkSyncPlan(params: { secsLeft: number; isFirstMove?: boolean }): TalkSyncPlan {
+  const isFirst = Boolean(params.isFirstMove);
+  if (!isFirst && params.secsLeft >= SHIRO_MOVE_FIRST_CLOCK_SEC) {
+    return {
+      moveFirstImmediate: false,
+      waitBudgetMs: SHIRO_MOVE_WAIT_BUDGET_MS,
+      asyncTimeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
+      reason: 'wait_budget_1_8s',
+    };
+  }
+  return {
+    moveFirstImmediate: true,
+    waitBudgetMs: 0,
+    asyncTimeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
+    reason: isFirst ? 'first_move_async' : 'low_clock_move_first',
+  };
+}
+
+const HIGH_SALIENCE_BADGES = new Set(['!!', '!', '?', '??', '✖']);
+
 export interface ShouldInvokeShiroParams {
   aiChatEnabled: boolean;
   cloudConfigured: boolean;
@@ -337,6 +545,15 @@ export interface ShouldInvokeShiroParams {
   isRecaptureOrPremove?: boolean;
   isUserChat?: boolean;
   isPeakEvent?: boolean;
+  moveBadge?: string;
+  isGambitSac?: boolean;
+  isBigCapture?: boolean;
+  givesCheck?: boolean;
+  evalSwing?: number;
+  facetSwitched?: boolean;
+  yandereSpike?: boolean;
+  quietMovesSinceLastTalk?: number;
+  quietMoveInterval?: number;
   quotaGuard?: ShiroClientQuotaGuard;
   rng?: () => number;
   autoSpeakProb?: number;
@@ -355,10 +572,28 @@ export function shouldInvokeShiroLlm(params: ShouldInvokeShiroParams): { ok: boo
     return { ok: false, reason: 'fast_recapture_bypass' };
   }
   if (params.isPeakEvent) return { ok: true, reason: 'peak_event' };
-
-  const r = params.rng ? params.rng() : Math.random();
-  const prob = Math.max(0, Math.min(1, params.autoSpeakProb ?? SHIRO_AUTO_SPEAK_PROB));
-  return r <= prob ? { ok: true, reason: 'autonomous_talk' } : { ok: false, reason: 'calm_move_throttled' };
+  if (params.moveBadge && HIGH_SALIENCE_BADGES.has(params.moveBadge.trim())) {
+    return { ok: true, reason: 'salience_badge' };
+  }
+  if (params.isGambitSac) return { ok: true, reason: 'salience_gambit_sac' };
+  if (params.isBigCapture) return { ok: true, reason: 'salience_big_capture' };
+  if (params.givesCheck) return { ok: true, reason: 'salience_check' };
+  if (Math.abs(params.evalSwing ?? 0) >= SHIRO_HIGH_SALIENCE_EVAL_SWING) {
+    return { ok: true, reason: 'salience_eval_swing' };
+  }
+  if (params.facetSwitched || params.yandereSpike) {
+    return { ok: true, reason: 'salience_facet_shift' };
+  }
+  const interval = Math.max(4, Math.round(params.quietMoveInterval ?? SHIRO_QUIET_MOVE_INTERVAL));
+  if ((params.quietMovesSinceLastTalk ?? 0) >= interval) {
+    return { ok: true, reason: 'periodic_quiet_talk' };
+  }
+  if (params.autoSpeakProb !== undefined) {
+    const r = params.rng ? params.rng() : Math.random();
+    const prob = Math.max(0, Math.min(1, params.autoSpeakProb));
+    return r <= prob ? { ok: true, reason: 'autonomous_talk' } : { ok: false, reason: 'calm_move_throttled' };
+  }
+  return { ok: false, reason: 'calm_move_throttled' };
 }
 
 export function computePostStreamWaitMs(
@@ -782,10 +1017,18 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
     if (ctx.userMessage?.trim()) {
       parts.push(`U:"${ctx.userMessage.trim().slice(0, 140)}"`);
     }
+    if (ctx.bondMemoryLine?.trim()) {
+      parts.push(ctx.bondMemoryLine.trim().slice(0, 115));
+    }
+    const recentEnLines = extractRecentAssistantLines(ctx.recentHistory, 4, 42, true);
+    if (recentEnLines.length > 0) {
+      parts.push(`[RECENT_LINES_DO_NOT_REPEAT]:${recentEnLines.map((ln) => `"${ln}"`).join('|')}`);
+    }
     sysPrompt = SHIRO_SYSTEM_PROMPT_EN;
   } else {
+    const facetU = (ctx.facet || 'TRICKSTER').toUpperCase();
     parts = [
-      `Tâm trạng hiện tại: ${ctx.moodLabel} (cay cú ${ctx.tilt.toFixed(1)}/10, tự tin ${ctx.confidence.toFixed(1)}/10, mệt ${ctx.fatigue.toFixed(1)}/10).`,
+      `Mặt nạ: ${facetU}. Tâm trạng hiện tại: ${ctx.moodLabel} (cay cú ${ctx.tilt.toFixed(1)}/10, tự tin ${ctx.confidence.toFixed(1)}/10, mệt ${ctx.fatigue.toFixed(1)}/10).`,
     ];
     if (ctx.evalText) parts.push(`Thế cờ: ${ctx.evalText}.`);
     if (ctx.playerTriggerTag?.trim()) parts.push(`Sự kiện nước đi: ${ctx.playerTriggerTag.trim().slice(0, 24)}.`);
@@ -817,14 +1060,24 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
     if (ctx.eventDesc) parts.push(`Sự kiện: ${ctx.eventDesc}.`);
     if (ctx.boardFact) {
       parts.push(
-        `[SỰ THẬT BÀN CỜ]: ${ctx.boardFact}. (CHỈ bình luận theo sự thật này, tuyệt đối không bịa chiếu/ăn quân/ghim/bắt đôi).`
+        `[SỰ THẬT BÀN CỜ]: ${ctx.boardFact}. (CHỈ bình luận theo sự thật này, nhắc >=1 chi tiết cụ thể).`
       );
+    }
+    if (ctx.ifLine?.trim()) {
+      parts.push(`[IF-PLAN]: ${ctx.ifLine.trim().slice(0, 96)}`);
     }
     if (ctx.decidedMoveDesc) {
       parts.push(`Nước em đã chốt cứng sắp đi: ${ctx.decidedMoveDesc} (không đổi nước, không đọc mã tọa độ robot).`);
     }
     if (ctx.userMessage?.trim()) {
       parts.push(`Anh vừa nhắn: "${ctx.userMessage.trim().slice(0, 240)}"`);
+    }
+    if (ctx.bondMemoryLine?.trim()) {
+      parts.push(ctx.bondMemoryLine.trim().slice(0, 115));
+    }
+    const recentViLines = extractRecentAssistantLines(ctx.recentHistory, 4, 44, false);
+    if (recentViLines.length > 0) {
+      parts.push(`[RECENT_LINES_DO_NOT_REPEAT]: ${recentViLines.map((ln) => `"${ln}"`).join('|')}`);
     }
     parts.push('Nói 1-2 câu thuần văn bản kiểu streamer tự lẩm bẩm suy nghĩ, không JSON, hạn chế hỏi lại, tối đa 25-40 từ tiếng Việt tự nhiên.');
     sysPrompt = SHIRO_SYSTEM_PROMPT;
@@ -843,19 +1096,38 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
     })
     .map((h) => ({ role: h.role, content: h.content.trim().slice(0, 140) }));
 
-  return {
+  const payload: ShiroNimPayload = {
     model: SHIRO_MODEL,
     messages: [
       { role: 'system', content: sysPrompt },
       ...historyMsgs,
       { role: 'user', content: parts.join(' ') },
     ],
-    max_tokens: 90,
-    temperature: 0.75,
+    max_tokens: SHIRO_MAX_TOKENS,
+    temperature: SHIRO_TEMPERATURE,
+    top_p: SHIRO_TOP_P,
+    frequency_penalty: SHIRO_FREQUENCY_PENALTY,
+    presence_penalty: SHIRO_PRESENCE_PENALTY,
     stream: true,
     reasoning_effort: 'none',
     chat_template_kwargs: { enable_thinking: false },
   };
+
+  if (isEn && ctx.bondMemoryLine?.trim() && estimatePromptTokens(payload) >= SINGLE_TURN_TOKEN_CEILING) {
+    while (payload.messages.length > 2 && estimatePromptTokens(payload) >= SINGLE_TURN_TOKEN_CEILING) {
+      payload.messages.splice(1, 1);
+    }
+    if (estimatePromptTokens(payload) >= SINGLE_TURN_TOKEN_CEILING) {
+      const last = payload.messages[payload.messages.length - 1];
+      last.content = last.content.replace(/\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$/, '').trim();
+    }
+    if (estimatePromptTokens(payload) >= SINGLE_TURN_TOKEN_CEILING) {
+      const last = payload.messages[payload.messages.length - 1];
+      const maxU = Math.max(60, Math.floor((SINGLE_TURN_TOKEN_CEILING - 1) * 3.2) - sysPrompt.length - 30);
+      last.content = last.content.slice(0, maxU).trim();
+    }
+  }
+  return payload;
 }
 
 /** Lightweight token estimator for Move-60 Token Ceiling guardrail tests (conservative ~3.2 chars/token). */
@@ -965,6 +1237,180 @@ export const OFFLINE_SHIRO_BANK_EN: Record<string, string[]> = {
 
 export type OfflineShiroEventKey = keyof typeof OFFLINE_SHIRO_BANK_EN;
 
+const DYNAMIC_TEMPLATES_EN: readonly string[] = [
+  'Locking {moveRef}—watch how sharp this {gambitRef} pressure gets{evalSfx}.',
+  'That {moveRef} lands right on the nerve{capSfx}{planSfx}.',
+  "Tempo secured with {moveRef}{evalSfx}; your king won't breathe easily.",
+  'Sneaky geometry on {moveRef}{capSfx}{gambitSfx}—good luck untangling that.',
+  'No bluffing here: {moveRef} keeps the initiative loud{evalSfx}.',
+  'Dropping {moveRef} straight into the mix{planSfx}.',
+  'Your board just got cramped after {moveRef}{evalSfx}.',
+  'Sharp eyes spotted {moveRef}{capSfx}; keeping the attack rolling.',
+  'Love the chaos on {moveRef}{gambitSfx}{planSfx}.',
+  "Quietly sliding {moveRef} into place{evalSfx}—don't blink.",
+  'That {moveRef} feels criminally natural{capSfx}.',
+  'Stepping on the gas via {moveRef}{evalSfx}{gambitSfx}.',
+  'Cutting off your counterplay right at {moveRef}{planSfx}.',
+  'One crisp swing: {moveRef}{capSfx}{evalSfx}.',
+  'Adding more spice with {moveRef}{gambitSfx}—hope chess stops here.',
+  'Watch the diagonals tighten after {moveRef}{planSfx}.',
+  "Already committed to {moveRef}{capSfx}; let's test your defense.",
+  'Every piece wakes up after {moveRef}{evalSfx}.',
+  'Pushing the clock and the board with {moveRef}{gambitSfx}.',
+  'No free turns left once {moveRef} hits the felt{evalSfx}.',
+  'Turning the screws gently on {moveRef}{planSfx}.',
+  'Classic VTuber greed: {moveRef}{capSfx} and zero regrets.',
+  'Check the eval bar wobble after {moveRef}{evalSfx}.',
+  'Claiming the juicy squares with {moveRef}{gambitSfx}.',
+  "Let's see how you dodge {moveRef}{capSfx}{planSfx}.",
+  'Crisp, ruthless, locked in: {moveRef}{evalSfx}.',
+  'Shiro likes the tension after {moveRef}{gambitSfx}.',
+  'Small detail, big bite—{moveRef} stays on target{evalSfx}.',
+];
+
+const DYNAMIC_TEMPLATES_VI: readonly string[] = [
+  'Em chốt {moveRef} nha{evalSfx}{gambitSfx}—thế này bắt đầu căng rồi đó.',
+  'Đặt {moveRef} xuống bàn{capSfx}{planSfx}, anh xoay xở thử coi.',
+  'Giữ nhịp bằng {moveRef}{evalSfx}, đừng để Vua hở thêm đó nha.',
+  'Nước {moveRef} nhìn hiền vậy thôi chứ siết thế gắt lắm{gambitSfx}.',
+  'Không nói suông đâu: {moveRef}{capSfx} giữ nguyên sức ép luôn.',
+  'Thả nhẹ {moveRef} vào điểm nóng{planSfx}, anh nhớ soi kỹ nhé.',
+  'Thế cờ tự dưng chật lại sau {moveRef}{evalSfx}.',
+  'Bắt trúng góc sáng với {moveRef}{capSfx}, em giữ đà công tiếp.',
+  'Mình thích vị này ghê—{moveRef}{gambitSfx}{planSfx}.',
+  'Lặng lẽ gài {moveRef} vô trận{evalSfx}, chớp mắt là trễ đó.',
+  'Cảm giác tay cực thuận trên {moveRef}{capSfx} luôn.',
+  'Đạp ga thêm chút bằng {moveRef}{evalSfx}{gambitSfx}.',
+  'Chặn đường phản công ngay từ {moveRef}{planSfx}.',
+  'Một nhịp gọn gàng: {moveRef}{capSfx}{evalSfx}.',
+  'Chêm thêm gia vị {gambitRef} bằng {moveRef}, hết cửa cầu may nha.',
+  'Các đường chéo siết dần sau {moveRef}{planSfx}.',
+  'Em khóa cứng {moveRef}{capSfx} rồi, thử xem anh đỡ sao.',
+  'Cả dàn quân tỉnh ngủ ngay khi {moveRef} chạm bàn{evalSfx}.',
+  'Ép cả đồng hồ lẫn thế cờ với {moveRef}{gambitSfx}.',
+  'Hết lượt nghỉ rồi kể từ {moveRef}{evalSfx}.',
+  'Vặn chặt thế trận thêm một nấc ở {moveRef}{planSfx}.',
+  'Đúng kiểu tham công của Shiro: {moveRef}{capSfx} mà chẳng rén.',
+  'Thanh đánh giá vừa rung nhẹ sau {moveRef}{evalSfx} kìa.',
+  'Chiếm trọn ô ngon bằng {moveRef}{gambitSfx}.',
+  'Để xem anh né {moveRef}{capSfx}{planSfx} kiểu gì đây.',
+  'Gọn tay, sắc lẹm, chốt luôn {moveRef}{evalSfx}.',
+];
+
+const globalDynBagEn = new ShuffleBag(DYNAMIC_TEMPLATES_EN);
+const globalDynBagVi = new ShuffleBag(DYNAMIC_TEMPLATES_VI);
+
+function parseFactTokens(boardFact?: string): { moveRef: string; captured: string; tactic: string; isCheck: string } {
+  const out = { moveRef: '', captured: '', tactic: '', isCheck: '' };
+  const raw = String(boardFact || '').trim();
+  if (!raw) return out;
+  const parts = raw.split('|').map((p) => p.trim());
+  if (parts[0]) {
+    if (parts[0].includes('→')) {
+      const [piece, sq] = parts[0].split('→');
+      const pClean = piece.trim();
+      const sClean = sq.trim();
+      out.moveRef = containsVietnameseText(pClean) ? `${pClean} lên ${sClean}` : `${pClean} to ${sClean}`;
+    } else {
+      out.moveRef = parts[0];
+    }
+  }
+  for (const seg of parts.slice(1)) {
+    const low = seg.toLowerCase();
+    const colon = seg.indexOf(':');
+    if (colon < 0) continue;
+    const val = seg.slice(colon + 1).trim();
+    if (!val || val.toLowerCase() === 'none' || val.toLowerCase() === 'không') continue;
+    if (low.startsWith('cap:') || low.startsWith('ăn:')) out.captured = val;
+    else if (low.startsWith('check:') || low.startsWith('chiếu:')) out.isCheck = val;
+    else if (low.startsWith('tactic:') || low.startsWith('chiến thuật:')) out.tactic = val;
+  }
+  return out;
+}
+
+function formatDynamicOfflineLine(params: {
+  isEn: boolean;
+  boardFact?: string;
+  ifLine?: string;
+  gambitName?: string;
+  evalText?: string;
+  evalSwing?: number;
+  moveDesc?: string;
+  facet: ShiroFacet;
+  rng?: () => number;
+}): string {
+  const parsed = parseFactTokens(params.boardFact);
+  const moveRef = parsed.moveRef || (params.moveDesc?.trim().slice(0, 34) || (params.isEn ? 'this move' : 'nước này'));
+  const gName = (params.gambitName || '').trim().slice(0, 28);
+  const evClean = (params.evalText || '').trim().slice(0, 12);
+  let planClean = (params.ifLine || '').trim();
+  const idx = planClean.indexOf('If-Plan:');
+  if (idx >= 0) planClean = planClean.slice(idx + 'If-Plan:'.length).trim();
+  planClean = planClean.replace(/\.$/, '').slice(0, 48);
+  const swing = params.evalSwing ?? 0;
+
+  if (params.isEn) {
+    const capSfx = parsed.captured
+      ? ` snagging the ${parsed.captured}`
+      : parsed.tactic
+        ? ` with a ${parsed.tactic}`
+        : '';
+    const gambitRef = gName || 'tactical';
+    const gambitSfx = gName ? ` in this ${gName}` : '';
+    const evalSfx = evClean ? ` (${evClean})` : Math.abs(swing) >= 0.9 ? ` (swing ${swing >= 0 ? '+' : ''}${swing.toFixed(1)})` : '';
+    const planSfx = planClean && !containsVietnameseText(planClean) ? ` — next eye: ${planClean}` : '';
+    const tpl = params.rng
+      ? DYNAMIC_TEMPLATES_EN[Math.floor(params.rng() * DYNAMIC_TEMPLATES_EN.length) % DYNAMIC_TEMPLATES_EN.length]
+      : globalDynBagEn.draw();
+    let line = tpl
+      .replaceAll('{moveRef}', moveRef)
+      .replaceAll('{capSfx}', capSfx)
+      .replaceAll('{gambitRef}', gambitRef)
+      .replaceAll('{gambitSfx}', gambitSfx)
+      .replaceAll('{evalSfx}', evalSfx)
+      .replaceAll('{planSfx}', planSfx);
+    if (capSfx && !tpl.includes('{capSfx}')) {
+      line = `${line.replace(/\.$/, '')} — ${capSfx.trim()}.`;
+    }
+    if (evalSfx && !tpl.includes('{evalSfx}')) {
+      line = `${line.replace(/\.$/, '')}${evalSfx}.`;
+    }
+    if (params.facet === 'YANDERE_BERSERK' && !parsed.captured && !parsed.isCheck) {
+      line += ' No escape.';
+    } else if (params.facet === 'SLEEPY_DEREDERE') {
+      line += ' Keeping it cozy.';
+    }
+    return sanitizeFacetText(line.replace(/\s{2,}/g, ' ').trim(), params.facet);
+  }
+
+  const capSfx = parsed.captured
+    ? ` ăn gọn ${parsed.captured}`
+    : parsed.tactic
+      ? ` gài ${parsed.tactic}`
+      : '';
+  const gambitRef = gName || 'Gambit';
+  const gambitSfx = gName ? ` (${gName})` : '';
+  const evalSfx = evClean ? ` (${evClean})` : Math.abs(swing) >= 0.9 ? ` (lật ${swing >= 0 ? '+' : ''}${swing.toFixed(1)})` : '';
+  const planSfx = planClean ? ` — canh tiếp ${planClean}` : '';
+  const tpl = params.rng
+    ? DYNAMIC_TEMPLATES_VI[Math.floor(params.rng() * DYNAMIC_TEMPLATES_VI.length) % DYNAMIC_TEMPLATES_VI.length]
+    : globalDynBagVi.draw();
+  let line = tpl
+    .replaceAll('{moveRef}', moveRef)
+    .replaceAll('{capSfx}', capSfx)
+    .replaceAll('{gambitRef}', gambitRef)
+    .replaceAll('{gambitSfx}', gambitSfx)
+    .replaceAll('{evalSfx}', evalSfx)
+    .replaceAll('{planSfx}', planSfx);
+  if (capSfx && !tpl.includes('{capSfx}')) {
+    line = `${line.replace(/\.$/, '')} — ${capSfx.trim()}.`;
+  }
+  if (evalSfx && !tpl.includes('{evalSfx}')) {
+    line = `${line.replace(/\.$/, '')}${evalSfx}.`;
+  }
+  return line.replace(/\s{2,}/g, ' ').trim();
+}
+
 export function buildOfflineShiroReply(params: {
   userMessage?: string;
   tilt: number;
@@ -980,8 +1426,14 @@ export function buildOfflineShiroReply(params: {
   neuralTagVi?: string;
   neuralTagEn?: string;
   boardFact?: string;
+  ifLine?: string;
+  gambitName?: string;
+  evalText?: string;
+  evalSwing?: number;
+  moveDesc?: string;
   facet?: ShiroFacet;
   planStatus?: PlanStatus;
+  bondMemoryLine?: string;
   chatLanguage?: ShiroChatLanguage;
   rng?: () => number;
 }): string {
@@ -989,6 +1441,14 @@ export function buildOfflineShiroReply(params: {
   const isEn = normalizeShiroChatLang(params.chatLanguage ?? DEFAULT_SHIRO_CHAT_LANGUAGE) === 'en';
   const msg = (params.userMessage || '').toLowerCase();
   const facetNow: ShiroFacet = params.facet || 'TRICKSTER';
+  const hasDynCtx = Boolean(
+    params.boardFact ||
+      params.ifLine ||
+      params.gambitName ||
+      params.evalText ||
+      Math.abs(params.evalSwing ?? 0) >= 0.9 ||
+      params.moveDesc
+  );
 
   const pickEn = (bucket: OfflineShiroEventKey): string => {
     const arr = OFFLINE_SHIRO_BANK_EN[bucket] || OFFLINE_SHIRO_BANK_EN.generic;
@@ -1005,7 +1465,7 @@ export function buildOfflineShiroReply(params: {
     if (params.planStatus === 'DISRUPTED') {
       return pickFacetOfflineEn(facetNow, 'disrupted', params.rng);
     }
-    if (params.planStatus === 'SNAP' && params.isMoveContext && !msg) {
+    if (params.planStatus === 'SNAP' && params.isMoveContext && !msg && !hasDynCtx) {
       return pickFacetOfflineEn(facetNow, 'snap', params.rng);
     }
     if (msg) {
@@ -1029,22 +1489,30 @@ export function buildOfflineShiroReply(params: {
       return pickFacetOfflineEn(facetNow, 'generic', params.rng);
     }
 
-    if (params.eventFlag === 'SWEET_TRAP') return pickFacetOfflineEn(facetNow, 'sweet_trap', params.rng);
+    if (params.eventFlag === 'SWEET_TRAP') {
+      return hasDynCtx
+        ? formatDynamicOfflineLine({ ...params, isEn: true, facet: facetNow })
+        : pickFacetOfflineEn(facetNow, 'sweet_trap', params.rng);
+    }
     if (params.milestoneTag && /exploit|bắt bài/i.test(params.milestoneTag)) {
-      return sanitizeFacetText("Ooh, I read your habits now~ straight into my trap again ☆", facetNow);
+      return sanitizeFacetText('Ooh, I read your habits now~ straight into my trap again ☆', facetNow);
     }
     if (params.milestoneTag && /pout|dỗi/i.test(params.milestoneTag)) {
-      return sanitizeFacetText("Hmph, you memorized that gambit already? Switching flavors~ ♡", facetNow);
+      return sanitizeFacetText('You memorized that gambit already? Switching flavors~ ♡', facetNow);
     }
     if (params.milestoneTag && /muscle|phản xạ/i.test(params.milestoneTag)) {
-      return sanitizeFacetText("Pure reflex now~ my hand snapped that move in before blinking ☆", facetNow);
+      return sanitizeFacetText('Pure reflex now~ my hand snapped that move in before blinking ☆', facetNow);
     }
     if (params.memoryTier === 'CLEAR_MEMORY') {
       const motif = params.memoryMotifLabel ? ` (${params.memoryMotifLabel})` : '';
       return sanitizeFacetText(`Nope! I remember this trap${motif} crystal clear~ not falling for it twice ☆`, facetNow);
     }
     if (params.memoryTier === 'FADING_MEMORY') return pickEn('memory_fading');
-    if (params.isGambitSac) return pickFacetOfflineEn(facetNow, 'gambit_offer', params.rng);
+    if (params.isGambitSac) {
+      return hasDynCtx
+        ? formatDynamicOfflineLine({ ...params, isEn: true, gambitName: params.gambitName || 'gambit', facet: facetNow })
+        : pickFacetOfflineEn(facetNow, 'gambit_offer', params.rng);
+    }
     if ((params.neuralTagEn && /refractory/i.test(params.neuralTagEn)) || (params.neuralTagVi && /Trơ/.test(params.neuralTagVi))) {
       return pickEn('refractory_tired');
     }
@@ -1056,15 +1524,19 @@ export function buildOfflineShiroReply(params: {
       return pickEn('yandere_tilt');
     }
     if (params.fatigue >= 7.0) return pickEn('refractory_tired');
+    if (params.isMoveContext || hasDynCtx) {
+      return formatDynamicOfflineLine({ ...params, isEn: true, facet: facetNow });
+    }
+    if (params.bondMemoryLine?.includes('Rival-Dere') && !msg && params.confidence >= 5.0) {
+      return sanitizeFacetText("Okay, you earned my respect, rival~ let's make this one spicy ☆", facetNow);
+    }
     if (params.confidence >= 8.0) {
       return sanitizeFacetText('Clean position. Keeping the tempo rolling.', facetNow);
     }
-    return params.isMoveContext
-      ? pickFacetQuietLineEn(facetNow, params.rng)
-      : pickFacetOfflineEn(facetNow, 'generic', params.rng);
+    return pickFacetOfflineEn(facetNow, 'generic', params.rng);
   }
 
-  // Vietnamese backup bank (preserved intact)
+  // Vietnamese backup bank + dynamic templates
   if (params.eventKey === 'queen_trade_hate') {
     return 'Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ';
   }
@@ -1110,6 +1582,7 @@ export function buildOfflineShiroReply(params: {
   }
 
   if (params.eventFlag === 'SWEET_TRAP' || params.eventKey === 'sweet_trap') {
+    if (hasDynCtx) return formatDynamicOfflineLine({ ...params, isEn: false, facet: facetNow });
     const trapBank = [
       'Hihi bắt thóp được anh rồi nha~ nước đó trông tự nhiên thật mà dính đúng bẫy ngọt của em luôn ☆',
       'Ôi trời ơi, người thật hay sập đúng cú này lắm đó~ em đọc vị tâm lý anh chuẩn không nè ♡',
@@ -1133,6 +1606,9 @@ export function buildOfflineShiroReply(params: {
     return `Ủa thế này quen quen mà quên mất nhánh sau rồi ${HESITATE_MARKER} để em dò lại xíu cho chắc nha ㅠㅠ`;
   }
   if (params.isGambitSac || params.eventKey === 'gambit_offer') {
+    if (hasDynCtx) {
+      return formatDynamicOfflineLine({ ...params, isEn: false, gambitName: params.gambitName || 'Gambit', facet: facetNow });
+    }
     return 'Nhìn thấy đường mở cột rồi~ em tặng anh thêm quân này luôn cho máu ♡';
   }
   if (params.neuralTagVi && params.neuralTagVi.includes('Bùng nổ')) {
@@ -1141,12 +1617,13 @@ export function buildOfflineShiroReply(params: {
   if (params.tilt >= 7.0 || params.eventKey === 'yandere_tilt') {
     return 'Hứ, nay em không hiền nữa đâu... Vua anh tới số rồi đó~ 🔪';
   }
+  if (params.isMoveContext || hasDynCtx) {
+    return formatDynamicOfflineLine({ ...params, isEn: false, facet: facetNow });
+  }
   if (params.confidence >= 8.0) {
     return 'Thế này dễ ợt à~ em đi vèo phát luôn nha hihi ☆';
   }
-  return params.isMoveContext
-    ? 'Hmm~ thấy nước này hợp phom nhất, em chốt luôn nhé ♡'
-    : 'Em đang ngọt ngào rình mồi nè~ ván này cứ để em dẫn nhịp ☆';
+  return 'Em đang ngọt ngào rình mồi nè~ ván này cứ để em dẫn nhịp ☆';
 }
 
 export interface StreamShiroThoughtResult {
@@ -1165,18 +1642,19 @@ export async function streamShiroThought(params: {
   externalSignal?: AbortSignal;
 }): Promise<StreamShiroThoughtResult> {
   const t0 = Date.now();
-  const hardTimeout = Math.max(800, Math.min(SHIRO_HARD_TIMEOUT_MS, params.timeoutMs ?? SHIRO_HARD_TIMEOUT_MS));
+  const hardTimeout = Math.max(800, Math.min(SHIRO_ASYNC_TALK_TIMEOUT_MS, params.timeoutMs ?? SHIRO_ASYNC_TALK_TIMEOUT_MS));
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort('timeout_3_5s'), hardTimeout);
+  const timer = globalThis.setTimeout(() => controller.abort('timeout_deadline'), hardTimeout);
 
   const onExtAbort = () => controller.abort('external_abort');
   params.externalSignal?.addEventListener('abort', onExtAbort, { once: true });
 
   let fullText = '';
   let fallbackReason = '';
-  const fallbackParsed = extractHesitateMarker(params.offlineFallbackText);
+  const fallbackParsed = extractHesitateMarker(stripThinkingBlocks(params.offlineFallbackText));
   const facetNow = params.context.facet;
   const cleanOut = (txt: string) => sanitizeFacetText(txt, facetNow);
+  let lastCleanEmitted = '';
 
   try {
     const resp = await fetch('/api/shiro-chat', {
@@ -1203,7 +1681,7 @@ export async function streamShiroThought(params: {
     if (contentType.includes('application/json')) {
       const data = (await resp.json()) as { fallback?: boolean; reason?: string; text?: string };
       if (data.text && !data.fallback) {
-        const cleaned = extractHesitateMarker(data.text);
+        const cleaned = extractHesitateMarker(stripThinkingBlocks(data.text));
         const isEnMode = normalizeShiroChatLang(params.context.chatLanguage ?? DEFAULT_SHIRO_CHAT_LANGUAGE) === 'en';
         if (isEnMode && containsVietnameseText(cleaned.cleanText)) {
           return {
@@ -1249,7 +1727,7 @@ export async function streamShiroThought(params: {
 
     while (true) {
       if (Date.now() - t0 >= hardTimeout) {
-        fallbackReason = 'timeout_3_5s';
+        fallbackReason = 'timeout_deadline';
         break;
       }
       const { done, value } = await reader.read();
@@ -1262,8 +1740,12 @@ export async function streamShiroThought(params: {
         const ev = parseSseDeltaChunk(line);
         if (ev.delta) {
           fullText += ev.delta;
-          const partial = extractHesitateMarker(fullText);
-          params.onDelta?.(ev.delta, cleanOut(partial.cleanText));
+          const partial = extractHesitateMarker(stripThinkingBlocks(fullText, { hidePartialTag: true }));
+          const cleanPartial = cleanOut(partial.cleanText);
+          if (cleanPartial && cleanPartial !== lastCleanEmitted) {
+            lastCleanEmitted = cleanPartial;
+            params.onDelta?.(ev.delta, cleanPartial);
+          }
         }
         if (ev.fallback) {
           fallbackReason = ev.reason || 'fallback';
@@ -1276,7 +1758,7 @@ export async function streamShiroThought(params: {
       if (fallbackReason) break;
     }
 
-    const parsedFull = extractHesitateMarker(fullText);
+    const parsedFull = extractHesitateMarker(stripThinkingBlocks(fullText));
     if (parsedFull.cleanText) {
       const isEnMode = normalizeShiroChatLang(params.context.chatLanguage ?? DEFAULT_SHIRO_CHAT_LANGUAGE) === 'en';
       if (isEnMode && containsVietnameseText(parsedFull.cleanText)) {
@@ -1291,7 +1773,7 @@ export async function streamShiroThought(params: {
       return {
         text: cleanOut(parsedFull.cleanText),
         usedLlm: true,
-        fallbackReason: fallbackReason === 'timeout_3_5s' ? 'truncated_timeout' : '',
+        fallbackReason: fallbackReason === 'timeout_deadline' || fallbackReason === 'timeout_3_5s' ? 'truncated_timeout' : '',
         elapsedMs: Date.now() - t0,
         hasHesitate: parsedFull.hasHesitate,
       };
@@ -1305,10 +1787,10 @@ export async function streamShiroThought(params: {
     };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
-    const parsedFull = extractHesitateMarker(fullText);
+    const parsedFull = extractHesitateMarker(stripThinkingBlocks(fullText));
     if (parsedFull.cleanText) {
       return {
-        text: parsedFull.cleanText,
+        text: cleanOut(parsedFull.cleanText),
         usedLlm: true,
         fallbackReason: isAbort ? 'truncated_timeout' : 'stream_interrupted',
         elapsedMs: Date.now() - t0,
@@ -1318,7 +1800,7 @@ export async function streamShiroThought(params: {
     return {
       text: fallbackParsed.cleanText,
       usedLlm: false,
-      fallbackReason: isAbort ? 'timeout_3_5s' : 'network_error',
+      fallbackReason: isAbort ? 'timeout_deadline' : 'network_error',
       elapsedMs: Date.now() - t0,
       hasHesitate: fallbackParsed.hasHesitate,
     };

@@ -200,16 +200,22 @@ assertMatch('PLAN_SAFE_EVAL_TOL', /export const PLAN_SAFE_EVAL_TOL = ([\d.]+)/, 
 assertMatch('LATE_NIGHT_START_HOUR', /export const LATE_NIGHT_START_HOUR = (\d+)/, tsFacets, /^LATE_NIGHT_START_HOUR = (\d+)/m, pyFacets, Number, Number);
 assertMatch('LATE_NIGHT_END_HOUR', /export const LATE_NIGHT_END_HOUR = (\d+)/, tsFacets, /^LATE_NIGHT_END_HOUR = (\d+)/m, pyFacets, Number, Number);
 assertMatch('SINGLE_TURN_TOKEN_CEILING', /export const SINGLE_TURN_TOKEN_CEILING = (\d+)/, tsFacets, /^SINGLE_TURN_TOKEN_CEILING = (\d+)/m, pyFacets, Number, Number);
+assertMatch('BOND_GRUDGE_AFFINITY', /export const BOND_GRUDGE_AFFINITY = (-?\d+)/, tsFacets, /^BOND_GRUDGE_AFFINITY = (-?\d+)/m, pyFacets, Number, Number);
+assertMatch('BOND_RIVAL_DERE_AFFINITY', /export const BOND_RIVAL_DERE_AFFINITY = (\d+)/, tsFacets, /^BOND_RIVAL_DERE_AFFINITY = (\d+)/m, pyFacets, Number, Number);
+assertMatch('BOND_RIVAL_DERE_RESPECT', /export const BOND_RIVAL_DERE_RESPECT = (\d+)/, tsFacets, /^BOND_RIVAL_DERE_RESPECT = (\d+)/m, pyFacets, Number, Number);
+assertMatch('EPISODIC_MAX_LRU', /export const EPISODIC_MAX_LRU = (\d+)/, tsFacets, /^EPISODIC_MAX_LRU = (\d+)/m, pyFacets, Number, Number);
+assertMatch('EPISODIC_SUMMARY_MAX_WORDS', /export const EPISODIC_SUMMARY_MAX_WORDS = (\d+)/, tsFacets, /^EPISODIC_SUMMARY_MAX_WORDS = (\d+)/m, pyFacets, Number, Number);
+assertMatch('HABITS_MAX_COUNT', /export const HABITS_MAX_COUNT = (\d+)/, tsFacets, /^HABITS_MAX_COUNT = (\d+)/m, pyFacets, Number, Number);
 
 // 2) Verify Unified Cognitive Loop & Guardrail markers
 for (const [label, src, markers] of [
-  ['shiro_nim_client.py', pyNim, ['_NimKeepAliveClient', 'enable_thinking', 'reasoning_effort', 'milestone_tag', 'estimate_payload_tokens', 'SHIRO_SYSTEM_PROMPT_EN', 'OFFLINE_FALLBACK_EN', 'if_line']],
+  ['shiro_nim_client.py', pyNim, ['_NimKeepAliveClient', 'enable_thinking', 'reasoning_effort', 'milestone_tag', 'estimate_payload_tokens', 'SHIRO_SYSTEM_PROMPT_EN', 'OFFLINE_FALLBACK_EN', 'if_line', 'bond_memory_line']],
   ['human_logic.py', pyBrain, ['compute_opponent_exploit_bias', 'update_adaptive_gambit_weight', 'build_milestone_tag', 'classify_muscle_memory', 'muscle_memory_snap', 'select_shiro_flavor_move', 'compute_shiro_tempo_override', 'ShiroNeuralCore', 'neural_tag_vi']],
   ['local_upgrade_bridge.py', pyBridge, ['muscle_memory_snap', 'memory_double_take', 'DEFAULT_AUTO_PLAY_ON_BOOT', 'cursor_tremor_mult']],
   ['shiro_neural_core.py', pyNeural, ['step_liquid_ode', 'step_lif_spiking', 'apply_oja_plasticity', 'apply_sleep_consolidation', 'neural_tag_en']],
-  ['shiro_facets_plan.py', pyFacets, ['FacetController', 'build_greedy_short_plan', 'evaluate_plan_continuity', 'sanitize_facet_text', 'translate_if_line_en', 'COLD_PRODIGY', 'OPPORTUNITY_OVERRIDE']],
+  ['shiro_facets_plan.py', pyFacets, ['FacetController', 'build_greedy_short_plan', 'evaluate_plan_continuity', 'sanitize_facet_text', 'translate_if_line_en', 'COLD_PRODIGY', 'OPPORTUNITY_OVERRIDE', 'ensure_relational_schema_v4', 'format_bond_memory_block']],
   ['shiro_lichess_gate.py', pyLichess, ['ShiroLichessGate', 'ShiroLichessHomemade', 'LichessChatRateLimiter', 'sanitize_lichess_chat', 'upgrade_bot_account', 'run_uci_loop', 'LICHESS_BOT_TOKEN', 'ShiroBot/1.0', 'mirror_callback', 'filter_online_bots', 'matchmaker_tick']],
-  ['chess_assistant.py', pyMain, ['SCHEMA_VERSION = 3', 'PRAGMA journal_mode=WAL', 'PRAGMA user_version', 'opponent_weakness_profile', 'gambit_branch_stats', 'milestone_tag', 'neural_state', 'consolidate_sleep_memory', 'btn_chat_lang_tab', 'chat_language', 'voice_enabled', 'lbl_shiro_facet', 'move_history_uci', 'active_plan', 'btn_lichess_gate_tab', 'btn_open_lichess', 'lichess_gate_enabled', 'on_toggle_lichess_gate', 'update_lichess_spectator', 'detect_king_resign_or_flag_ex', 'detect_game_over_overlay']],
+  ['chess_assistant.py', pyMain, ['SCHEMA_VERSION = 4', 'PRAGMA journal_mode=WAL', 'PRAGMA user_version', 'opponent_weakness_profile', 'gambit_branch_stats', 'milestone_tag', 'neural_state', 'consolidate_sleep_memory', 'btn_chat_lang_tab', 'chat_language', 'voice_enabled', 'lbl_shiro_facet', 'move_history_uci', 'active_plan', 'btn_lichess_gate_tab', 'btn_open_lichess', 'lichess_gate_enabled', 'on_toggle_lichess_gate', 'update_lichess_spectator', 'detect_king_resign_or_flag_ex', 'detect_game_over_overlay', 'player_relationships', 'episodic_memories']],
 ]) {
   for (const mk of markers) {
     if (!src.includes(mk)) {

@@ -1,4 +1,9 @@
 # -*- coding: utf-8 -*-
+import os, sys
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 import io
 import json
 import os
@@ -221,6 +226,9 @@ def _build_minimal_chess_stub():
 
 
 class TestShiroNimClient(unittest.TestCase):
+    def setUp(self):
+        sn._DEFAULT_CIRCUIT_BREAKER.reset()
+
     def test_payload_disables_thinking_and_bounds_tokens(self):
         payload = sn.build_shiro_payload(
             tilt=7.2,
@@ -232,10 +240,14 @@ class TestShiroNimClient(unittest.TestCase):
             user_message="Dám thí Mã không em?",
             eval_text="+1.20",
         )
-        self.assertEqual(payload["model"], "qwen/qwen4-35b-a3b")
+        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-lightning-30b-a3b")
         self.assertTrue(payload["stream"])
-        self.assertEqual(payload["max_tokens"], 90)
-        self.assertEqual(payload["temperature"], 0.75)
+        self.assertEqual(payload["max_tokens"], 75)
+        self.assertEqual(payload["temperature"], 0.78)
+        self.assertEqual(payload["top_p"], 0.9)
+        self.assertEqual(payload["frequency_penalty"], 0.35)
+        self.assertEqual(payload["presence_penalty"], 0.15)
+        self.assertNotIn("enable_thinking", payload)
         self.assertEqual(payload["reasoning_effort"], "none")
         self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
         self.assertIn("Dám thí Mã không em?", payload["messages"][1]["content"])
@@ -544,7 +556,7 @@ class TestShiroNimClient(unittest.TestCase):
         self.assertEqual(sn.DEFAULT_CHAT_LANGUAGE, "en")
         self.assertFalse(sn.DEFAULT_VOICE_ENABLED)
 
-        with open("chess_overlay_config.json", encoding="utf-8") as f:
+        with open(os.path.join(_ROOT, "chess_overlay_config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         self.assertEqual(cfg.get("chat_language"), "en")
         self.assertIs(cfg.get("voice_enabled"), False)
@@ -608,6 +620,269 @@ class TestShiroNimClient(unittest.TestCase):
         self.assertFalse(sn.contains_vietnamese_text("Hmm, déjà vu hit me hard..."))
         self.assertTrue(sn.contains_vietnamese_text("Ủa thế này quen quen mà quên mất nhánh sau rồi"))
         self.assertTrue(sn.contains_vietnamese_text("Hihi anh coi chừng Vua nha~"))
+
+    def test_think_strip_retry_drop_reasoning_effort_and_safe_warning(self):
+        # 1) <think>...</think> and unclosed <think> stripping
+        self.assertEqual(
+            sn.strip_thinking_blocks("<think>hidden plan</think>Sharp move on f7!"),
+            "Sharp move on f7!",
+        )
+        self.assertEqual(
+            sn.strip_thinking_blocks("Locking Knight to f7.<think>unclosed tail..."),
+            "Locking Knight to f7.",
+        )
+        self.assertEqual(
+            sn.strip_thinking_blocks("Ready <thi", hide_partial_tag=True),
+            "Ready",
+        )
+
+        # 2) HTTP 400 rejecting reasoning_effort drops it and retries cleanly once without leaking API key
+        class _ErrResp:
+            status = 400
+            will_close = True
+            def read(self):
+                return b'{"error":"Extra inputs are not permitted: reasoning_effort"}'
+
+        sent_bodies = []
+        plan = [
+            _ErrResp(),
+            _FakeKeepAliveResponse([
+                'data: {"choices":[{"delta":{"content":"<think>let me think</think>"}}]}\n',
+                'data: {"choices":[{"delta":{"content":"Clean fork on f7!"}}]}\n',
+                "data: [DONE]\n",
+            ]),
+        ]
+
+        class _RecordingConn(_FakeHTTPSConnection):
+            def request(self, method, path, body=None, headers=None):
+                sent_bodies.append(json.loads(body.decode("utf-8")))
+                super().request(method, path, body=body, headers=headers)
+
+        ka = sn._NimKeepAliveClient(connection_factory=lambda _h, _p, _t: _RecordingConn(plan))
+        logs = []
+        deltas = []
+        res = sn.stream_shiro_thought(
+            api_key="nvapi-SECRET-KEY-XYZ",
+            payload=sn.build_shiro_payload(decided_move_desc="sending knight to f7"),
+            on_delta=lambda _d, full: deltas.append(full),
+            offline_fallback_text="fallback",
+            keep_alive_client=ka,
+            log_fn=logs.append,
+        )
+        self.assertTrue(res["used_llm"])
+        self.assertEqual(res["text"], "Clean fork on f7!")
+        self.assertEqual(len(sent_bodies), 2)
+        self.assertIn("reasoning_effort", sent_bodies[0])
+        self.assertNotIn("reasoning_effort", sent_bodies[1])
+        self.assertNotIn("enable_thinking", sent_bodies[0])
+        self.assertEqual(sent_bodies[1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertTrue(all("<think>" not in d.lower() for d in deltas))
+        self.assertTrue(any("HTTP 400" in ln for ln in logs))
+        self.assertTrue(all("SECRET-KEY-XYZ" not in ln for ln in logs))
+
+    def test_move_first_sync_plan_high_salience_and_anti_repetition(self):
+        # Move-First / Talk-Async plan
+        p_rich = sn.compute_talk_sync_plan(95.0, is_first_move=False)
+        self.assertFalse(p_rich["move_first_immediate"])
+        self.assertAlmostEqual(p_rich["wait_budget_sec"], 1.8)
+        self.assertAlmostEqual(p_rich["async_timeout_sec"], 4.5)
+
+        p_low = sn.compute_talk_sync_plan(42.0, is_first_move=False)
+        self.assertTrue(p_low["move_first_immediate"])
+        self.assertEqual(p_low["wait_budget_sec"], 0.0)
+        self.assertAlmostEqual(p_low["async_timeout_sec"], 4.5)
+
+        p_first = sn.compute_talk_sync_plan(180.0, is_first_move=True)
+        self.assertTrue(p_first["move_first_immediate"])
+        self.assertEqual(p_first["wait_budget_sec"], 0.0)
+
+        # High-salience gating suppresses routine quiet moves until interval 4
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, quiet_moves_since_last_talk=2),
+            (False, "calm_move_throttled"),
+        )
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, quiet_moves_since_last_talk=4),
+            (True, "periodic_quiet_talk"),
+        )
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, move_badge="??"),
+            (True, "salience_badge"),
+        )
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, is_gambit_sac=True),
+            (True, "salience_gambit_sac"),
+        )
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, eval_swing=-1.1),
+            (True, "salience_eval_swing"),
+        )
+        self.assertEqual(
+            sn.should_invoke_shiro_llm(ai_chat_enabled=True, has_api_key=True, secs_left=120, facet_switched=True),
+            (True, "salience_facet_shift"),
+        )
+
+        # 4-line [RECENT_LINES_DO_NOT_REPEAT] injection
+        hist = [
+            {"role": "assistant", "content": "Line one knight push."},
+            {"role": "assistant", "content": "Line two bishop pin."},
+            {"role": "assistant", "content": "Line three rook lift."},
+            {"role": "assistant", "content": "Line four queen check."},
+            {"role": "assistant", "content": "Line five pawn storm."},
+        ]
+        pl = sn.build_shiro_payload(
+            board_fact="Knight->f7 | cap:Pawn | check:none | tactic:fork",
+            recent_history=hist,
+            chat_language="en",
+        )
+        u_txt = pl["messages"][-1]["content"]
+        self.assertIn("[RECENT_LINES_DO_NOT_REPEAT]:", u_txt)
+        self.assertIn("Line five pawn storm.", u_txt)
+        self.assertIn("Line two bishop pin.", u_txt)
+        self.assertNotIn("Line one knight push.", u_txt)
+
+    def test_dynamic_offline_fallback_and_25_turn_non_repeating_shuffle_bag(self):
+        # Context-rich dynamic templates inject real piece/square/gambit/eval/plan
+        dyn_en = sn.build_offline_shiro_reply(
+            is_move_context=True,
+            board_fact="Knight→f7 | cap:Pawn | check:none | tactic:fork",
+            gambit_name="Muzio Gambit",
+            eval_text="+2.10",
+            if_line="If-Plan: if King moves, Rook swings.",
+            chat_language="en",
+        )
+        self.assertIn("Knight to f7", dyn_en)
+        self.assertIn("Pawn", dyn_en)
+        self.assertIn("+2.10", dyn_en)
+
+        # 25 consecutive EN dynamic fallback draws must produce 25 distinct lines
+        seen_en = {
+            sn.build_offline_shiro_reply(
+                is_move_context=True,
+                board_fact="Bishop→c4 | cap:none | check:none | tactic:none",
+                gambit_name="King's Gambit",
+                eval_text="+0.8",
+                chat_language="en",
+            )
+            for _ in range(25)
+        }
+        self.assertEqual(len(seen_en), 25)
+
+        # 25 consecutive VI dynamic fallback draws must produce 25 distinct lines
+        seen_vi = {
+            sn.build_offline_shiro_reply(
+                is_move_context=True,
+                board_fact="Mã→f3 | ăn:không | chiếu:không | chiến thuật:không",
+                gambit_name="Stafford Gambit",
+                eval_text="+0.5",
+                chat_language="vi",
+            )
+            for _ in range(25)
+        }
+        self.assertEqual(len(seen_vi), 25)
+
+    def test_multi_model_circuit_breaker_failover_and_overrides(self):
+        # 1) Default priority list & env/config override
+        self.assertEqual(
+            list(sn.DEFAULT_NIM_MODELS),
+            [
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ],
+        )
+        self.assertEqual(sn.SHIRO_MODEL, sn.DEFAULT_NIM_MODELS[0])
+        old_env = os.environ.pop("NVIDIA_NIM_MODEL", None)
+        try:
+            self.assertEqual(
+                sn.resolve_nim_models({"shiro_nim_model": "custom/fast-model"})[0],
+                "custom/fast-model",
+            )
+            os.environ["NVIDIA_NIM_MODEL"] = "env/priority-model"
+            resolved = sn.resolve_nim_models({"shiro_nim_model": "custom/fast-model"})
+            self.assertEqual(resolved[0], "env/priority-model")
+            self.assertEqual(resolved[1:], list(sn.DEFAULT_NIM_MODELS))
+        finally:
+            if old_env is not None:
+                os.environ["NVIDIA_NIM_MODEL"] = old_env
+            else:
+                os.environ.pop("NVIDIA_NIM_MODEL", None)
+
+        # 2) Circuit breaker cools down for 3 minutes and auto-reopens #1 afterwards
+        cb = sn.NimModelCircuitBreaker(cooldown_sec=180.0)
+        cb.mark_failed(sn.DEFAULT_NIM_MODELS[0], "http_503", now=1000.0)
+        self.assertTrue(cb.is_open(sn.DEFAULT_NIM_MODELS[0], now=1050.0))
+        self.assertEqual(cb.get_active_model(list(sn.DEFAULT_NIM_MODELS), now=1050.0), sn.DEFAULT_NIM_MODELS[1])
+        self.assertFalse(cb.is_open(sn.DEFAULT_NIM_MODELS[0], now=1181.0))
+        self.assertEqual(cb.get_active_model(list(sn.DEFAULT_NIM_MODELS), now=1181.0), sn.DEFAULT_NIM_MODELS[0])
+
+        # 3) Live stream failover #1 (HTTP 202 pending) -> #2 (HTTP 503) -> #3 (success)
+        class _StatusResp:
+            def __init__(self, status: int, body: bytes = b""):
+                self.status = status
+                self._body = body
+                self.will_close = True
+            def read(self):
+                return self._body
+
+        sent_models = []
+        class _RecordingConn(_FakeHTTPSConnection):
+            def request(self, method, path, body=None, headers=None):
+                sent_models.append(json.loads(body.decode("utf-8"))["model"])
+                super().request(method, path, body=body, headers=headers)
+
+        plan_ok_on_3 = [
+            _StatusResp(202, b'{"status":"pending"}'),
+            _StatusResp(503, b'{"error":"overloaded"}'),
+            _FakeKeepAliveResponse([
+                'data: {"choices":[{"delta":{"content":"Super-VL got your back!"}}]}\n',
+                "data: [DONE]\n",
+            ]),
+        ]
+        ka = sn._NimKeepAliveClient(connection_factory=lambda _h, _p, _t: _RecordingConn(plan_ok_on_3))
+        cb_live = sn.NimModelCircuitBreaker(cooldown_sec=180.0)
+        res = sn.stream_shiro_thought(
+            api_key="nvapi-TEST-KEY",
+            payload=sn.build_shiro_payload(decided_move_desc="knight to f7"),
+            offline_fallback_text="Offline fallback text",
+            keep_alive_client=ka,
+            circuit_breaker=cb_live,
+            models=list(sn.DEFAULT_NIM_MODELS),
+        )
+        self.assertTrue(res["used_llm"])
+        self.assertEqual(res["text"], "Super-VL got your back!")
+        self.assertEqual(res["active_model"], sn.DEFAULT_NIM_MODELS[2])
+        self.assertEqual(sent_models, list(sn.DEFAULT_NIM_MODELS))
+        self.assertTrue(cb_live.is_open(sn.DEFAULT_NIM_MODELS[0]))
+        self.assertTrue(cb_live.is_open(sn.DEFAULT_NIM_MODELS[1]))
+        self.assertFalse(cb_live.is_open(sn.DEFAULT_NIM_MODELS[2]))
+
+        # 4) All 3 models failing (429, 502, 504) -> Dynamic Offline Fallback
+        sent_models_all_fail = []
+        class _RecordingConnFail(_FakeHTTPSConnection):
+            def request(self, method, path, body=None, headers=None):
+                sent_models_all_fail.append(json.loads(body.decode("utf-8"))["model"])
+                super().request(method, path, body=body, headers=headers)
+
+        plan_all_fail = [
+            _StatusResp(429, b'{"error":"rate limit"}'),
+            _StatusResp(502, b'{"error":"bad gateway"}'),
+            _StatusResp(504, b'{"error":"gateway timeout"}'),
+        ]
+        ka_fail = sn._NimKeepAliveClient(connection_factory=lambda _h, _p, _t: _RecordingConnFail(plan_all_fail))
+        cb_fail = sn.NimModelCircuitBreaker(cooldown_sec=180.0)
+        res_off = sn.stream_shiro_thought(
+            api_key="nvapi-TEST-KEY",
+            payload=sn.build_shiro_payload(decided_move_desc="knight to f7"),
+            offline_fallback_text="Dynamic offline line",
+            keep_alive_client=ka_fail,
+            circuit_breaker=cb_fail,
+            models=list(sn.DEFAULT_NIM_MODELS),
+        )
+        self.assertFalse(res_off["used_llm"])
+        self.assertEqual(res_off["text"], "Dynamic offline line")
+        self.assertEqual(sent_models_all_fail, list(sn.DEFAULT_NIM_MODELS))
+        self.assertEqual(cb_fail.get_candidate_models(list(sn.DEFAULT_NIM_MODELS)), [])
 
 
 if __name__ == "__main__":

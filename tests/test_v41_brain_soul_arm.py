@@ -4,6 +4,11 @@ Unit tests for Phantom Chess v4.1 Brain-Soul-Arm + 4-Layer Safety Locks.
 Runs cleanly in environments without python-chess / numpy by installing minimal stubs.
 """
 
+import os, sys
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 import math
 import os
 import sqlite3
@@ -541,11 +546,12 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
             legacy.close()
 
             # Load AdaptiveMemory class AST directly from chess_assistant.py (avoids GUI/cv2 imports)
-            with open("chess_assistant.py", "r", encoding="utf-8") as f:
+            with open(os.path.join(_ROOT, "chess_assistant.py"), "r", encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename="chess_assistant.py")
             am_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AdaptiveMemory")
             mod = ast.Module(body=[am_node], type_ignores=[])
             import json
+            import shiro_facets_plan as _sfp_test
             ns = {
                 "os": os,
                 "json": json,
@@ -555,6 +561,7 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
                 "time": time,
                 "BASE_DIR": td,
                 "chess": sys.modules["chess"],
+                "_shiro_fp": _sfp_test,
             }
             exec(compile(mod, "chess_assistant.py", "exec"), ns)
             AdaptiveMemory = ns["AdaptiveMemory"]
@@ -563,7 +570,7 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
             try:
                 self.assertTrue(os.path.exists(f"{db_path}.bak"))
                 cur_ver = mem.conn.execute("PRAGMA user_version;").fetchone()[0]
-                self.assertEqual(cur_ver, 3)
+                self.assertEqual(cur_ver, 4)
                 jmode = str(mem.conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
                 self.assertEqual(jmode, "wal")
                 # Legacy rows preserved intact
@@ -572,6 +579,8 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
                 # Legacy mistake_memory gained missing columns safely
                 cols = {r[1] for r in mem.conn.execute("PRAGMA table_info(mistake_memory)").fetchall()}
                 self.assertTrue({"hit_count", "stability", "last_seen_game_id"}.issubset(cols))
+                v4_tables = {r[0] for r in mem.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertTrue({"player_relationships", "episodic_memories"}.issubset(v4_tables))
                 # New v4.2 tables functional
                 mem.record_opponent_weakness("pin", "kings_gambit", 5)
                 prof = mem.get_opponent_weakness_profile()

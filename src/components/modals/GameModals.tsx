@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy, Play, RotateCcw, Home, Sparkles, Zap } from 'lucide-react';
-import type { PostGameReviewData } from '../engine/shiroCoachReactor';
-import { ShiroAvatarSvg } from './ShiroCoachBubble';
+import type { PostGameReviewData } from '../../engine/shiroCoachReactor';
+import { ShiroAvatarSvg } from '../board/ShiroCoachBubble';
 
 interface PauseModalProps {
   open: boolean;
@@ -53,7 +53,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-transparent hover:bg-[#191E2A] text-[#A39E93] hover:text-[#EDEAE4] font-semibold text-sm cursor-pointer"
           >
             <Home className="w-4 h-4" />
-            <span>Về màn hình chính</span>
+            <span>Đóng &amp; về bàn cờ</span>
           </button>
         </div>
       </div>
@@ -215,7 +215,7 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
               className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#1C2230] hover:bg-[#252D3F] border border-[#EDEAE4]/10 text-[#A39E93] hover:text-[#EDEAE4] font-semibold text-xs cursor-pointer"
             >
               <Home className="w-3.5 h-3.5" />
-              <span>Màn hình chính</span>
+              <span>Về bàn cờ</span>
             </button>
           </div>
         </div>

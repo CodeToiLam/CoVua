@@ -318,16 +318,17 @@ test('humanMimicry v3.2: Fast-Path optimizes opening & forced moves with high mo
   assert.ok(forcedDec!.rawHumanSec <= 1.15);
 });
 
-test('pythonSuiteGenerator: generates all 7 local files wired to Maia3-79M, Brain/Soul/Arm, 24N LTC+LIF, Facets/Plan, Lichess Gate, Safety Locks, Stockfish Universal & .ico icon', () => {
+test('pythonSuiteGenerator: generates all 8 local files wired to Maia3-79M, Brain/Soul/Arm, 24N LTC+LIF, Facets/Plan, Hybrid NIM/Local Client, Lichess Gate, Safety Locks, Stockfish Universal & .ico icon', () => {
   const files = generateUpgradedPythonSuite({});
-  assert.equal(files.length, 7);
+  assert.equal(files.length, 8);
   assert.equal(files[0].filename, 'human_logic.py');
   assert.equal(files[1].filename, 'local_upgrade_bridge.py');
   assert.equal(files[2].filename, 'shiro_neural_core.py');
   assert.equal(files[3].filename, 'shiro_facets_plan.py');
-  assert.equal(files[4].filename, 'shiro_lichess_gate.py');
-  assert.equal(files[5].filename, 'generate_phantom_icon.py');
-  assert.equal(files[6].filename, 'build.bat');
+  assert.equal(files[4].filename, 'shiro_nim_client.py');
+  assert.equal(files[5].filename, 'shiro_lichess_gate.py');
+  assert.equal(files[6].filename, 'generate_phantom_icon.py');
+  assert.equal(files[7].filename, 'build.bat');
   assert.ok(files[0].code.includes('PERSONAL_OPENING_BOOK'));
   assert.ok(files[0].code.includes('SoulEngine'));
   assert.ok(files[0].code.includes('ArmCommand'));
@@ -340,10 +341,11 @@ test('pythonSuiteGenerator: generates all 7 local files wired to Maia3-79M, Brai
   assert.ok(files[1].code.includes('apply_phantom_app_icon'));
   assert.ok(files[2].code.includes('ShiroNeuralCore') && files[2].code.includes('step_liquid_ode'));
   assert.ok(files[3].code.includes('FacetController') && files[3].code.includes('build_greedy_short_plan'));
-  assert.ok(files[4].code.includes('ShiroLichessGate') && files[4].code.includes('ShiroLichessHomemade'));
-  assert.ok(files[5].code.includes('generate_phantom_ico'));
-  assert.ok(files[6].code.includes('--icon') && files[6].code.includes('phantom_chess.ico') && files[6].code.includes('--add-data'));
-  assert.ok(files[6].code.includes('local_upgrade_bridge'));
+  assert.ok(files[4].code.includes('DEFAULT_NIM_MODELS') && files[4].code.includes('stream_hybrid_shiro_thought'));
+  assert.ok(files[5].code.includes('ShiroLichessGate') && files[5].code.includes('ShiroLichessHomemade'));
+  assert.ok(files[6].code.includes('generate_phantom_ico'));
+  assert.ok(files[7].code.includes('--icon') && files[7].code.includes('phantom_chess.ico') && files[7].code.includes('--add-data'));
+  assert.ok(files[7].code.includes('local_upgrade_bridge'));
 });
 
 test('sigmaDriftCursor v3.2: Fitts Law scaling, 2nd-order ballistic inertia with velocity carry-over & release glide', () => {

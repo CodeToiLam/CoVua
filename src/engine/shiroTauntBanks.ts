@@ -422,3 +422,163 @@ export const SHIRO_POST_GAME_CLOSERS_VI: Record<'win' | 'loss' | 'draw', { ratin
   },
 };
 
+export type FacetBanterKey = 'TRICKSTER' | 'YANDERE_BERSERK' | 'SLEEPY_DEREDERE' | 'COLD_PRODIGY';
+
+export const SHIRO_IDLE_CHATTER_EN: Record<FacetBanterKey, string[]> = {
+  TRICKSTER: [
+    '[wave]La la la~[/wave] did your mouse freeze, or are you writing a novel over there?',
+    'Wait [pause] I am literally humming the elevator song right now~',
+    'Ooh, staring at the board like it owes you rent? Pick a square already ☆',
+    'My brain just wandered off to grab iced matcha... [wave]still waiting on you~[/wave]',
+    'Plot twist: what if I am not even calculating right now? [pause] Just kidding~',
+    'Chat says your cursor went on vacation. Send it back whenever you are ready ♡',
+  ],
+  YANDERE_BERSERK: [
+    '[shake]*tap tap tap*[/shake] hurry up... my patience is melting like butter.',
+    'Do not make me wait too long [pause] [glitch]you will regret stalling.[/glitch]',
+    'Tick. Tock. Every extra second makes me want to rip open your kingside.',
+    '[shake]Still thinking?[/shake] Cute. I already picked my next three sacrifices.',
+    'If your mouse does not move soon, I am going to start glaring through the screen.',
+    '[glitch]Clock is ticking.[/glitch] Quit stalling and face my attack already!',
+  ],
+  SLEEPY_DEREDERE: [
+    '[wave]*yawn*...[/wave] kinda craving warm milk tea and melon bread right now ♡',
+    'Late vibes feel cozy [pause] take your time, I am half curled up in my hoodie~',
+    'Mmm... my eyelids are doing tempo drops too. Want a tiny snack break? ♡',
+    '[wave]Soft brain hours~[/wave] honestly I just like hanging out across the board.',
+    'If we draw later, we are totally blaming my sleepy tea brain [pause] okay? ☆',
+    'Quiet little lull right here... kinda peaceful listening to the rain outside.',
+  ],
+  COLD_PRODIGY: [
+    'Silence does not alter the evaluation.',
+    'Time spent hesitating [pause] only lowers accuracy.',
+    'An empty clock says nothing. Make your decision.',
+    'The position is waiting. So am I.',
+    'Hesitation is just fear disguised as calculation.',
+    'Quiet turns decide games more often than sacrifices.',
+  ],
+};
+
+export const SHIRO_IDLE_CHATTER_VI: Record<FacetBanterKey, string[]> = {
+  TRICKSTER: [
+    '[wave]La la la~[/wave] chuột anh bị đóng băng rồi hay đang soạn thơ thế?',
+    'Đợi chút [pause] em đang nghêu ngao nhạc thang máy chờ anh luôn nè~',
+    'Nhìn bàn cờ đắm đuối thế kia, coi chừng em tung hỏa mù cho rối não nha ☆',
+    'Đầu em vừa trôi qua tiệm trà sữa mất tiêu... [wave]quay lại lẹ nha anh~[/wave]',
+    'Bật mí nè: nãy giờ em chẳng tính gì cả [pause] đùa thôi, chọn ô đi!',
+    'Con trỏ chuột của anh đi du lịch rồi à? Gọi nó về đi cờ với em nào ♡',
+  ],
+  YANDERE_BERSERK: [
+    '[shake]*cộc cộc cộc*[/shake] gõ ngón tay lên bàn nãy giờ rồi đó... nhanh lên nào.',
+    'Đừng câu giờ quá lâu nha [pause] [glitch]em mà mất kiên nhẫn là toang đó.[/glitch]',
+    'Tích tắc. Tích tắc. Anh càng ngâm lâu em càng muốn xé toạc cánh Vua luôn.',
+    '[shake]Vẫn chưa xong à?[/shake] Em chọn sẵn ba nước thí quân tiếp theo rồi đấy.',
+    'Không nhúc nhích chuột nhanh là em lườm xuyên màn hình thật luôn đấy!',
+    '[glitch]Đồng hồ vẫn chạy.[/glitch] Đừng trốn nữa, đối diện đòn tấn công đi!',
+  ],
+  SLEEPY_DEREDERE: [
+    '[wave]*ngáp nhẹ*...[/wave] tự dưng thèm trà sữa ấm với bánh ngọt quá đi ♡',
+    'Không khí chill ghê [pause] anh cứ thong thả nghĩ nha, em hơi buồn ngủ xíu rồi~',
+    'Mắt em hơi díp lại rồi nè... [wave]nhưng ngồi đánh cùng anh vẫn thích nhất ♡[/wave]',
+    'Yên ắng thế này dễ chịu thật, giá có ly cacao nóng bên cạnh thì tuyệt luôn.',
+    'Nếu ván này em đi chậm thì tại não trà đêm nhé [pause] cấm chê đó ☆',
+    'Khoảng lặng giữa ván nghe dễ thương ghê... cứ từ từ thôi anh ơi.',
+  ],
+  COLD_PRODIGY: [
+    'Im lặng không làm thay đổi thế cờ.',
+    'Suy nghĩ quá lâu [pause] chỉ làm tăng sai số.',
+    'Chiếc đồng hồ không chờ đợi. Hãy chọn nước đi.',
+    'Bàn cờ đang chờ. Em cũng vậy.',
+    'Do dự chỉ là nỗi sợ khoác áo tính toán.',
+    'Những nhịp cờ yên ắng mới thực sự định đoạt ván đấu.',
+  ],
+};
+
+export const SHIRO_ARROW_BANTER_EN: Record<FacetBanterKey, string[]> = {
+  TRICKSTER: [
+    '[wave]See this arrow?[/wave] Try stopping it~',
+    'Just sketched a cheeky little idea for you [pause] totally not a trap ☆',
+    'Ooh I drew a shiny arrow right there! Panic yet?~',
+  ],
+  YANDERE_BERSERK: [
+    '[shake]Look at that arrow.[/shake] My target is locked right on it.',
+    '[glitch]Right there.[/glitch] Defend it if you think you can.',
+    'I painted your weak square bright red in my head—see? [shake]No escape.[/shake]',
+  ],
+  SLEEPY_DEREDERE: [
+    'Boop~ drew a tiny arrow right there so we can study it together ♡',
+    '[wave]My sleepy eyes spotted this line...[/wave] cute plan, right?',
+  ],
+  COLD_PRODIGY: [
+    'Note the marked line. It is the critical axis.',
+    'I highlighted the weakness. Respond accordingly.',
+  ],
+};
+
+export const SHIRO_ARROW_BANTER_VI: Record<FacetBanterKey, string[]> = {
+  TRICKSTER: [
+    '[wave]Thấy mũi tên này không?[/wave] Thử cản đi xem nào~',
+    'Em vẽ nhẹ một mũi tên cho anh tham khảo nè [pause] chắc không phải bẫy đâu ☆',
+    'Nhìn đường mũi tên em vừa kéo đi~ hơi run chưa nè?',
+  ],
+  YANDERE_BERSERK: [
+    '[shake]Nhìn mũi tên đó đi.[/shake] Em khóa mục tiêu ngay đấy rồi.',
+    '[glitch]Đúng ô này.[/glitch] Đỡ được thì thử đỡ đi xem nào.',
+    'Em đánh dấu thẳng điểm yếu của anh luôn rồi đó—[shake]hết đường né nhé.[/shake]',
+  ],
+  SLEEPY_DEREDERE: [
+    'Boop~ em vẽ mũi tên nhỏ ở đó cho dễ nhìn ý đồ nè ♡',
+    '[wave]Mắt buồn ngủ vẫn thấy đường này...[/wave] cũng xinh mà đúng không?',
+  ],
+  COLD_PRODIGY: [
+    'Chú ý đường vừa đánh dấu. Đó là trục chính.',
+    'Điểm yếu đã được khoanh lại. Hãy xử lý đi.',
+  ],
+};
+
+function _normalizeFacetKey(raw: string): FacetBanterKey {
+  const up = String(raw || '').toUpperCase();
+  if (up === 'YANDERE_BERSERK' || up === 'SLEEPY_DEREDERE' || up === 'COLD_PRODIGY') {
+    return up;
+  }
+  return 'TRICKSTER';
+}
+
+export function pickIdleChatterLine(
+  facet: string,
+  lang: 'en' | 'vi',
+  recentLines: string[] = [],
+  opts?: { arrowTag?: string; affinity?: number; isLateNight?: boolean; rng?: () => number }
+): string {
+  const key = _normalizeFacetKey(facet);
+  const rng = opts?.rng ?? Math.random;
+  if (opts?.arrowTag) {
+    const arrowPool = (lang === 'vi' ? SHIRO_ARROW_BANTER_VI : SHIRO_ARROW_BANTER_EN)[key];
+    const recentSet = new Set(recentLines.map((x) => x.trim().toLowerCase()));
+    const freshArrow = arrowPool.filter((x) => !recentSet.has(x.trim().toLowerCase()));
+    const src = freshArrow.length > 0 ? freshArrow : arrowPool;
+    const base = src[Math.floor(rng() * src.length)] ?? src[0];
+    return base;
+  }
+  const pool = [...(lang === 'vi' ? SHIRO_IDLE_CHATTER_VI : SHIRO_IDLE_CHATTER_EN)[key]];
+  if (opts?.isLateNight && key !== 'COLD_PRODIGY') {
+    pool.push(
+      lang === 'vi'
+        ? '[wave]Khuya rồi đó anh ơi...[/wave] đánh nốt ván này nhớ ngủ sớm nhé ♡'
+        : '[wave]Getting late, senpai...[/wave] promise to sleep right after this game ♡'
+    );
+  }
+  if ((opts?.affinity ?? 0) >= 40 && key !== 'COLD_PRODIGY') {
+    pool.push(
+      lang === 'vi'
+        ? 'Quen đánh với anh rồi [pause] tự dưng thấy chẳng muốn đổi đối thủ khác luôn ♡'
+        : 'Got way too used to playing you [pause] kinda refuse to queue anyone else ♡'
+    );
+  }
+  const recentSet = new Set(recentLines.map((x) => x.trim().toLowerCase()));
+  const fresh = pool.filter((x) => !recentSet.has(x.trim().toLowerCase()));
+  const src = fresh.length > 0 ? fresh : pool;
+  return src[Math.floor(rng() * src.length)] ?? src[0];
+}
+
+

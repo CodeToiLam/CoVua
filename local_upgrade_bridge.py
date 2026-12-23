@@ -1052,6 +1052,109 @@ def execute_arm_command(
     return False, "missing_execute_human_move"
 
 
+ARROW_ENABLE_CLOCK_SEC = 45.0
+ARROW_AUTO_DISABLE_CLOCK_SEC = 35.0
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+
+
+def sketch_intent_arrows(
+    auto_player_cls,
+    arrows: list[tuple[str, str]],
+    roi: dict,
+    flipped: bool,
+    secs_left: float = 180.0,
+    lichess_gate_enabled: bool = False,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+) -> tuple[bool, str, str]:
+    """
+    Ve 1-2 mui ten / khoanh o y do kieu Chess.com bang keo chuot phai (rightDown -> SigmaDrift -> rightUp).
+    - Tu khoa cung khi Lichess Bot Gate dang bat (khong dung chuot that!).
+    - Chi ve khi dong ho >= 45s (tu ngung neu < 35s).
+    - 4-Layer Safety Guard: bbox ROI + abort_check (ESC/F12 + Human-Touch Drift).
+    - BAT BUOC goi rightUp() trong khoi finally neu rightDown da kich hoat, khong bao gio ket phim chuot phai!
+    """
+    if lichess_gate_enabled:
+        return False, "blocked_lichess_gate_active", ""
+    if not allow_non_nt_for_test and os.name != "nt":
+        return False, "unsupported_os", ""
+    if not arrows:
+        return False, "empty_arrows", ""
+    if float(secs_left or 0.0) < ARROW_ENABLE_CLOCK_SEC:
+        return False, "low_clock_auto_disabled", ""
+    if not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        return False, "bbox_guard_missing_roi", ""
+    if abort_check and abort_check():
+        return False, "aborted_before_sketch", ""
+
+    lock = getattr(auto_player_cls, "_mouse_lock", None)
+    acquired = False
+    if lock is not None:
+        acquired = bool(lock.acquire(blocking=False))
+        if not acquired:
+            return False, "mouse_lock_busy", ""
+
+    drawn: list[tuple[str, str]] = []
+    send_input = getattr(auto_player_cls, "_send_mouse_input", None)
+    if not callable(send_input):
+        if acquired and lock is not None:
+            lock.release()
+        return False, "missing_send_mouse_input", ""
+
+    try:
+        for from_sq, to_sq in list(arrows)[:2]:
+            f_clean = str(from_sq or "").strip().lower()
+            t_clean = str(to_sq or "").strip().lower()
+            if len(f_clean) != 2 or len(t_clean) != 2:
+                continue
+            if abort_check and abort_check():
+                return False, "aborted_during_sketch", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+            try:
+                sq_from = chess.parse_square(f_clean) if chess is not None else f_clean
+                sq_to = chess.parse_square(t_clean) if chess is not None else t_clean
+            except Exception:
+                continue
+            x1, y1 = auto_player_cls.square_to_screen_xy(sq_from, roi, flipped, jitter=0.04)
+            x2, y2 = auto_player_cls.square_to_screen_xy(sq_to, roi, flipped, jitter=0.04)
+            if not (is_point_in_board_bbox(x1, y1, roi) and is_point_in_board_bbox(x2, y2, roi)):
+                if callable(on_safety_trip):
+                    on_safety_trip("bbox_guard_arrow_out_of_board")
+                return False, "bbox_guard_out_of_board", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+
+            # Di chuyen toi tam o bat dau
+            ok_start = bool(auto_player_cls.smooth_move_to(x1, y1, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False))
+            if not ok_start or (abort_check and abort_check()):
+                return False, "aborted_moving_to_arrow_start", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+
+            # Right-button drag with IRONCLAD finally release
+            right_is_down = False
+            try:
+                send_input(MOUSEEVENTF_RIGHTDOWN)
+                right_is_down = True
+                if f_clean != t_clean:
+                    if abort_check and abort_check():
+                        return False, "aborted_during_right_drag", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+                    ok_drag = bool(auto_player_cls.smooth_move_to(x2, y2, 0.18, abort_check=abort_check, carry_inertia=False, allow_overshoot=False))
+                    if not ok_drag:
+                        return False, "aborted_during_right_drag", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+                drawn.append((f_clean, t_clean))
+            finally:
+                if right_is_down:
+                    try:
+                        send_input(MOUSEEVENTF_RIGHTUP)
+                    except Exception:
+                        pass
+
+        tag = f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else ""
+        return bool(drawn), ("sketched" if drawn else "no_valid_arrows"), tag
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+
 def install_ballistic_mouse_upgrade(auto_player_cls):
     """
     Nang cap HumanAutoPlayer cua cac ban chess_assistant.py len Ballistic Inertia v4.1:

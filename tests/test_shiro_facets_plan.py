@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """Unit tests for shiro_facets_plan.py & compact <220 token Qwen4 prompt ceiling."""
 
+import os, sys
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from dataclasses import dataclass
 import random
 import re

@@ -1,6 +1,11 @@
 # -*- coding: utf-8 -*-
 """Mock unit tests for shiro_lichess_gate.py (ND-JSON, rate-limit, chat sanitize, upgrade, Homemade, UCI)."""
 
+import os, sys
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
 from dataclasses import dataclass
 import io
 import json
@@ -439,6 +444,7 @@ class TestShiroLichessGate(unittest.TestCase):
             {"username": "StockfishGod", "title": "BOT", "perfs": {"blitz": {"rating": 3200}}},
             {"username": "RandomMoverBot", "title": "BOT", "perfs": {"blitz": {"rating": 1000}}},
             {"username": "BusyBot", "title": "BOT", "playing": True, "perfs": {"blitz": {"rating": 1700}}},
+            {"username": "MaxedOutBot", "title": "BOT", "botGames": {"maxedOut": True}, "perfs": {"blitz": {"rating": 1755}}},
             {"username": "MaiaBot1900", "title": "BOT", "perfs": {"blitz": {"rating": 1900}}},
             {"username": "CasualBot1720", "title": "BOT", "perfs": {"blitz": {"rating": 1720}}},
             {"username": "JustPlayedBot", "title": "BOT", "perfs": {"blitz": {"rating": 1760}}},
@@ -449,6 +455,7 @@ class TestShiroLichessGate(unittest.TestCase):
             shiro_elo=None,
             speed="blitz",
             exclude_usernames={"JustPlayedBot"},
+            shuffle=False,
         )
         self.assertEqual([c["_match_username"] for c in cands], ["CasualBot1720", "MaiaBot1900"])
         cands2 = slg.filter_online_bots(
@@ -456,9 +463,209 @@ class TestShiroLichessGate(unittest.TestCase):
             bot_username="ShiroTestBot",
             shiro_elo=1850,
             speed="blitz",
-            rating_window=300,
+            rating_window=350,
+            shuffle=False,
         )
         self.assertEqual([c["_match_username"] for c in cands2], ["MaiaBot1900", "JustPlayedBot", "CasualBot1720"])
+
+    def test_online_bots_ndjson_short_timeout_and_early_close(self):
+        captured: dict = {}
+        closed = {"flag": False}
+
+        def _fake_iter(path, stop_event=None, timeout=None):
+            captured["path"] = path
+            captured["timeout"] = timeout
+            try:
+                yield {"username": "BotOne", "title": "BOT"}
+                yield {"username": "BotTwo", "title": "BOT"}
+                yield {"username": "BotThree", "title": "BOT"}
+            finally:
+                closed["flag"] = True
+
+        cli = slg.LichessHttpClient(token="tok")
+        cli.iter_ndjson = _fake_iter  # type: ignore[method-assign]
+        bots = cli.list_online_bots(nb=2)
+        self.assertEqual(len(bots), 2)
+        self.assertEqual(captured["path"], "/bot/online?nb=2")
+        self.assertEqual(captured["timeout"], (5.0, 10.0))
+        self.assertNotEqual(captured["timeout"], slg.STREAM_TIMEOUT_SEC)
+        self.assertTrue(closed["flag"])
+
+    def test_filter_online_bots_provisional_and_group_shuffle(self):
+        sample = [
+            {"username": "NearA", "title": "BOT", "perfs": {"blitz": {"rating": 1800}}},
+            {"username": "NearB", "title": "BOT", "perfs": {"blitz": {"rating": 1820}}},
+            {"username": "MidA", "title": "BOT", "perfs": {"blitz": {"rating": 2050}}},
+            {"username": "FarProvOnly", "title": "BOT", "perfs": {"blitz": {"rating": 2300}}},
+            {"username": "DisabledBot", "title": "BOT", "disabled": True, "perfs": {"blitz": {"rating": 1800}}},
+            {"username": "TosBot", "title": "BOT", "tosViolation": True, "perfs": {"blitz": {"rating": 1800}}},
+            {"username": "QuotaFullBot", "title": "BOT", "botGames": {"maxedOut": True}, "perfs": {"blitz": {"rating": 1800}}},
+        ]
+        # Stable rating -> ±350 excludes FarProvOnly (+500)
+        stable = slg.filter_online_bots(
+            sample,
+            shiro_elo=1800,
+            shiro_elo_provisional=False,
+            speed="blitz",
+            shuffle_fn=lambda lst: lst.reverse(),
+        )
+        names_stable = [c["_match_username"] for c in stable]
+        # Group 0 (NearA, NearB) comes before Group 1 (MidA), and Near group was reversed by shuffle_fn
+        self.assertEqual(names_stable, ["NearB", "NearA", "MidA"])
+        self.assertNotIn("FarProvOnly", names_stable)
+
+        # Provisional rating -> ±600 includes FarProvOnly (+500) in furthest bucket
+        prov = slg.filter_online_bots(
+            sample,
+            shiro_elo=1800,
+            shiro_elo_provisional=True,
+            speed="blitz",
+            shuffle_fn=lambda lst: None,
+        )
+        self.assertIn("FarProvOnly", [c["_match_username"] for c in prov])
+
+    def test_auto_match_http_400_fast_retry_and_45min_blacklist(self):
+        class _Quota400Client(_FakeLichessClient):
+            def create_challenge(self, username: str, **kwargs):
+                self.calls.append(("create_challenge", (username,), kwargs))
+                if username == "BotQuotaFull":
+                    return {"ok": False, "status": 400, "error": {"error": "Opponent exceeded 100 bot games today"}}
+                return {"ok": True, "data": {"challenge": {"id": "ch_ok_1"}}}
+
+        bots = [
+            {"username": "BotQuotaFull", "title": "BOT", "perfs": {"blitz": {"rating": 1750}}},
+            {"username": "BotReady", "title": "BOT", "perfs": {"blitz": {"rating": 1760}}},
+        ]
+        cli = _Quota400Client(online_bots=bots)
+        clock = _FakeClock(500.0)
+        logs: list[str] = []
+        gate = slg.ShiroLichessGate(
+            client=cli,
+            bot_username="ShiroTestBot",
+            auto_matchmaking=True,
+            shiro_elo=1750,
+            clock_fn=clock,
+            rng_fn=lambda lo, hi: 3.0,
+            log_callback=logs.append,
+        )
+        # Force deterministic candidate order via monkeypatch of random.shuffle inside module
+        orig_shuffle = slg.random.shuffle
+        slg.random.shuffle = lambda _lst: None  # type: ignore[assignment]
+        try:
+            r1 = gate.matchmaker_tick()
+            self.assertEqual(r1["action"], "challenge_failed")
+            self.assertEqual(r1["target"], "BotQuotaFull")
+            self.assertEqual(r1["status"], 400)
+            self.assertIn("botquotafull", gate.declined_or_unavailable_bots)
+            self.assertAlmostEqual(gate.declined_or_unavailable_bots["botquotafull"], 500.0 + 45 * 60.0)
+            self.assertAlmostEqual(gate.get_cooldown_remaining(), 3.0)
+            self.assertTrue(any("HTTP 400" in m and "blacklist 45 phút" in m for m in logs))
+
+            # Fast-retry after 3.1s picks BotReady (NOT waiting 25-35s!)
+            clock.advance(3.1)
+            r2 = gate.matchmaker_tick()
+            self.assertEqual(r2["action"], "challenged")
+            self.assertEqual(r2["target"], "BotReady")
+            self.assertTrue(any("[Auto-Match] Đã tải 2 bot online (1 bot hợp lệ) -> Đang thách đấu @BotReady (3+2, rated)..." in m for m in logs))
+        finally:
+            slg.random.shuffle = orig_shuffle  # type: ignore[assignment]
+
+    def test_auto_match_http_429_daily_limit_and_rate_limit_backoff(self):
+        class _Client429(_FakeLichessClient):
+            def __init__(self, online_bots, err_payload):
+                super().__init__(online_bots=online_bots)
+                self.err_payload = err_payload
+
+            def create_challenge(self, username: str, **kwargs):
+                self.calls.append(("create_challenge", (username,), kwargs))
+                return {"ok": False, "status": 429, "error": self.err_payload}
+
+        bots = [{"username": "BotTarget", "title": "BOT", "perfs": {"blitz": {"rating": 1750}}}]
+        clock = _FakeClock(1000.0)
+        logs: list[str] = []
+        statuses: list[dict] = []
+
+        # Daily limit bot.vsBot.day -> stops Auto-Match immediately with clear UI message
+        gate = slg.ShiroLichessGate(
+            client=_Client429(bots, {"error": "Limit reached: bot.vsBot.day"}),
+            bot_username="ShiroTestBot",
+            auto_matchmaking=True,
+            clock_fn=clock,
+            log_callback=logs.append,
+            status_callback=statuses.append,
+        )
+        r_day = gate.matchmaker_tick()
+        self.assertEqual(r_day["action"], "daily_limit_reached")
+        self.assertTrue(r_day["daily_limit_hit"])
+        self.assertFalse(gate.auto_matchmaking)
+        self.assertEqual(gate.status_text, "Đã chạm giới hạn 100 ván Bot-vs-Bot/ngày của Lichess")
+        self.assertTrue(any("100 ván Bot-vs-Bot/ngày" in m for m in logs))
+        self.assertTrue(statuses[-1]["daily_limit_hit"])
+
+        # Regular HTTP 429 -> stays ON, backs off 60s
+        logs2: list[str] = []
+        gate2 = slg.ShiroLichessGate(
+            client=_Client429(bots, {"error": "Too many requests"}),
+            bot_username="ShiroTestBot",
+            auto_matchmaking=True,
+            clock_fn=clock,
+            log_callback=logs2.append,
+        )
+        r_rl = gate2.matchmaker_tick()
+        self.assertEqual(r_rl["action"], "challenge_failed")
+        self.assertFalse(r_rl["daily_limit_hit"])
+        self.assertTrue(gate2.auto_matchmaking)
+        self.assertAlmostEqual(gate2.get_cooldown_remaining(), 60.0)
+        self.assertTrue(any("backoff 60s" in m for m in logs2))
+
+    def test_auto_match_decline_reason_blacklist_and_rated_auto_flip(self):
+        clock = _FakeClock(2000.0)
+        logs: list[str] = []
+        gate = slg.ShiroLichessGate(
+            client=_FakeLichessClient(),
+            bot_username="ShiroTestBot",
+            auto_matchmaking=True,
+            rated=True,
+            rated_locked=False,
+            clock_fn=clock,
+            log_callback=logs.append,
+        )
+        # 4 consecutive declines with declineReasonKey="casual" -> auto-flips rated True -> False
+        for i in range(1, 5):
+            ch = gate.challenge_player(f"BotDecline{i}", is_auto=True, now_ts=clock())
+            self.assertTrue(ch["ok"])
+            r = gate.handle_event(
+                {
+                    "type": "challengeDeclined",
+                    "challenge": {"id": ch["challenge_id"], "declineReasonKey": "casual"},
+                },
+                now_ts=clock(),
+            )
+            self.assertEqual(r["reason"], "casual")
+            self.assertEqual(r["cooldown_s"], 2.5)
+            self.assertEqual(r["blacklisted_s"], 30 * 60)
+            self.assertIn(f"botdecline{i}", gate.declined_or_unavailable_bots)
+            clock.advance(3.0)
+        self.assertFalse(gate.rated)
+        self.assertTrue(any("tự động đảo rated -> casual" in m for m in logs))
+
+        # When rated_locked=True, MUST NOT auto-flip even after 4 declines
+        gate_locked = slg.ShiroLichessGate(
+            client=_FakeLichessClient(),
+            bot_username="ShiroTestBot",
+            auto_matchmaking=True,
+            rated=True,
+            rated_locked=True,
+            clock_fn=clock,
+        )
+        for i in range(1, 5):
+            ch = gate_locked.challenge_player(f"BotLock{i}", is_auto=True, now_ts=clock())
+            gate_locked.handle_event(
+                {"type": "challengeDeclined", "challenge": {"id": ch["challenge_id"], "declineReasonKey": "casual"}},
+                now_ts=clock(),
+            )
+            clock.advance(3.0)
+        self.assertTrue(gate_locked.rated)
 
     def test_auto_matchmaker_cooldowns_timeout_and_human_priority(self):
         bots = [
@@ -470,49 +677,61 @@ class TestShiroLichessGate(unittest.TestCase):
         clock = _FakeClock(1000.0)
         spectator_events: list[dict] = []
         chat_logs: list[dict] = []
+        logs: list[str] = []
         gate = slg.ShiroLichessGate(
             client=cli,
             bot_username="ShiroTestBot",
             auto_matchmaking=False,
             time_control="5+3",
             clock_fn=clock,
-            rng_fn=lambda lo, hi: 30.0,
+            rng_fn=lambda lo, hi: 3.0,
             spectator_callback=spectator_events.append,
             chat_log_callback=chat_logs.append,
+            log_callback=logs.append,
         )
-        self.assertEqual(gate.matchmaker_tick()["action"], "disabled")
-        gate.set_auto_matchmaking(True)
-        r1 = gate.matchmaker_tick()
-        self.assertEqual(r1["action"], "challenged")
-        self.assertEqual(r1["target"], "BotAlpha")
-        clock.advance(10.0)
-        self.assertEqual(gate.matchmaker_tick()["action"], "waiting_accept")
-        clock.advance(slg.CHALLENGE_PENDING_TIMEOUT_SEC)
-        r_to = gate.matchmaker_tick()
-        self.assertEqual(r_to["action"], "cancelled")
-        self.assertEqual(r_to["cooldown_s"], 30.0)
-        clock.advance(15.0)
-        self.assertEqual(gate.matchmaker_tick()["action"], "cooldown")
-        clock.advance(16.0)
-        r2 = gate.matchmaker_tick()
-        self.assertEqual(r2["action"], "challenged")
-        self.assertEqual(r2["target"], "BotBeta")
-        r_dec = gate.handle_event({"type": "challengeDeclined", "challenge": {"id": r2["challenge_id"]}})
-        self.assertEqual(r_dec["action"], "outgoing_closed")
-        r_start = gate.handle_event({"type": "gameStart", "game": {"gameId": "AbCd1234", "opponent": {"username": "BotBeta"}}})
-        self.assertEqual(r_start["live_game_url"], "https://lichess.org/AbCd1234")
-        self.assertTrue(gate.spectator_active)
-        self.assertEqual(gate.matchmaker_tick()["action"], "busy")
-        gate.handle_game_event("AbCd1234", {"type": "gameFull", "id": "AbCd1234", "initialFen": "startpos", "white": {"name": "ShiroTestBot"}, "black": {"name": "BotBeta"}, "state": {"type": "gameState", "moves": "e2e4", "wtime": 295000, "btime": 298000, "status": "started"}})
-        self.assertIn("e2e4", gate.current_moves)
-        self.assertTrue(gate.current_pgn)
-        gate.handle_game_event("AbCd1234", {"type": "chatLine", "room": "player", "username": "BotBeta", "text": "gl hf"})
-        self.assertTrue(any(e["role"] == "user" and e["text"] == "gl hf" for e in chat_logs))
-        r_fin = gate.handle_event({"type": "gameFinish", "game": {"gameId": "AbCd1234"}})
-        self.assertEqual(r_fin["cooldown_s"], 20.0)
-        self.assertFalse(gate.spectator_active)
-        r_human = gate.handle_event({"type": "challenge", "challenge": {"id": "hum1", "speed": "blitz", "variant": {"key": "standard"}}})
-        self.assertEqual(r_human["action"], "accepted")
+        orig_shuffle = slg.random.shuffle
+        slg.random.shuffle = lambda _lst: None  # type: ignore[assignment]
+        try:
+            self.assertEqual(gate.matchmaker_tick()["action"], "disabled")
+            gate.set_auto_matchmaking(True)
+            r1 = gate.matchmaker_tick()
+            self.assertEqual(r1["action"], "challenged")
+            self.assertEqual(r1["target"], "BotAlpha")
+            self.assertTrue(any("[Auto-Match] Đã tải 3 bot online (2 bot hợp lệ) -> Đang thách đấu @BotAlpha (5+3, rated)..." in m for m in logs))
+            clock.advance(8.0)
+            self.assertEqual(gate.matchmaker_tick()["action"], "waiting_accept")
+            # At 12s -> auto-cancel ghost challenge + blacklist 20m + fast-retry 2.5s
+            clock.advance(4.0)
+            r_to = gate.matchmaker_tick()
+            self.assertEqual(r_to["action"], "cancelled")
+            self.assertEqual(r_to["cooldown_s"], 2.5)
+            self.assertEqual(r_to["blacklisted_s"], 20 * 60)
+            self.assertIn(("cancel_challenge", (r1["challenge_id"],), {}), cli.calls)
+            clock.advance(1.5)
+            self.assertEqual(gate.matchmaker_tick()["action"], "cooldown")
+            clock.advance(1.5)
+            r2 = gate.matchmaker_tick()
+            self.assertEqual(r2["action"], "challenged")
+            self.assertEqual(r2["target"], "BotBeta")
+            r_dec = gate.handle_event({"type": "challengeDeclined", "challenge": {"id": r2["challenge_id"], "declineReasonKey": "timeControl"}})
+            self.assertEqual(r_dec["action"], "outgoing_closed")
+            self.assertEqual(r_dec["reason"], "timeControl")
+            r_start = gate.handle_event({"type": "gameStart", "game": {"gameId": "AbCd1234", "opponent": {"username": "BotBeta"}}})
+            self.assertEqual(r_start["live_game_url"], "https://lichess.org/AbCd1234")
+            self.assertTrue(gate.spectator_active)
+            self.assertEqual(gate.matchmaker_tick()["action"], "busy")
+            gate.handle_game_event("AbCd1234", {"type": "gameFull", "id": "AbCd1234", "initialFen": "startpos", "white": {"name": "ShiroTestBot"}, "black": {"name": "BotBeta"}, "state": {"type": "gameState", "moves": "e2e4", "wtime": 295000, "btime": 298000, "status": "started"}})
+            self.assertIn("e2e4", gate.current_moves)
+            self.assertTrue(gate.current_pgn)
+            gate.handle_game_event("AbCd1234", {"type": "chatLine", "room": "player", "username": "BotBeta", "text": "gl hf"})
+            self.assertTrue(any(e["role"] == "user" and e["text"] == "gl hf" for e in chat_logs))
+            r_fin = gate.handle_event({"type": "gameFinish", "game": {"gameId": "AbCd1234"}})
+            self.assertEqual(r_fin["cooldown_s"], 20.0)
+            self.assertFalse(gate.spectator_active)
+            r_human = gate.handle_event({"type": "challenge", "challenge": {"id": "hum1", "speed": "blitz", "variant": {"key": "standard"}}})
+            self.assertEqual(r_human["action"], "accepted")
+        finally:
+            slg.random.shuffle = orig_shuffle  # type: ignore[assignment]
 
     def test_manual_challenge_specific_username_validation(self):
         cli = _FakeLichessClient()

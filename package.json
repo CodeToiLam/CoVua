@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "verify:all": "npm run lint && npx --yes tsx --test src/engine/shiroTalkEngine.test.ts src/engine/shiroFacetsPlan.test.ts src/engine/shiroCoachReactor.test.ts src/engine/brainSoulArm.test.ts src/engine/shiroAgency.test.ts src/engine/shiroNeuralCore.test.ts src/engine/chessEngine.test.ts && python -m py_compile shiro_nim_client.py shiro_neural_core.py shiro_facets_plan.py shiro_lichess_gate.py human_logic.py local_upgrade_bridge.py chess_assistant.py test_shiro_nim.py test_shiro_facets_plan.py test_shiro_lichess_gate.py test_v41_brain_soul_arm.py && python -m unittest -v test_shiro_nim.py test_shiro_facets_plan.py test_shiro_lichess_gate.py test_v41_brain_soul_arm.py && node scripts/verify_parity.mjs && npm run build"
+    "verify:all": "npm run lint && npx --yes tsx --test src/engine/shiroTalkEngine.test.ts src/engine/shiroFacetsPlan.test.ts src/engine/shiroCoachReactor.test.ts src/engine/brainSoulArm.test.ts src/engine/shiroAgency.test.ts src/engine/shiroNeuralCore.test.ts src/engine/chessEngine.test.ts src/engine/shiroRelationalMemory.test.ts src/engine/shiroDialogueTags.test.ts src/engine/shiroIntentArrows.test.ts && python3 -m py_compile shiro_nim_client.py shiro_neural_core.py shiro_facets_plan.py shiro_lichess_gate.py human_logic.py local_upgrade_bridge.py chess_assistant.py tests/test_*.py && python3 -m unittest discover -s tests -p \"test_*.py\" -v && node scripts/verify_parity.mjs && npm run build"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
