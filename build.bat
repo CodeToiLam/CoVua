@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title Dong Goi Chess Assistant v4.1 (Brain-Soul-Arm + 4-Layer Safety + Maia3-79M + Stockfish Universal)
+title Dong Goi Shiro v4.6 (HumanThinkClock + Grudge Puzzles v5 + Avatar 60 FPS)
 
 cd /d "%~dp0"
 
 echo ======================================================================
-echo   DONG GOI CHESS ASSISTANT v4.1 (MAIA3-79M + BRAIN/SOUL/ARM + SAFETY)
+echo   DONG GOI SHIRO v4.6 (MAIA3-79M + BRAIN/SOUL/ARM + QWEBP AVATAR)
 echo ======================================================================
 echo.
 
@@ -81,8 +81,23 @@ if %errorlevel% neq 0 (
 
 taskkill /F /IM "ChessAssistant.exe" >nul 2>nul
 
+set "AVATAR_ARGS="
+if exist "public\assets\shiro_clips" (
+    echo [OK] Da tim thay thu muc clips: public\assets\shiro_clips
+    set "AVATAR_ARGS=--add-data "%~dp0public\assets\shiro_clips;public\assets\shiro_clips""
+)
+
+:: Tu dong do tim plugin qwebp.dll cua PyQt6 de ho tro animated WebP alpha 60 FPS
+set "QWEBP_ARGS="
+for /f "usebackq delims=" %%I in (`%PY_CMD% -c "import os, PyQt6.QtCore as c; p = os.path.join(c.QLibraryInfo.path(c.QLibraryInfo.LibraryPath.PluginsPath), 'imageformats', 'qwebp.dll'); print(p if os.path.exists(p) else '')" 2^>nul`) do (
+    if not "%%I"=="" (
+        echo [OK] Da nhung plugin anh dong PyQt6: %%I
+        set "QWEBP_ARGS=--add-binary "%%I;PyQt6\Qt6\plugins\imageformats""
+    )
+)
+
 echo.
-echo [DONG GOI] Dang bien dich ChessAssistant.exe (v4.1 + Brain-Soul-Arm + 4-Layer Safety Locks)...
+echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.6 + qwebp + Safety Locks)...
 %PY_CMD% -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -90,6 +105,8 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (v4.1 + Brain-Soul-Arm + 4-Lay
     --windowed ^
     --name "ChessAssistant" ^
     %ICON_ARGS% ^
+    %AVATAR_ARGS% ^
+    %QWEBP_ARGS% ^
     --distpath "." ^
     --workpath "build_tmp" ^
     --specpath "build_tmp" ^
@@ -107,6 +124,7 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (v4.1 + Brain-Soul-Arm + 4-Lay
     --hidden-import "shiro_nim_client" ^
     --hidden-import "shiro_neural_core" ^
     --hidden-import "shiro_facets_plan" ^
+    --hidden-import "shiro_avatar_director" ^
     --hidden-import "shiro_lichess_gate" ^
     --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
@@ -132,7 +150,7 @@ if exist "build_tmp" rmdir /s /q "build_tmp"
 ie4uinit.exe -show >nul 2>nul
 echo.
 echo ======================================================================
-echo   [THANH CONG] Da tao ChessAssistant.exe (v4.1 + Maia3-79M + Safety Locks!)
+echo   [THANH CONG] Da tao ChessAssistant.exe (Shiro v4.6 + Maia3-79M + qwebp!)
 echo   Meo: Neu Windows chua doi icon ngay, hay F5 hoac copy exe ra thu muc khac
 echo ======================================================================
 set /p RUN_NOW="Chay thu ChessAssistant.exe ngay bay gio? (Y/N): "

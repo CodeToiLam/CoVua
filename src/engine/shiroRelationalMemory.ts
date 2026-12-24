@@ -857,3 +857,308 @@ export function clearRelationalMemory(): RelationalMemoryStore {
   }
   return fresh;
 }
+
+// ==============================================================================
+// v4.6 / v5: WEAKNESS & GRUDGE PUZZLES (localStorage, LRU 120, Ebbinghaus +1d/+3d/+7d/+14d)
+// ==============================================================================
+
+export const WEAKNESS_PUZZLES_STORAGE_KEY = 'phantom_chess_weakness_puzzles_v5';
+export const WEAKNESS_PUZZLES_MAX_LRU = 120;
+export const EBBINGHAUS_STAGES_DAYS = [1, 3, 7, 14] as const;
+
+export const WEAKNESS_MOTIFS_V5 = [
+  'HUNG_PIECE',
+  'MISSED_FORK_OR_PIN',
+  'BACK_RANK_WEAKNESS',
+  'GREEDY_PAWN_GRAB',
+  'KING_SAFETY_COLLAPSE',
+  'TIME_SCRAMBLE_BLUNDER',
+] as const;
+
+export type WeaknessMotifTagV5 = (typeof WEAKNESS_MOTIFS_V5)[number];
+
+export interface WeaknessPuzzleRecord {
+  id: number;
+  playerId: string;
+  fenBefore: string;
+  playerBlunderUci: string;
+  bestSolutionPv: string;
+  motifTag: WeaknessMotifTagV5;
+  phase: string;
+  evalDropCp: number;
+  ebbinghausStage: number;
+  nextDueTs: number;
+  solvedCount: number;
+  failCount: number;
+  createdTs: number;
+}
+
+export interface WeaknessPuzzleStore {
+  version: 5;
+  nextId: number;
+  puzzles: WeaknessPuzzleRecord[];
+  weaknessProfile: Record<WeaknessMotifTagV5, number>;
+}
+
+export const GRUDGE_ROAST_LINES_VI: Record<WeaknessMotifTagV5, string[]> = {
+  HUNG_PIECE: [
+    '[shake]Lại treo quân nữa rồi!![/shake] Lần trước sập hố cũng y chang kiểu này luôn~',
+    '[glitch]Ôi trời ơi...[/glitch] quân để không cho em ăn miễn phí thế à? [wave]Học lại đi nha ♡[/wave]',
+  ],
+  MISSED_FORK_OR_PIN: [
+    '[shake]Dính bắt đôi/ghim tập hai rồi![/shake] Mắt anh để đi đâu thế hả~',
+    '[glitch]Cú ghim này quen lắm đúng không?[/glitch] Sai lại đúng bài cũ rồi nhé ☆',
+  ],
+  BACK_RANK_WEAKNESS: [
+    '[shake]Hàng ngang cuối vẫn hở toang!![/shake] Em chiếu hết anh mấy lần vì lỗi này rồi đó!',
+    '[wave]Thoát hiểm bằng cách mở cửa sổ cho Vua đi anh ơi~[/wave] [glitch]Chưa rút kinh nghiệm gì hết![/glitch]',
+  ],
+  GREEDY_PAWN_GRAB: [
+    '[shake]Tham ăn tốt nữa rồi!![/shake] Mồi độc của em mà cứ đớp hoài à~',
+    '[glitch]Miếng phô mai miễn phí[/glitch] luôn nằm trong bẫy chuột nha anh ♡',
+  ],
+  KING_SAFETY_COLLAPSE: [
+    '[shake]Vua còn đứng giữa bàn cờ kìa![/shake] Nhập thành giùm em đi trước khi bị xé toạc~',
+    '[glitch]Thành Vua nát bét lại rồi![/glitch] Đừng phá khiên Tốt nữa nhé.',
+  ],
+  TIME_SCRAMBLE_BLUNDER: [
+    '[shake]Cạn giờ lại run tay rồi!![/shake] Dưới 15 giây mà anh bấm vội thế này thì thua em chắc~',
+    '[glitch]Áp lực đồng hồ nuốt chửng rồi kìa![/glitch] Bình tĩnh nhìn kỹ nước này đi!',
+  ],
+};
+
+export const GRUDGE_ROAST_LINES_EN: Record<WeaknessMotifTagV5, string[]> = {
+  HUNG_PIECE: [
+    '[shake]Hanging another piece?![/shake] Exact same mistake as last time~',
+    '[glitch]Free juicer alert![/glitch] Did you seriously forget this tactic? [wave]Try again ♡[/wave]',
+  ],
+  MISSED_FORK_OR_PIN: [
+    '[shake]Walked straight into the fork/pin again![/shake] My eyes are wide open~',
+    '[glitch]Déjà vu![/glitch] Same tactical blindspot as before ☆',
+  ],
+  BACK_RANK_WEAKNESS: [
+    '[shake]Back rank wide open again!![/shake] Give your king some air!',
+    '[wave]Remember luft?[/wave] [glitch]That back rank just cost you twice.[/glitch]',
+  ],
+  GREEDY_PAWN_GRAB: [
+    '[shake]Still grabbing poisoned pawns?![/shake] Classic greed trap~',
+    '[glitch]Free cheese[/glitch] is only in mousetraps, senpai ♡',
+  ],
+  KING_SAFETY_COLLAPSE: [
+    '[shake]King stuck in the center again![/shake] Castle before it blows up~',
+    '[glitch]Shield shredded![/glitch] Don\'t repeat that blunder.',
+  ],
+  TIME_SCRAMBLE_BLUNDER: [
+    '[shake]Flag panic hit hard![/shake] Under 15 seconds and still misclicking~',
+    '[glitch]Clock pressure ate that move![/glitch] Look sharper this time!',
+  ],
+};
+
+export function createEmptyWeaknessProfile(): Record<WeaknessMotifTagV5, number> {
+  return {
+    HUNG_PIECE: 0,
+    MISSED_FORK_OR_PIN: 0,
+    BACK_RANK_WEAKNESS: 0,
+    GREEDY_PAWN_GRAB: 0,
+    KING_SAFETY_COLLAPSE: 0,
+    TIME_SCRAMBLE_BLUNDER: 0,
+  };
+}
+
+export function createDefaultWeaknessStore(): WeaknessPuzzleStore {
+  return {
+    version: 5,
+    nextId: 1,
+    puzzles: [],
+    weaknessProfile: createEmptyWeaknessProfile(),
+  };
+}
+
+export function pickGrudgeRoastLine(motifTag: string, lang: 'vi' | 'en' = 'vi', rng: () => number = Math.random): string {
+  const key = (WEAKNESS_MOTIFS_V5.includes(motifTag as WeaknessMotifTagV5)
+    ? motifTag
+    : 'HUNG_PIECE') as WeaknessMotifTagV5;
+  const pool = lang === 'vi' ? GRUDGE_ROAST_LINES_VI[key] : GRUDGE_ROAST_LINES_EN[key];
+  return pool[Math.floor(rng() * pool.length) % pool.length];
+}
+
+export function computeEbbinghausNextDue(
+  currentStage: number,
+  solved: boolean,
+  nowSec: number
+): { nextStage: number; nextDueTs: number } {
+  if (!solved) {
+    return { nextStage: 0, nextDueTs: Math.trunc(nowSec) };
+  }
+  const idx = Math.max(0, Math.min(EBBINGHAUS_STAGES_DAYS.length - 1, Math.trunc(currentStage)));
+  const nextStage = Math.min(EBBINGHAUS_STAGES_DAYS.length, Math.trunc(currentStage) + 1);
+  return {
+    nextStage,
+    nextDueTs: Math.trunc(nowSec) + EBBINGHAUS_STAGES_DAYS[idx] * 86400,
+  };
+}
+
+export function getTopWeaknessMotif(profile: Partial<Record<string, number>> | null | undefined): WeaknessMotifTagV5 | '' {
+  if (!profile) return '';
+  let best: WeaknessMotifTagV5 | '' = '';
+  let bestCount = 0;
+  for (const m of WEAKNESS_MOTIFS_V5) {
+    const c = Math.max(0, Number(profile[m]) || 0);
+    if (c > bestCount) {
+      bestCount = c;
+      best = m;
+    }
+  }
+  return best;
+}
+
+export function recordWeaknessPuzzle(
+  store: WeaknessPuzzleStore,
+  input: {
+    playerId?: string;
+    fenBefore: string;
+    playerBlunderUci: string;
+    bestSolutionPv: string;
+    motifTag: string;
+    phase?: string;
+    evalDropCp: number;
+    nowSec?: number;
+  }
+): { nextStore: WeaknessPuzzleStore; record: WeaknessPuzzleRecord } {
+  const nowSec = Math.trunc(input.nowSec ?? Date.now() / 1000);
+  const motif = (WEAKNESS_MOTIFS_V5.includes(input.motifTag as WeaknessMotifTagV5)
+    ? input.motifTag
+    : 'HUNG_PIECE') as WeaknessMotifTagV5;
+
+  const record: WeaknessPuzzleRecord = {
+    id: store.nextId,
+    playerId: normalizeOpponentId(input.playerId),
+    fenBefore: input.fenBefore.trim(),
+    playerBlunderUci: input.playerBlunderUci.trim().toLowerCase(),
+    bestSolutionPv: input.bestSolutionPv.trim(),
+    motifTag: motif,
+    phase: (input.phase || 'middlegame').trim().toLowerCase(),
+    evalDropCp: Math.max(0, Math.round(input.evalDropCp)),
+    ebbinghausStage: 0,
+    nextDueTs: nowSec,
+    solvedCount: 0,
+    failCount: 0,
+    createdTs: nowSec,
+  };
+
+  const nextPuzzles = [record, ...store.puzzles]
+    .sort((a, b) => {
+      if (b.evalDropCp !== a.evalDropCp) return b.evalDropCp - a.evalDropCp;
+      if (b.createdTs !== a.createdTs) return b.createdTs - a.createdTs;
+      return b.id - a.id;
+    })
+    .slice(0, WEAKNESS_PUZZLES_MAX_LRU);
+
+  const nextProfile: Record<WeaknessMotifTagV5, number> = {
+    ...createEmptyWeaknessProfile(),
+    ...store.weaknessProfile,
+  };
+  nextProfile[motif] = (nextProfile[motif] || 0) + 1;
+
+  return {
+    record,
+    nextStore: {
+      version: 5,
+      nextId: store.nextId + 1,
+      puzzles: nextPuzzles,
+      weaknessProfile: nextProfile,
+    },
+  };
+}
+
+export function listDueWeaknessPuzzles(
+  store: WeaknessPuzzleStore,
+  nowSec: number = Math.trunc(Date.now() / 1000),
+  limit = 10
+): WeaknessPuzzleRecord[] {
+  return [...store.puzzles]
+    .filter((p) => p.nextDueTs <= nowSec)
+    .sort((a, b) => {
+      if (a.nextDueTs !== b.nextDueTs) return a.nextDueTs - b.nextDueTs;
+      if (b.evalDropCp !== a.evalDropCp) return b.evalDropCp - a.evalDropCp;
+      return b.id - a.id;
+    })
+    .slice(0, Math.max(1, limit));
+}
+
+export function gradeWeaknessPuzzle(
+  store: WeaknessPuzzleStore,
+  puzzleId: number,
+  solved: boolean,
+  options?: { nowSec?: number; lang?: 'vi' | 'en' }
+): {
+  nextStore: WeaknessPuzzleStore;
+  updated: WeaknessPuzzleRecord | null;
+  roast: string;
+  respectDelta: number;
+  affinityDelta: number;
+} {
+  const nowSec = Math.trunc(options?.nowSec ?? Date.now() / 1000);
+  const lang = options?.lang ?? 'vi';
+  let updated: WeaknessPuzzleRecord | null = null;
+
+  const puzzles = store.puzzles.map((p) => {
+    if (p.id !== puzzleId) return p;
+    const { nextStage, nextDueTs } = computeEbbinghausNextDue(p.ebbinghausStage, solved, nowSec);
+    updated = {
+      ...p,
+      ebbinghausStage: nextStage,
+      nextDueTs,
+      solvedCount: solved ? p.solvedCount + 1 : p.solvedCount,
+      failCount: solved ? p.failCount : p.failCount + 1,
+    };
+    return updated;
+  });
+
+  return {
+    nextStore: { ...store, puzzles },
+    updated,
+    roast: updated && !solved ? pickGrudgeRoastLine((updated as WeaknessPuzzleRecord).motifTag, lang) : '',
+    respectDelta: updated && solved ? 3.0 : 0,
+    affinityDelta: updated && solved ? 2.0 : 0,
+  };
+}
+
+export function loadWeaknessPuzzleStore(): WeaknessPuzzleStore {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return createDefaultWeaknessStore();
+    }
+    const raw = window.localStorage.getItem(WEAKNESS_PUZZLES_STORAGE_KEY);
+    if (!raw) return createDefaultWeaknessStore();
+    const parsed = JSON.parse(raw) as Partial<WeaknessPuzzleStore>;
+    if (!parsed || typeof parsed !== 'object') return createDefaultWeaknessStore();
+    const puzzles = Array.isArray(parsed.puzzles)
+      ? (parsed.puzzles as WeaknessPuzzleRecord[]).slice(0, WEAKNESS_PUZZLES_MAX_LRU)
+      : [];
+    const profile = { ...createEmptyWeaknessProfile() };
+    if (parsed.weaknessProfile && typeof parsed.weaknessProfile === 'object') {
+      for (const m of WEAKNESS_MOTIFS_V5) {
+        profile[m] = Math.max(0, Number(parsed.weaknessProfile[m]) || 0);
+      }
+    }
+    return {
+      version: 5,
+      nextId: Math.max(1, Number(parsed.nextId) || puzzles.length + 1),
+      puzzles,
+      weaknessProfile: profile,
+    };
+  } catch {
+    return createDefaultWeaknessStore();
+  }
+}
+
+export function saveWeaknessPuzzleStore(store: WeaknessPuzzleStore): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(WEAKNESS_PUZZLES_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+

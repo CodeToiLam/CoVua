@@ -1,6 +1,6 @@
 {
-  "name": "Phantom Chess — Bot Giả Lập Người Thật & Tàn Nhẫn",
-  "description": "Đấu trường cờ vua giả lập người thật không thể phát hiện với phong cách Humiliate tàn nhẫn, phân tích thế cờ sâu và bộ mã Python nâng cấp cho Stockfish Universal & Maia3-23M.",
+  "name": "Shiro",
+  "description": "Shiro — đấu trường cờ vua Web & Desktop với HumanThinkClock Log-Normal, Grudge Puzzles v5, đồng bộ Python/TS và Avatar Anime VTuber 60 FPS.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

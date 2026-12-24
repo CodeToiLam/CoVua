@@ -5,8 +5,13 @@ import { ChatLanguage } from '../../engine/humiliationEngine';
 import { HumanLikenessAudit, HumanPersona } from '../../engine/humanMimicry';
 import { BulletTelemetrySnapshot } from '../../engine/bulletPredictor';
 import { buildSideBySideAscii, CursorPoint } from '../../engine/sigmaDriftCursor';
-import { BoardArrow, ChessBoardView } from '../board/ChessBoardView';
+import { BoardArrow, BoardCircle, ChessBoardView } from '../board/ChessBoardView';
 import { ChatEntry, MoveRecord } from '../board/HumiliationPanel';
+import { getKatanaThemeVars, KatanaRichText, ShiroAvatarSvg, ShiroCoachBubble } from '../board/ShiroCoachBubble';
+import type { ShiroCoachReaction } from '../../engine/shiroCoachReactor';
+import type { ShiroFacet } from '../../engine/shiroFacetsPlan';
+import type { PlayerReactionAction } from '../../engine/brainSoulArm';
+import { normalizeShiroChatLang } from '../../engine/shiroTalkEngine';
 import {
   BarChart3,
   Bot,
@@ -60,6 +65,8 @@ interface GlassOverlayWorkspaceProps {
   evalWhite: number;
   mate: number | null;
   arrows: BoardArrow[];
+  circles?: BoardCircle[];
+  arrowCursorOverlay?: React.ReactNode;
   hangingSquares: Square[];
   analysis: PositionAnalysis | null;
   persona: HumanPersona;
@@ -91,6 +98,16 @@ interface GlassOverlayWorkspaceProps {
   onAppendLog: (line: string) => void;
   bulletTelemetry?: BulletTelemetrySnapshot | null;
   safetyAlert: string;
+  coachReaction?: ShiroCoachReaction | null;
+  facet?: ShiroFacet;
+  streamingThought?: string | null;
+  sfxBlip?: boolean;
+  onToggleSfxBlip?: () => void;
+  onInterruptShiro?: () => void;
+  onShiroTypingChange?: (isTyping: boolean) => void;
+  interruptSignal?: number;
+  onSendShiroChat?: (msg: string) => void;
+  onPlayerReaction?: (action: PlayerReactionAction) => void;
 }
 
 export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
@@ -108,6 +125,8 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   evalWhite,
   mate,
   arrows,
+  circles = [],
+  arrowCursorOverlay = null,
   hangingSquares,
   analysis,
   persona,
@@ -139,15 +158,47 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   onAppendLog,
   bulletTelemetry,
   safetyAlert,
+  coachReaction = null,
+  facet = 'TRICKSTER',
+  streamingThought = null,
+  sfxBlip = false,
+  onToggleSfxBlip,
+  onInterruptShiro,
+  onShiroTypingChange,
+  interruptSignal = 0,
+  onSendShiroChat,
+  onPlayerReaction,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
-  const [drawerTab, setDrawerTab] = useState<'live' | 'pgn'>('live');
+  const [drawerTab, setDrawerTab] = useState<'shiro' | 'live' | 'pgn'>('live');
+  const [shiroInput, setShiroInput] = useState<string>('');
   const [logPaused, setLogPaused] = useState<boolean>(false);
   const [frameLocked, setFrameLocked] = useState<boolean>(false);
   const [showSnapGrid, setShowSnapGrid] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<'pgn' | 'fen' | null>(null);
   const [frozenLogs, setFrozenLogs] = useState<string[] | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const shiroChatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const normalizedShiroLang = normalizeShiroChatLang(chatLang);
+  const shiroMood =
+    coachReaction?.avatarMood ??
+    (facet === 'YANDERE_BERSERK'
+      ? 'yandere'
+      : facet === 'SLEEPY_DEREDERE'
+        ? 'sleepy'
+        : facet === 'COLD_PRODIGY'
+          ? 'focused'
+          : 'playful');
+
+  const submitOverlayShiroChat = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmed = shiroInput.trim();
+    if (!trimmed || !onSendShiroChat) return;
+    onSendShiroChat(trimmed);
+    setShiroInput('');
+    setDrawerTab('shiro');
+  };
 
   const displayedLogs = logPaused && frozenLogs ? frozenLogs : overlayLogs;
 
@@ -156,6 +207,12 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
       logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [displayedLogs.length, drawerOpen, drawerTab, logPaused]);
+
+  useEffect(() => {
+    if (drawerOpen && drawerTab === 'shiro') {
+      shiroChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [chatMessages.length, drawerOpen, drawerTab]);
 
   const asciiBoard = useMemo(() => buildSideBySideAscii(fen, orientation === 'b'), [fen, orientation]);
   const botTaunts = useMemo(() => chatMessages.filter((m) => m.sender === 'bot'), [chatMessages]);
@@ -275,6 +332,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
           </g>
         </svg>
       )}
+      {arrowCursorOverlay}
     </>
   );
 
@@ -319,10 +377,10 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
               onChange={(e) => onChangeTimeControlMins(Number(e.target.value))}
               className="h-7 px-1.5 rounded-lg bg-[#112A2E] border border-[#2DD4BF]/40 text-[#99F6E4] text-[11px] font-mono-num font-semibold cursor-pointer shrink-0"
             >
-              <option value={1}>1p</option>
-              <option value={3}>3p</option>
-              <option value={5}>5p</option>
               <option value={10}>10p</option>
+              <option value={3}>3p</option>
+              <option value={1}>1p</option>
+              <option value={5}>5p</option>
             </select>
 
             <button
@@ -498,6 +556,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             evalWhite={evalWhite}
             mate={mate}
             arrows={arrows}
+            circles={circles}
             hangingSquares={hangingSquares}
             onPlayerMove={onPlayerMove}
             overlayChildren={overlaySvg}
@@ -560,10 +619,65 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </div>
           </div>
 
-          <div className="px-3 pt-2 pb-2 border-b border-[#EDEAE4]/8 bg-[#0D121D] flex items-center gap-1.5" role="tablist">
+          {/* Always-visible Shiro animated bubble inside Overlay drawer */}
+          <div className="px-3 py-2 border-b border-[#EDEAE4]/10 bg-[#0D121D] space-y-2 shrink-0" data-testid="overlay-shiro-bubble-wrap">
+            <ShiroCoachBubble
+              reaction={coachReaction}
+              facet={facet}
+              streamingThought={streamingThought}
+              idleText={
+                normalizedShiroLang === 'en'
+                  ? '[wave]Ready when you are~[/wave] [pause] make a move or chat with me here!'
+                  : '[wave]Sẵn sàng rồi nè~[/wave] [pause] đi một nước hoặc nhắn cho em ở đây nhé!'
+              }
+              lang={normalizedShiroLang}
+              sfxBlip={sfxBlip}
+              onToggleSfxBlip={onToggleSfxBlip}
+              onInterrupt={onInterruptShiro}
+              onTypingChange={onShiroTypingChange}
+              interruptSignal={interruptSignal}
+            />
+            {onSendShiroChat && (
+              <form onSubmit={submitOverlayShiroChat} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="overlay-shiro-chat-input"
+                  value={shiroInput}
+                  onChange={(e) => setShiroInput(e.target.value)}
+                  placeholder="Nhắn cho Shiro (hỏi nước đi, thế cờ, trò chuyện)..."
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#070A12] border border-[#EDEAE4]/14 text-xs text-[#F6F2EA] placeholder:text-[#64748B] focus:outline-none focus:border-[#F472B6]/60"
+                />
+                <button
+                  type="submit"
+                  data-testid="overlay-shiro-chat-send"
+                  disabled={!shiroInput.trim()}
+                  aria-label="Gửi tin nhắn cho Shiro"
+                  className="w-8 h-8 rounded-lg bg-[#9D174D] hover:bg-[#BE185D] disabled:opacity-40 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="px-3 pt-2 pb-2 border-b border-[#EDEAE4]/8 bg-[#0D121D] flex items-center gap-1.5 shrink-0" role="tablist">
             <button
               type="button"
               role="tab"
+              data-testid="overlay-tab-shiro"
+              aria-selected={drawerTab === 'shiro'}
+              onClick={() => setDrawerTab('shiro')}
+              className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                drawerTab === 'shiro' ? 'bg-[#9D174D] text-white' : 'bg-[#172030] text-[#94A3B8] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Shiro</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="overlay-tab-live"
               aria-selected={drawerTab === 'live'}
               onClick={() => setDrawerTab('live')}
               className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
@@ -576,6 +690,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             <button
               type="button"
               role="tab"
+              data-testid="overlay-tab-pgn"
               aria-selected={drawerTab === 'pgn'}
               onClick={() => setDrawerTab('pgn')}
               className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
@@ -587,7 +702,87 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </button>
           </div>
 
-          {drawerTab === 'live' ? (
+          {drawerTab === 'shiro' ? (
+            <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden" data-testid="overlay-shiro-chat-panel">
+              {onPlayerReaction && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onPlayerReaction('pat')}
+                    className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-lg bg-[#221824] hover:bg-[#312035] border border-[#F472B6]/35 text-[11px] font-semibold text-[#FBCFE8] cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <span aria-hidden="true">🍬</span>
+                    <span>Xoa đầu</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPlayerReaction('tease')}
+                    className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-lg bg-[#26191B] hover:bg-[#3B1E24] border border-[#F87171]/35 text-[11px] font-semibold text-[#FECACA] cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <span aria-hidden="true">😜</span>
+                    <span>Chọc quê</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPlayerReaction('offer_draw')}
+                    className="flex-1 inline-flex items-center justify-center gap-1 h-7 rounded-lg bg-[#172826] hover:bg-[#1E3633] border border-[#10B981]/35 text-[11px] font-semibold text-[#A7F3D0] cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <span aria-hidden="true">🏳️</span>
+                    <span>Xin hòa</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 overflow-y-auto pr-1 space-y-2.5">
+                {chatMessages.length === 0 ? (
+                  <div className="rounded-xl bg-[#0B101A] border border-[#EDEAE4]/10 p-3 text-xs text-[#94A3B8] leading-relaxed text-center">
+                    Thử nhắn &ldquo;chào em&rdquo;, &ldquo;nên đi nước nào?&rdquo;, &ldquo;ai đang thắng?&rdquo; hoặc đi một nước cờ để trò chuyện trực tiếp với Shiro ngay trong Overlay!
+                  </div>
+                ) : (
+                  chatMessages.slice(-24).map((msg) =>
+                    msg.sender === 'user' ? (
+                      <div key={msg.id} className="flex flex-col items-end gap-0.5">
+                        <span className="text-[10px] text-[#F9A8D4] font-semibold pr-1">Anh · #{msg.moveNum}</span>
+                        <div className="rounded-xl rounded-tr-sm bg-[#2A1727] border border-[#F472B6]/45 px-3 py-2 text-xs leading-relaxed text-[#FCE7F3] max-w-[88%]">
+                          {msg.text}
+                        </div>
+                      </div>
+                    ) : msg.sender === 'system' ? (
+                      <div
+                        key={msg.id}
+                        className="rounded-lg bg-[#0B101A] border border-[#EDEAE4]/10 px-2.5 py-1.5 text-[11px] text-[#A39E93]"
+                      >
+                        {msg.text}
+                      </div>
+                    ) : (
+                      <div key={msg.id} style={getKatanaThemeVars(facet, shiroMood)} className="flex items-start gap-2 w-full min-w-0">
+                        <ShiroAvatarSvg mood={shiroMood} facet={facet} size={34} />
+                        <div className="relative flex-1 min-w-0">
+                          <span
+                            aria-hidden="true"
+                            style={{ backgroundColor: 'var(--katana-accent)' }}
+                            className="absolute -left-[5px] top-3 w-2.5 h-2.5 rotate-45 shadow-[0_0_8px_var(--katana-accent)] z-[0]"
+                          />
+                          <div className="katana-bubble relative z-[1] pl-3.5 pr-2.5 py-2 space-y-1">
+                            <div className="relative z-[2] flex items-center justify-between gap-2 text-[9.5px] font-mono-num">
+                              <span style={{ color: 'var(--katana-accent)' }} className="font-extrabold uppercase tracking-[0.12em] truncate">
+                                {msg.senderLabel || 'KUROGANE SHIRO'}
+                              </span>
+                              <span className="text-[#7D786F] shrink-0">#{msg.moveNum}</span>
+                            </div>
+                            <p className="relative z-[2] text-xs leading-snug text-[#F8F5EF] font-medium">
+                              <KatanaRichText text={msg.text} />
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  )
+                )}
+                <div ref={shiroChatEndRef} />
+              </div>
+            </div>
+          ) : drawerTab === 'live' ? (
             <div className="flex-1 min-h-0 flex flex-col p-3 gap-2.5 overflow-hidden">
               <div className="rounded-lg bg-[#0B1220] border border-[#38BDF8]/20 px-3 py-2 font-mono-num text-[11px] text-[#7DD3FC]">
                 Turing: <strong className="text-[#6EE7B7]">{audit.overallScore}%</strong> · 4 lớp bảo vệ:{' '}

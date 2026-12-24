@@ -153,6 +153,16 @@ export function decorateOfflineDialogue(
     if (split > 4) {
       return `[wave]${plain.slice(0, split + 1)}[/wave]${plain.slice(split + 1)}`;
     }
+    const punct = plain.search(/[,!—\-]/);
+    if (punct > 3 && punct < Math.min(32, plain.length - 3)) {
+      return `[wave]${plain.slice(0, punct + 1)}[/wave]${plain.slice(punct + 1)}`;
+    }
+    const words = plain.split(' ');
+    if (words.length >= 4) {
+      const lead = words.slice(0, 3).join(' ');
+      return `[wave]${lead}[/wave] ${words.slice(3).join(' ')}`;
+    }
+    return `[wave]${plain}[/wave]`;
   }
   return plain;
 }

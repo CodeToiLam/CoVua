@@ -287,6 +287,8 @@ export interface ShiroChatContext {
   chatLanguage?: ShiroChatLanguage;
   playerTriggerTag?: string;
   bondMemoryLine?: string;
+  weaknessMotifTag?: string;
+  bestFixMove?: string;
   llmProvider?: 'local' | 'offline';
   idleChatter?: boolean;
   arrowTag?: string;
@@ -1020,6 +1022,11 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
     if (ctx.bondMemoryLine?.trim()) {
       parts.push(ctx.bondMemoryLine.trim().slice(0, 115));
     }
+    if (ctx.weaknessMotifTag?.trim()) {
+      const wm = ctx.weaknessMotifTag.trim().toUpperCase().slice(0, 28);
+      const fix = ctx.bestFixMove?.trim().slice(0, 12);
+      parts.push(`[WEAK:${wm}${fix ? `|FIX:${fix}` : ''}]`);
+    }
     const recentEnLines = extractRecentAssistantLines(ctx.recentHistory, 4, 42, true);
     if (recentEnLines.length > 0) {
       parts.push(`[RECENT_LINES_DO_NOT_REPEAT]:${recentEnLines.map((ln) => `"${ln}"`).join('|')}`);
@@ -1074,6 +1081,11 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
     }
     if (ctx.bondMemoryLine?.trim()) {
       parts.push(ctx.bondMemoryLine.trim().slice(0, 115));
+    }
+    if (ctx.weaknessMotifTag?.trim()) {
+      const wm = ctx.weaknessMotifTag.trim().toUpperCase().slice(0, 28);
+      const fix = ctx.bestFixMove?.trim().slice(0, 12);
+      parts.push(`[ĐIỂM YẾU:${wm}]${fix ? ` (nước sửa: ${fix})` : ''}`);
     }
     const recentViLines = extractRecentAssistantLines(ctx.recentHistory, 4, 44, false);
     if (recentViLines.length > 0) {
@@ -1431,6 +1443,12 @@ export function buildOfflineShiroReply(params: {
   evalText?: string;
   evalSwing?: number;
   moveDesc?: string;
+  topMoveSan?: string;
+  hangingSummary?: string;
+  moveNumber?: number;
+  lastBotMoveSan?: string;
+  evalWhite?: number;
+  playerColor?: 'w' | 'b';
   facet?: ShiroFacet;
   planStatus?: PlanStatus;
   bondMemoryLine?: string;
@@ -1439,7 +1457,8 @@ export function buildOfflineShiroReply(params: {
 }): string {
   const r = params.rng ? params.rng() : Math.random();
   const isEn = normalizeShiroChatLang(params.chatLanguage ?? DEFAULT_SHIRO_CHAT_LANGUAGE) === 'en';
-  const msg = (params.userMessage || '').toLowerCase();
+  const rawMsg = (params.userMessage || '').trim();
+  const msg = rawMsg.toLowerCase();
   const facetNow: ShiroFacet = params.facet || 'TRICKSTER';
   const hasDynCtx = Boolean(
     params.boardFact ||
@@ -1450,10 +1469,42 @@ export function buildOfflineShiroReply(params: {
       params.moveDesc
   );
 
+  const pickFrom = (arr: readonly string[]): string => arr[Math.floor(r * arr.length) % arr.length];
   const pickEn = (bucket: OfflineShiroEventKey): string => {
     const arr = OFFLINE_SHIRO_BANK_EN[bucket] || OFFLINE_SHIRO_BANK_EN.generic;
-    return sanitizeFacetText(arr[Math.floor(r * arr.length) % arr.length], facetNow);
+    return sanitizeFacetText(pickFrom(arr), facetNow);
   };
+
+  // Compute human-friendly evaluation perspective relative to player
+  const hasEvalNum = typeof params.evalWhite === 'number' && Number.isFinite(params.evalWhite);
+  const playerSide = params.playerColor || 'w';
+  const playerEvalNum = hasEvalNum ? (playerSide === 'w' ? params.evalWhite! : -params.evalWhite!) : null;
+  const evalLabelEn =
+    params.evalText || (playerEvalNum !== null ? `${playerEvalNum >= 0 ? '+' : ''}${playerEvalNum.toFixed(2)}` : '');
+  const evalStandingEn =
+    playerEvalNum === null
+      ? 'pretty even so far'
+      : playerEvalNum >= 1.5
+        ? `looking really strong for you (${evalLabelEn})`
+        : playerEvalNum >= 0.45
+          ? `slightly favoring you (${evalLabelEn})`
+          : playerEvalNum <= -1.5
+            ? `pretty sharp in my favor (${evalLabelEn})`
+            : playerEvalNum <= -0.45
+              ? `leaning my way a bit (${evalLabelEn})`
+              : `dead balanced (${evalLabelEn})`;
+  const evalStandingVi =
+    playerEvalNum === null
+      ? 'khá cân bằng nè'
+      : playerEvalNum >= 1.5
+        ? `anh đang dẫn khá rõ đó (${evalLabelEn})`
+        : playerEvalNum >= 0.45
+          ? `anh đang nhỉnh hơn em xíu (${evalLabelEn})`
+          : playerEvalNum <= -1.5
+            ? `em đang áp đảo khá mạnh rồi (${evalLabelEn})`
+            : playerEvalNum <= -0.45
+              ? `em đang nhỉnh hơn chút xíu (${evalLabelEn})`
+              : `hai bên đang khá cân bằng (${evalLabelEn})`;
 
   if (isEn) {
     if (params.eventKey && OFFLINE_SHIRO_BANK_EN[params.eventKey]) {
@@ -1469,6 +1520,7 @@ export function buildOfflineShiroReply(params: {
       return pickFacetOfflineEn(facetNow, 'snap', params.rng);
     }
     if (msg) {
+      // Preserve explicit headpat / tease / draw / queen / gambit interactions
       if (/good|cute|smart|nice|proud|love|sweet|headpat|khen|giỏi|gioi|ngoan|đáng yêu|dang yeu|xinh|thương|thuong/.test(msg)) {
         return pickEn('pat');
       }
@@ -1485,6 +1537,84 @@ export function buildOfflineShiroReply(params: {
       }
       if (/gambit|khai cuộc|khai cuoc|muzio|stafford|budapest|morra|king/.test(msg)) {
         return pickFacetOfflineEn(facetNow, 'gambit_offer', params.rng);
+      }
+
+      // Natural everyday & chess Q&A (strictly English in EN mode)
+      if (/hint|best move|what should i|should i play|help|advice|suggest|đi gì|di gi|gợi ý|goi y|nước nào|nuoc nao/.test(msg)) {
+        if (params.topMoveSan) {
+          const extra = params.evalText ? ` (eval ${params.evalText})` : '';
+          return sanitizeFacetText(`Try checking ${params.topMoveSan}${extra} — it looks like the cleanest idea here.`, facetNow);
+        }
+        return sanitizeFacetText('Focus on developing active pieces, fighting for the center, and keeping your King safe first.', facetNow);
+      }
+      if (/who.*win|eval|score|position|better|losing|ai thắng|ai thang|thế cờ|the co|đánh giá|danh gia/.test(msg)) {
+        const mvNote = params.moveNumber ? ` On move ${params.moveNumber}, ` : ' Right now, ';
+        return sanitizeFacetText(`${mvNote}the position is ${evalStandingEn}.`, facetNow);
+      }
+      if (/why|explain|what.*plan|idea|sao đi|tại sao|tai sao|giải thích|giai thich/.test(msg)) {
+        if (params.lastBotMoveSan) {
+          const detail = params.boardFact ? ` — ${params.boardFact}.` : ' to keep pressure and fight for tempo.';
+          return sanitizeFacetText(`I played ${params.lastBotMoveSan}${detail}`, facetNow);
+        }
+        if (params.gambitName) {
+          return sanitizeFacetText(`I'm aiming for active play out of ${params.gambitName} — fast development over grabbing pawns.`, facetNow);
+        }
+        return sanitizeFacetText("My plan is simple: control the center, open lines against the King, and stay one tempo ahead.", facetNow);
+      }
+      if (/threat|hanging|danger|attack|safe|treo|nguy hiểm|đe dọa/.test(msg)) {
+        if (params.hangingSummary) {
+          return sanitizeFacetText(`Watch out for loose pieces: ${params.hangingSummary}.`, facetNow);
+        }
+        return sanitizeFacetText('No glaring hanging pieces right this second — just double-check checks and forks before you move!', facetNow);
+      }
+      if (/who are you|your name|what are you|bot|ai\?|real person|tên gì|ten gi|là ai|la ai/.test(msg)) {
+        return sanitizeFacetText(
+          "I'm Kurogane Shiro — your cheeky chess partner and gambit coach. Ask me for hints, evals, or why I played a move anytime!",
+          facetNow
+        );
+      }
+      if (/how are you|how r u|what are you doing|whats up|what's up|your mood|khỏe không|khoe khong|làm gì|lam gi/.test(msg)) {
+        const moodNote =
+          params.tilt >= 6.5
+            ? 'a little fired up right now'
+            : params.fatigue >= 6.5
+              ? 'a bit sleepy'
+              : params.confidence >= 7.5
+                ? 'feeling super sharp'
+                : 'relaxed and watching the center';
+        return sanitizeFacetText(`I'm ${moodNote}~ how's your game feeling?`, facetNow);
+      }
+      if (/^(hi|hello|hey|yo|sup|helo|alo|chao|chào)\b|good (morning|afternoon|evening)|xin chao|xin chào/.test(msg)) {
+        const mvNote = params.moveNumber && params.moveNumber > 1 ? ` We're on move ${params.moveNumber}.` : '';
+        return sanitizeFacetText(
+          pickFrom([
+            `Hey! I'm Shiro~ ready for a sharp game?${mvNote}`,
+            `Hi there! Ask me about the position, hints, or just chat while we play.${mvNote}`,
+          ]),
+          facetNow
+        );
+      }
+      if (/thank|thanks|ty|tks|cảm ơn|cam on|cám ơn/.test(msg)) {
+        return sanitizeFacetText("Anytime! Keep playing bold moves and I'll keep up with you~", facetNow);
+      }
+      if (/bye|goodbye|goodnight|gn|sleep|tạm biệt|ngủ/.test(msg)) {
+        return sanitizeFacetText('Good game! Rest up and come back for a rematch whenever you want.', facetNow);
+      }
+      if (/bored|joke|funny|fun|chán|buồn|đùa/.test(msg)) {
+        return sanitizeFacetText(
+          pickFrom([
+            "Why did the knight refuse to move straight? He prefers taking life one L at a time~",
+            "Bored? Drop a gambit pawn and watch how fast things get wild!",
+          ]),
+          facetNow
+        );
+      }
+      if (/\?|what|how|when|where|can you|do you|gì|sao|đâu|không/.test(msg)) {
+        const hintSuffix = params.topMoveSan ? ` Right now I'd eye ${params.topMoveSan} (${evalStandingEn}).` : ` Currently the board is ${evalStandingEn}.`;
+        return sanitizeFacetText(
+          `Good question! I can talk about the best move, who's winning, threats, or why I played my last move.${hintSuffix}`,
+          facetNow
+        );
       }
       return pickFacetOfflineEn(facetNow, 'generic', params.rng);
     }
@@ -1536,7 +1666,7 @@ export function buildOfflineShiroReply(params: {
     return pickFacetOfflineEn(facetNow, 'generic', params.rng);
   }
 
-  // Vietnamese backup bank + dynamic templates
+  // Vietnamese backup bank + conversational Q&A + dynamic templates
   if (params.eventKey === 'queen_trade_hate') {
     return 'Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ';
   }
@@ -1548,24 +1678,22 @@ export function buildOfflineShiroReply(params: {
   }
 
   if (msg) {
-    if (/khen|giỏi|gioi|ngoan|đáng yêu|dang yeu|xinh|thương|thuong|dễ thương|de thuong/.test(msg)) {
-      const bank = [
+    if (/khen|giỏi|gioi|ngoan|đáng yêu|dang yeu|xinh|thương|thuong|dễ thương|de thuong|cute|smart|good|nice/.test(msg)) {
+      return pickFrom([
         'Ư~ anh khen làm em ngại quá đi ♡ ...nhưng em vẫn không nhường Vua cho anh đâu hihi~',
         'Hihi anh xoa đầu thế này là em dễ chủ quan lắm đó nha ☆',
-      ];
-      return bank[Math.floor(r * bank.length) % bank.length];
+      ]);
     }
-    if (/gà|ga |yếu|yeu|gà mờ|chậm|cham|ngốc|ngoc|non|dở|do |thua|hihi|haha/.test(msg)) {
+    if (/gà|ga |yếu|yeu|gà mờ|chậm|cham|ngốc|ngoc|non|dở|do |thua|hihi|haha|noob|ez/.test(msg)) {
       if (params.tilt >= 6.5) {
         return 'Thôi xong, anh chọc trúng công tắc khô máu của em rồi~ chuẩn bị đỡ đòn nhé 🔪♡';
       }
-      const bank = [
+      return pickFrom([
         'Hứ, anh cứ cười đi~ em đang lặng lẽ dồn quân rình Vua anh đó 😈',
         'Ư~ đừng coi thường em nha, bàn cờ này em gài bẫy Gambit hết rồi hihi ☆',
-      ];
-      return bank[Math.floor(r * bank.length) % bank.length];
+      ]);
     }
-    if (/hòa|hoa|tha|xin|năn nỉ|nan ni|chịu|chiu/.test(msg)) {
+    if (/hòa|hoa|tha|xin|năn nỉ|nan ni|chịu|chiu|draw|mercy/.test(msg)) {
       return params.fatigue >= 6.5
         ? 'Ư~ nay em hơi mệt rồi... để em cân nhắc tha cho anh một xíu nha ㅠㅠ'
         : 'Đừng mơ xin hòa nha anh ơi~ đang vào mạch công Vua cực mượt luôn ♡';
@@ -1573,12 +1701,84 @@ export function buildOfflineShiroReply(params: {
     if (/gambit|khai cuộc|khai cuoc|muzio|stafford|budapest|morra|king/.test(msg)) {
       return 'Em trung thành đúng bộ 4 thế tủ Gambit thôi~ thí một xíu mà bắt được Vua mới sướng chứ hihi ♡';
     }
+    if (/đổi hậu|doi hau|queen/.test(msg)) {
+      return 'Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ';
+    }
+
+    // Natural everyday & chess Q&A in Vietnamese (chess questions checked before greetings)
+    if (/đi gì|di gi|đi đâu|di dau|nước nào|nuoc nao|nên đi|nen di|gợi ý|goi y|mách nước|mach nuoc|nước tốt|tư vấn|tu van|giúp|giup|hint|best move|help/.test(msg)) {
+      if (params.topMoveSan) {
+        const extra = params.evalText ? ` (đánh giá ${params.evalText})` : '';
+        return `Anh thử ngó nước ${params.topMoveSan}${extra} xem sao nè — em thấy nước đó sáng và chắc nhất lúc này đó.`;
+      }
+      return 'Giai đoạn này anh ưu tiên phát triển Mã/Tượng, chiếm trung tâm và nhập thành giữ Vua an toàn trước nha.';
+    }
+    if (/ai thắng|ai thang|đang thắng|dang thang|ai hơn|ai hon|thế cờ|the co|đánh giá|danh gia|bao nhiêu điểm|eval|winning|losing/.test(msg)) {
+      const mvNote = params.moveNumber ? `Ở nước ${params.moveNumber}, ` : 'Hiện tại ';
+      return `${mvNote}${evalStandingVi}.`;
+    }
+    if (/sao đi|sao em đi|sao lại đi|tại sao|tai sao|giải thích|giai thich|ý đồ|y do|kế hoạch|ke hoach|why|explain/.test(msg)) {
+      if (params.lastBotMoveSan) {
+        const detail = params.boardFact ? ` (${params.boardFact})` : ' để giữ nhịp và tạo sức ép lên trung tâm';
+        return `Nước ${params.lastBotMoveSan} em đi là${detail} đó anh.`;
+      }
+      if (params.gambitName) {
+        return `Em đang bám ý đồ khai cuộc ${params.gambitName} — ưu tiên phát triển quân nhanh hơn là giữ từng con Tốt nè.`;
+      }
+      return 'Ý đồ của em đơn giản thôi: chiếm trung tâm, mở cột tấn công Vua và giữ nhịp đi nhanh hơn anh một bước!';
+    }
+    if (/treo|bị ăn|nguy hiểm|đe dọa|de doa|dọa gì|doa gi|chiếu|chieu|threat|hanging|danger/.test(msg)) {
+      if (params.hangingSummary) {
+        return `Anh cẩn thận mấy quân đang lỏng chân nhé: ${params.hangingSummary}.`;
+      }
+      return 'Tạm thời chưa thấy quân lớn nào treo lộ đâu, nhưng anh nhớ soi kỹ đòn chiếu và bắt đôi trước khi buông tay nha!';
+    }
+    if (/tên gì|ten gi|tên em|ten em|là ai|la ai|bạn là gì|gioi thieu|giới thiệu|bot hay người|who are you|your name/.test(msg)) {
+      return 'Em là Kurogane Shiro — bạn đánh cờ kiêm "cố vấn cà khịa" của anh nè! Anh có thể hỏi em gợi ý nước đi, ai đang thắng, quân nào đang treo, hoặc vì sao em đi nước đó nha.';
+    }
+    if (/khỏe không|khoe khong|ổn không|on khong|thế nào|the nao|sao rồi|sao roi|làm gì|lam gi|đang làm gì|dang lam gi|how are you|tâm trạng/.test(msg)) {
+      const moodVi =
+        params.tilt >= 6.5
+          ? 'đang hơi cay cú muốn công Vua đây'
+          : params.fatigue >= 6.5
+            ? 'hơi buồn ngủ xíu rồi'
+            : params.confidence >= 7.5
+              ? 'tinh thần đang cực sung luôn'
+              : 'khá thoải mái và đang soi kỹ trung tâm nè';
+      return `Em ${moodVi}~ anh thì sao, thế cờ này thấy ổn không?`;
+    }
+    if (/^(hi|hello|hey|yo|alo|chào|chao|helo|ê |e ơi|ơi)\b|xin chào|xin chao|chào em|chao em|chào bạn|chao ban/.test(msg)) {
+      const mvNote = params.moveNumber && params.moveNumber > 1 ? ` Mình đang ở nước ${params.moveNumber} nè.` : '';
+      return pickFrom([
+        `Chào anh nè! Em là Shiro đây~ muốn hỏi nước đi, đánh giá thế cờ hay tán gẫu cứ nhắn em nhé.${mvNote}`,
+        `Hihi chào anh! Sẵn sàng đánh một ván thiệt cháy chưa?${mvNote}`,
+      ]);
+    }
+    if (/cảm ơn|cam on|cám ơn|thank|thanks|ty\b|tks/.test(msg)) {
+      return 'Không có gì đâu nè~ anh cứ đánh tự tin đi, em luôn theo sát bàn cờ cùng anh mà ♡';
+    }
+    if (/tạm biệt|tam biet|bye|goodbye|ngủ|ngu ngon|hẹn gặp|hen gap/.test(msg)) {
+      return 'Ván này vui lắm! Anh nghỉ ngơi đi nha, lúc nào rảnh quay lại tái đấu với em nhé.';
+    }
+    if (/chán|chan|buồn|buon|kể chuyện|ke chuyen|đùa|joke|vui/.test(msg)) {
+      return pickFrom([
+        'Sao quân Mã chẳng bao giờ đi thẳng nhỉ? Vì nó thích đi đường vòng cho bí ẩn đó hihi~',
+        'Anh thấy chán thì thử thí một con Tốt mở cột xem, bàn cờ nóng lên ngay lập tức luôn!',
+      ]);
+    }
+    if (/\?|sao|gì|không|đâu|nào|ai |thế|khi nào|như nào|gi |ko\b|k\b/.test(msg)) {
+      const hintSuffix = params.topMoveSan
+        ? ` Hiện ${evalStandingVi}, anh có thể xem thử nước ${params.topMoveSan}.`
+        : ` Hiện ${evalStandingVi}.`;
+      return `Em nghe anh hỏi rồi nè! Anh có thể hỏi thẳng kiểu: "nên đi gì", "ai đang thắng", "có quân nào treo không" hoặc "sao em đi nước đó".${hintSuffix}`;
+    }
+
     const genericBank = [
-      'Ừm em nghe hết rồi nè~ cứ xem em xử lý nước này cho gọn tay nha ☆',
-      'Hihi để em liếc lại bàn cờ phát... à thấy ý tưởng rồi, đi luôn khỏi nghĩ nhiều ♡',
-      'Ôi trận này cuốn ghê~ anh cứ ngồi coi em bày binh nhé hihi~',
+      `Ừm em hiểu ý anh rồi nè~ hiện ${evalStandingVi}, cứ tự tin đi nước tiếp theo nha!`,
+      'Em đang nghe anh nói nè! Nếu muốn gợi ý nước đi hay phân tích thế cờ thì anh cứ hỏi thẳng nhé ☆',
+      `Hihi em nghe rõ rồi~${params.topMoveSan ? ` tiện thể anh liếc thử nước ${params.topMoveSan} xem sao.` : ' anh đi tiếp đi để em phản đòn nha!'}`,
     ];
-    return genericBank[Math.floor(r * genericBank.length) % genericBank.length];
+    return pickFrom(genericBank);
   }
 
   if (params.eventFlag === 'SWEET_TRAP' || params.eventKey === 'sweet_trap') {

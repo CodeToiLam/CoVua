@@ -1396,6 +1396,8 @@ def build_shiro_payload(
     plan_status: str = "NONE",
     player_trigger_tag: str = "",
     bond_memory_line: str = "",
+    weakness_motif_tag: str = "",
+    best_fix_move: str = "",
     recent_history: Optional[list[dict]] = None,
     chat_language: str = DEFAULT_CHAT_LANGUAGE,
     stream: bool = True,
@@ -1457,6 +1459,10 @@ def build_shiro_payload(
                 parts.append(f"V:{angle[:40]}")
         if bond_memory_line and str(bond_memory_line).strip():
             parts.append(str(bond_memory_line).strip()[:115])
+        wm_en = str(weakness_motif_tag or "").strip().upper()[:28]
+        bf_fix_en = str(best_fix_move or "").strip()[:12]
+        if wm_en:
+            parts.append(f"[WEAK:{wm_en}" + (f"|FIX:{bf_fix_en}]" if bf_fix_en else "]"))
         recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=42, skip_vietnamese=True)
         if recent_lines:
             joined = "|".join(f'"{ln}"' for ln in recent_lines)
@@ -1509,6 +1515,11 @@ def build_shiro_payload(
             parts.append(f"Anh vừa nhắn: \"{u_msg}\"")
         if bond_memory_line and str(bond_memory_line).strip():
             parts.append(str(bond_memory_line).strip()[:115])
+        wm_vi = str(weakness_motif_tag or "").strip().upper()[:28]
+        bf_fix_vi = str(best_fix_move or "").strip()[:12]
+        if wm_vi:
+            fix_sfx = f" (nước sửa: {bf_fix_vi})" if bf_fix_vi else ""
+            parts.append(f"[ĐIỂM YẾU:{wm_vi}]{fix_sfx}")
         angle = str(style_angle or "").strip() or pick_next_dialogue_angle()
         parts.append(f"Nhịp:{angle[:48]}")
         recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=44, skip_vietnamese=False)

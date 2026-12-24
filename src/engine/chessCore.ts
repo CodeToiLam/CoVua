@@ -1049,3 +1049,226 @@ export function scoreGambitKingHuntBias(params: {
   };
 }
 
+// ==============================================================================
+// v4.6 / v5: TacticalMotifClassifier (6 Weakness Motifs, Zero-LLM, PY <-> TS parity)
+// ==============================================================================
+
+export type WeaknessMotifTagV5 =
+  | 'HUNG_PIECE'
+  | 'MISSED_FORK_OR_PIN'
+  | 'BACK_RANK_WEAKNESS'
+  | 'GREEDY_PAWN_GRAB'
+  | 'KING_SAFETY_COLLAPSE'
+  | 'TIME_SCRAMBLE_BLUNDER';
+
+export const WEAKNESS_MOTIF_LABELS_V5_VI: Record<WeaknessMotifTagV5, string> = {
+  HUNG_PIECE: 'Treo quân / Mất chất',
+  MISSED_FORK_OR_PIN: 'Dính bắt đôi / Ghim quân',
+  BACK_RANK_WEAKNESS: 'Yếu hàng ngang cuối',
+  GREEDY_PAWN_GRAB: 'Tham ăn tốt khai cuộc',
+  KING_SAFETY_COLLAPSE: 'Sụp đổ an toàn Vua',
+  TIME_SCRAMBLE_BLUNDER: 'Sẩy tay cạn giờ (<15s)',
+};
+
+export function shouldCaptureWeaknessPuzzle(evalBeforeCp: number, evalDropCp: number): boolean {
+  return evalDropCp >= 180 && evalBeforeCp >= -250 && evalBeforeCp <= 400;
+}
+
+function findKingSquare(chess: Chess, color: Color): Square | null {
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let c = 0; c < 8; c++) {
+      const cell = board[r][c];
+      if (cell && cell.color === color && cell.type === 'k') return cell.square;
+    }
+  }
+  return null;
+}
+
+/**
+ * Checks whether the piece on `square` is pinned to its own king (moving it reveals check).
+ */
+function isPiecePinnedToKing(chess: Chess, square: Square, color: Color): boolean {
+  const kSq = findKingSquare(chess, color);
+  if (!kSq || kSq === square) return false;
+  const enemy: Color = color === 'w' ? 'b' : 'w';
+  const piece = chess.get(square);
+  if (!piece || piece.color !== color || piece.type === 'k') return false;
+
+  const fenParts = chess.fen().split(' ');
+  const kf = kSq.charCodeAt(0) - 97;
+  const kr = parseInt(kSq[1], 10) - 1;
+  const pf = square.charCodeAt(0) - 97;
+  const pr = parseInt(square[1], 10) - 1;
+  const df = pf - kf;
+  const dr = pr - kr;
+  const isOrtho = df === 0 || dr === 0;
+  const isDiag = Math.abs(df) === Math.abs(dr);
+  if (!isOrtho && !isDiag) return false;
+
+  const stepF = df === 0 ? 0 : df > 0 ? 1 : -1;
+  const stepR = dr === 0 ? 0 : dr > 0 ? 1 : -1;
+
+  // Ensure nothing sits between king and piece
+  let f = kf + stepF;
+  let r = kr + stepR;
+  while (f !== pf || r !== pr) {
+    const midSq = `${String.fromCharCode(97 + f)}${r + 1}` as Square;
+    if (chess.get(midSq)) return false;
+    f += stepF;
+    r += stepR;
+  }
+
+  // Scan outward beyond piece for an enemy slider
+  f = pf + stepF;
+  r = pr + stepR;
+  while (f >= 0 && f <= 7 && r >= 0 && r <= 7) {
+    const sq = `${String.fromCharCode(97 + f)}${r + 1}` as Square;
+    const p = chess.get(sq);
+    if (p) {
+      if (p.color !== enemy) return false;
+      if (isOrtho && (p.type === 'r' || p.type === 'q')) return true;
+      if (isDiag && (p.type === 'b' || p.type === 'q')) return true;
+      return false;
+    }
+    f += stepF;
+    r += stepR;
+  }
+  void fenParts;
+  return false;
+}
+
+export class TacticalMotifClassifier {
+  static classify(
+    chess: Chess,
+    blunderMove: Move,
+    evalDropCp: number,
+    options?: { playerClockMs?: number | null }
+  ): WeaknessMotifTagV5 {
+    const clockMs = options?.playerClockMs;
+    // 1. Time scramble blunder
+    if (evalDropCp >= 180 && clockMs !== null && clockMs !== undefined && clockMs < 15000) {
+      return 'TIME_SCRAMBLE_BLUNDER';
+    }
+
+    const us = chess.turn();
+    const enemy: Color = us === 'w' ? 'b' : 'w';
+    const capturedBefore = Boolean(blunderMove.captured === 'p');
+    const isPinnedBefore = isPiecePinnedToKing(chess, blunderMove.from, us);
+
+    const sim = new Chess(chess.fen());
+    try {
+      sim.move({ from: blunderMove.from, to: blunderMove.to, promotion: blunderMove.promotion });
+    } catch {
+      return 'HUNG_PIECE';
+    }
+
+    // 2. Back-rank weakness
+    const kSq = findKingSquare(sim, us);
+    const homeRank = us === 'w' ? 1 : 8;
+    if (kSq && parseInt(kSq[1], 10) === homeRank) {
+      const oppMoves = sim.moves({ verbose: true });
+      for (const om of oppMoves) {
+        if ((om.piece === 'r' || om.piece === 'q') && parseInt(om.to[1], 10) === homeRank) {
+          const chkSim = new Chess(sim.fen());
+          try {
+            chkSim.move(om);
+          } catch {
+            continue;
+          }
+          if (chkSim.isCheckmate()) return 'BACK_RANK_WEAKNESS';
+          if (chkSim.inCheck()) {
+            const kf = kSq.charCodeAt(0) - 97;
+            const escRank = us === 'w' ? 2 : 7;
+            let blocked = 0;
+            let checkedFiles = 0;
+            for (let df = -1; df <= 1; df++) {
+              const nf = kf + df;
+              if (nf >= 0 && nf <= 7) {
+                checkedFiles++;
+                const escSq = `${String.fromCharCode(97 + nf)}${escRank}` as Square;
+                const escP = sim.get(escSq);
+                if (escP && escP.color === us && escP.type === 'p') blocked++;
+              }
+            }
+            if (blocked >= Math.max(2, checkedFiles - 1)) {
+              return 'BACK_RANK_WEAKNESS';
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Greedy pawn grab in opening
+    if (chess.moveNumber() <= 12 && capturedBefore) {
+      return 'GREEDY_PAWN_GRAB';
+    }
+
+    // 4. Missed fork or moved pinned piece
+    if (isPinnedBefore) {
+      return 'MISSED_FORK_OR_PIN';
+    }
+    const oppForkMoves = sim.moves({ verbose: true });
+    for (const om of oppForkMoves) {
+      if (om.piece === 'r' || om.piece === 'k') continue;
+      const fSim = new Chess(sim.fen());
+      try {
+        fSim.move(om);
+      } catch {
+        continue;
+      }
+      const board = fSim.board();
+      let attackedHigh = 0;
+      for (let r = 0; r < 8; r++) {
+        for (let c = 0; c < 8; c++) {
+          const cell = board[r][c];
+          if (!cell || cell.color !== us || cell.type === 'p') continue;
+          if (fSim.attackers(cell.square, enemy).includes(om.to)) {
+            if (
+              cell.type === 'k' ||
+              fSim.attackers(cell.square, us).length === 0 ||
+              PIECE_VALUES[cell.type] > PIECE_VALUES[om.piece]
+            ) {
+              attackedHigh++;
+            }
+          }
+        }
+      }
+      if (attackedHigh >= 2) {
+        return 'MISSED_FORK_OR_PIN';
+      }
+    }
+
+    // 5. King safety collapse (uncastled after move 12 with open center or weakened pawn shield)
+    if (kSq) {
+      const kf = kSq.charCodeAt(0) - 97;
+      const uncastledLate =
+        chess.moveNumber() >= 12 && parseInt(kSq[1], 10) === homeRank && kf >= 3 && kf <= 5;
+      if (uncastledLate) {
+        const board = chess.board();
+        const hasOwnPawnOnFile = (fileIdx: number) =>
+          board.some((row) => {
+            const c = row[fileIdx];
+            return c && c.color === us && c.type === 'p';
+          });
+        if (!hasOwnPawnOnFile(4) || !hasOwnPawnOnFile(3)) {
+          return 'KING_SAFETY_COLLAPSE';
+        }
+      }
+      if (blunderMove.piece === 'p' && chess.moveNumber() >= 5) {
+        const mf = blunderMove.from.charCodeAt(0) - 97;
+        if (Math.abs(mf - kf) <= 1 && sim.moves({ verbose: true }).some((om) => om.san.includes('+') || om.san.includes('#'))) {
+          return 'KING_SAFETY_COLLAPSE';
+        }
+      }
+    }
+
+    // 6. Hung piece (or default material blunder)
+    if (leavesPieceHanging(chess, blunderMove)) {
+      return 'HUNG_PIECE';
+    }
+    return 'HUNG_PIECE';
+  }
+}
+
+

@@ -10,6 +10,8 @@ const tsTalk = fs.readFileSync('src/engine/shiroTalkEngine.ts', 'utf8');
 const tsAgency = fs.readFileSync('src/engine/shiroAgency.ts', 'utf8');
 const tsNeural = fs.readFileSync('src/engine/shiroNeuralCore.ts', 'utf8');
 const tsFacets = fs.readFileSync('src/engine/shiroFacetsPlan.ts', 'utf8');
+const tsMimicry = fs.readFileSync('src/engine/humanMimicry.ts', 'utf8');
+const tsAvatar = fs.readFileSync('src/engine/shiroAvatarDirector.ts', 'utf8');
 const pyBrain = fs.readFileSync('human_logic.py', 'utf8');
 const pyNim = fs.readFileSync('shiro_nim_client.py', 'utf8');
 const pyBridge = fs.readFileSync('local_upgrade_bridge.py', 'utf8');
@@ -17,6 +19,8 @@ const pyMain = fs.readFileSync('chess_assistant.py', 'utf8');
 const pyNeural = fs.readFileSync('shiro_neural_core.py', 'utf8');
 const pyFacets = fs.readFileSync('shiro_facets_plan.py', 'utf8');
 const pyLichess = fs.readFileSync('shiro_lichess_gate.py', 'utf8');
+const pyAvatar = fs.readFileSync('shiro_avatar_director.py', 'utf8');
+const buildBat = fs.readFileSync('build.bat', 'utf8');
 
 function assertMatch(label, reTs, srcTs, rePy, srcPy, transformTs = (x) => x, transformPy = (x) => x) {
   const mTs = srcTs.match(reTs);
@@ -206,16 +210,32 @@ assertMatch('BOND_RIVAL_DERE_RESPECT', /export const BOND_RIVAL_DERE_RESPECT = (
 assertMatch('EPISODIC_MAX_LRU', /export const EPISODIC_MAX_LRU = (\d+)/, tsFacets, /^EPISODIC_MAX_LRU = (\d+)/m, pyFacets, Number, Number);
 assertMatch('EPISODIC_SUMMARY_MAX_WORDS', /export const EPISODIC_SUMMARY_MAX_WORDS = (\d+)/, tsFacets, /^EPISODIC_SUMMARY_MAX_WORDS = (\d+)/m, pyFacets, Number, Number);
 assertMatch('HABITS_MAX_COUNT', /export const HABITS_MAX_COUNT = (\d+)/, tsFacets, /^HABITS_MAX_COUNT = (\d+)/m, pyFacets, Number, Number);
+assertMatch('THINK_CLOCK_SNAP_MIN_MS', /export const THINK_CLOCK_SNAP_MIN_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_SNAP_MIN_MS = (\d+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_SNAP_MAX_MS', /export const THINK_CLOCK_SNAP_MAX_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_SNAP_MAX_MS = (\d+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_TIME_SCRAMBLE_MS', /export const THINK_CLOCK_TIME_SCRAMBLE_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_TIME_SCRAMBLE_MS = (\d+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_FIRST_MOVE_MAX_MS', /export const THINK_CLOCK_FIRST_MOVE_MAX_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_FIRST_MOVE_MAX_MS = (\d+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_SAFETY_RESERVE_MS', /export const THINK_CLOCK_SAFETY_RESERVE_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_SAFETY_RESERVE_MS = (\d+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_YANDERE_MULT', /export const THINK_CLOCK_YANDERE_MULT = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_YANDERE_MULT = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_COLD_PRODIGY_MULT', /export const THINK_CLOCK_COLD_PRODIGY_MULT = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_COLD_PRODIGY_MULT = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WEAKNESS_EVAL_DROP_MIN_CP', /export const WEAKNESS_EVAL_DROP_MIN_CP = (\d+)/, tsMimicry, /^WEAKNESS_EVAL_DROP_MIN_CP = (\d+)/m, pyBrain, Number, Number);
+assertMatch('WEAKNESS_PUZZLES_MAX_LRU', /export const WEAKNESS_PUZZLES_MAX_LRU = (\d+)/, tsMimicry, /^WEAKNESS_PUZZLES_MAX_LRU = (\d+)/m, pyBrain, Number, Number);
+assertMatch('AVATAR_TALK_HOLD_MS', /export const AVATAR_TALK_HOLD_MS = (\d+)/, tsAvatar, /^AVATAR_TALK_HOLD_MS = (\d+)/m, pyAvatar, Number, Number);
+assertMatch('AVATAR_BLINK_MIN_MS', /export const AVATAR_BLINK_MIN_MS = (\d+)/, tsAvatar, /^AVATAR_BLINK_MIN_MS = (\d+)/m, pyAvatar, Number, Number);
+assertMatch('AVATAR_BLINK_MAX_MS', /export const AVATAR_BLINK_MAX_MS = (\d+)/, tsAvatar, /^AVATAR_BLINK_MAX_MS = (\d+)/m, pyAvatar, Number, Number);
+assertMatch('AVATAR_BLINK_DURATION_MS', /export const AVATAR_BLINK_DURATION_MS = (\d+)/, tsAvatar, /^AVATAR_BLINK_DURATION_MS = (\d+)/m, pyAvatar, Number, Number);
+assertMatch('AVATAR_CLIP_COUNT', /export const AVATAR_CLIP_COUNT = (\d+)/, tsAvatar, /^AVATAR_CLIP_COUNT = (\d+)/m, pyAvatar, Number, Number);
 
 // 2) Verify Unified Cognitive Loop & Guardrail markers
 for (const [label, src, markers] of [
-  ['shiro_nim_client.py', pyNim, ['_NimKeepAliveClient', 'enable_thinking', 'reasoning_effort', 'milestone_tag', 'estimate_payload_tokens', 'SHIRO_SYSTEM_PROMPT_EN', 'OFFLINE_FALLBACK_EN', 'if_line', 'bond_memory_line']],
-  ['human_logic.py', pyBrain, ['compute_opponent_exploit_bias', 'update_adaptive_gambit_weight', 'build_milestone_tag', 'classify_muscle_memory', 'muscle_memory_snap', 'select_shiro_flavor_move', 'compute_shiro_tempo_override', 'ShiroNeuralCore', 'neural_tag_vi']],
+  ['shiro_nim_client.py', pyNim, ['_NimKeepAliveClient', 'enable_thinking', 'reasoning_effort', 'milestone_tag', 'estimate_payload_tokens', 'SHIRO_SYSTEM_PROMPT_EN', 'OFFLINE_FALLBACK_EN', 'if_line', 'bond_memory_line', 'weakness_motif_tag', 'best_fix_move']],
+  ['human_logic.py', pyBrain, ['compute_opponent_exploit_bias', 'update_adaptive_gambit_weight', 'build_milestone_tag', 'classify_muscle_memory', 'muscle_memory_snap', 'select_shiro_flavor_move', 'compute_shiro_tempo_override', 'ShiroNeuralCore', 'neural_tag_vi', 'mulberry32', 'compute_human_think_clock_v46', 'TacticalMotifClassifier']],
   ['local_upgrade_bridge.py', pyBridge, ['muscle_memory_snap', 'memory_double_take', 'DEFAULT_AUTO_PLAY_ON_BOOT', 'cursor_tremor_mult']],
   ['shiro_neural_core.py', pyNeural, ['step_liquid_ode', 'step_lif_spiking', 'apply_oja_plasticity', 'apply_sleep_consolidation', 'neural_tag_en']],
-  ['shiro_facets_plan.py', pyFacets, ['FacetController', 'build_greedy_short_plan', 'evaluate_plan_continuity', 'sanitize_facet_text', 'translate_if_line_en', 'COLD_PRODIGY', 'OPPORTUNITY_OVERRIDE', 'ensure_relational_schema_v4', 'format_bond_memory_block']],
+  ['shiro_facets_plan.py', pyFacets, ['FacetController', 'build_greedy_short_plan', 'evaluate_plan_continuity', 'sanitize_facet_text', 'translate_if_line_en', 'COLD_PRODIGY', 'OPPORTUNITY_OVERRIDE', 'ensure_relational_schema_v4', 'ensure_relational_schema_v5', 'weakness_puzzles', 'weakness_profile_json', 'format_bond_memory_block']],
+  ['shiro_avatar_director.py', pyAvatar, ['ShiroAvatarDirector', 'compute_blink_interval_ms', 'resolve_reaction_clip_id', 'idle_trickster.webp', 'react_yandere_jumpscare.webp', 'react_defeat_glitch.webp']],
   ['shiro_lichess_gate.py', pyLichess, ['ShiroLichessGate', 'ShiroLichessHomemade', 'LichessChatRateLimiter', 'sanitize_lichess_chat', 'upgrade_bot_account', 'run_uci_loop', 'LICHESS_BOT_TOKEN', 'ShiroBot/1.0', 'mirror_callback', 'filter_online_bots', 'matchmaker_tick']],
-  ['chess_assistant.py', pyMain, ['SCHEMA_VERSION = 4', 'PRAGMA journal_mode=WAL', 'PRAGMA user_version', 'opponent_weakness_profile', 'gambit_branch_stats', 'milestone_tag', 'neural_state', 'consolidate_sleep_memory', 'btn_chat_lang_tab', 'chat_language', 'voice_enabled', 'lbl_shiro_facet', 'move_history_uci', 'active_plan', 'btn_lichess_gate_tab', 'btn_open_lichess', 'lichess_gate_enabled', 'on_toggle_lichess_gate', 'update_lichess_spectator', 'detect_king_resign_or_flag_ex', 'detect_game_over_overlay', 'player_relationships', 'episodic_memories']],
+  ['chess_assistant.py', pyMain, ['SCHEMA_VERSION = 5', 'PRAGMA journal_mode=WAL', 'PRAGMA user_version', 'opponent_weakness_profile', 'gambit_branch_stats', 'milestone_tag', 'neural_state', 'consolidate_sleep_memory', 'btn_chat_lang_tab', 'chat_language', 'voice_enabled', 'lbl_shiro_facet', 'move_history_uci', 'active_plan', 'btn_lichess_gate_tab', 'btn_open_lichess', 'lichess_gate_enabled', 'on_toggle_lichess_gate', 'update_lichess_spectator', 'detect_king_resign_or_flag_ex', 'detect_game_over_overlay', 'player_relationships', 'episodic_memories', 'weakness_puzzles', 'weakness_profile_json', 'btn_grudge_puzzle', 'ShiroAvatarWidget', 'CacheMode.CacheAll', 'setWindowTitle("Shiro")']],
+  ['build.bat', buildBat, ['qwebp.dll', 'shiro_avatar_director', 'public\\assets\\shiro_clips']],
 ]) {
   for (const mk of markers) {
     if (!src.includes(mk)) {
@@ -302,6 +322,174 @@ for (let i = 0; i < seq.length; i++) {
   }
 }
 console.log(`  OK  Python <-> TS 24-neuron ODE/LIF numerical parity (maxErr=${maxErr.toExponential(2)})`);
+
+// 2.6) Live Python <-> TypeScript numerical parity for HumanThinkClock v4.6
+console.log('Checking live Python <-> TypeScript HumanThinkClock v4.6 parity...');
+const clockCases = [
+  { fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1', ply: 1, remainingMs: 600000, incrementMs: 0, phase: 'opening', facet: 'TRICKSTER', maiaProbsTop5: [0.35, 0.25, 0.2, 0.12, 0.08], evalGapCp: 20 },
+  { fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3', ply: 5, remainingMs: 300000, incrementMs: 2000, inGambitBook: true, phase: 'opening', facet: 'TRICKSTER' },
+  { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 14, remainingMs: 180000, incrementMs: 0, phase: 'middlegame', facet: 'COLD_PRODIGY', maiaProbsTop5: [0.23, 0.21, 0.2, 0.19, 0.17], multiPvEvalsCp: [35, 18, 12, 8, 2] },
+  { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 22, remainingMs: 11000, incrementMs: 0, phase: 'middlegame', facet: 'YANDERE_BERSERK', tilt: 8 },
+  { fen: '4r1k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 30', ply: 60, remainingMs: 90000, incrementMs: 3000, phase: 'endgame', facet: 'SLEEPY_DEREDERE', fatigue: 7, isQuietPosition: true },
+];
+const pyClockOut = execFileSync(pyBinEarly, ['-c', `
+import ast, json, math, sys
+try:
+    import human_logic as hl
+    fn = hl.compute_human_think_clock_v46
+except ModuleNotFoundError:
+    with open("human_logic.py", "r", encoding="utf-8") as f:
+        src = f.read()
+    tree = ast.parse(src, filename="human_logic.py")
+    keep_names = {
+        "_clamp",
+        "THINK_CLOCK_SNAP_MIN_MS", "THINK_CLOCK_SNAP_MAX_MS",
+        "THINK_CLOCK_RECAPTURE_PROB_MIN", "THINK_CLOCK_DEEP_TANK_ENTROPY_MIN",
+        "THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP", "THINK_CLOCK_DEEP_TANK_MULT_MIN",
+        "THINK_CLOCK_DEEP_TANK_MULT_MAX", "THINK_CLOCK_BASE_MIN_MS",
+        "THINK_CLOCK_BASE_MAX_MS", "THINK_CLOCK_BASE_DIVISOR",
+        "THINK_CLOCK_INC_WEIGHT", "THINK_CLOCK_TIME_SCRAMBLE_MS",
+        "THINK_CLOCK_TIME_SCRAMBLE_CAP_MS", "THINK_CLOCK_TIME_SCRAMBLE_FRAC",
+        "THINK_CLOCK_FIRST_MOVE_MAX_MS", "THINK_CLOCK_SAFETY_RESERVE_MS",
+        "THINK_CLOCK_IDLE_CHATTER_MIN_MS", "THINK_CLOCK_DAYDREAM_PROB",
+        "THINK_CLOCK_DAYDREAM_MIN_MS", "THINK_CLOCK_DAYDREAM_MAX_MS",
+        "THINK_CLOCK_YANDERE_MULT", "THINK_CLOCK_TRICKSTER_TRAP_MULT",
+        "THINK_CLOCK_COLD_PRODIGY_MULT", "THINK_CLOCK_COLD_PRODIGY_SIGMA",
+        "THINK_CLOCK_DEFAULT_SIGMA", "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN",
+        "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX", "THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX",
+        "_u32", "_imul32", "normalize_fen_for_seed", "compute_clock_bucket",
+        "hash_seed_uint32", "mulberry32", "box_muller_normal",
+        "compute_normalized_entropy", "compute_human_think_clock_v46",
+    }
+    body = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in keep_names:
+            body.append(node)
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id in keep_names for t in node.targets):
+                body.append(node)
+    ns = {"math": math}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "human_logic.py", "exec"), ns)
+    fn = ns["compute_human_think_clock_v46"]
+cases = json.loads(${JSON.stringify(JSON.stringify(clockCases))})
+out = []
+for c in cases:
+    out.append(fn(
+        fen=c["fen"],
+        ply=c["ply"],
+        remaining_ms=c["remainingMs"],
+        increment_ms=c.get("incrementMs", 0),
+        in_gambit_book=c.get("inGambitBook", False),
+        maia_probs_top5=c.get("maiaProbsTop5"),
+        multipv_evals_cp=c.get("multiPvEvalsCp"),
+        eval_gap_cp=c.get("evalGapCp"),
+        phase=c.get("phase", "middlegame"),
+        facet=c.get("facet", "TRICKSTER"),
+        tilt=c.get("tilt", 0),
+        fatigue=c.get("fatigue", 0),
+        is_quiet_position=c.get("isQuietPosition", False),
+    ))
+print(json.dumps(out))
+`], { encoding: 'utf8' });
+const _clkTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-clk-'));
+let tsClockOut;
+try {
+  const hmUrl = pathToFileURL(path.resolve('src/engine/humanMimicry.ts')).href;
+  const clkScriptPath = path.join(_clkTmpDir, '_clk.mjs');
+  fs.writeFileSync(clkScriptPath, `
+import { computeHumanThinkClockV46 } from ${JSON.stringify(hmUrl)};
+const cases = ${JSON.stringify(clockCases)};
+console.log(JSON.stringify(cases.map((c) => computeHumanThinkClockV46(c))));
+`, 'utf8');
+  const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsClockOut = fs.existsSync(_tsxCli)
+    ? execFileSync(process.execPath, [_tsxCli, clkScriptPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', clkScriptPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_clkTmpDir, { recursive: true, force: true });
+}
+const pyClkArr = JSON.parse(pyClockOut);
+const tsClkArr = JSON.parse(tsClockOut);
+let maxClkErr = 0;
+for (let i = 0; i < clockCases.length; i++) {
+  if (pyClkArr[i].seed_uint32 !== tsClkArr[i].seedUint32) {
+    throw new Error(`[PARITY] Clock case ${i} seed mismatch: PY=${pyClkArr[i].seed_uint32} TS=${tsClkArr[i].seedUint32}`);
+  }
+  if (pyClkArr[i].mode !== tsClkArr[i].mode) {
+    throw new Error(`[PARITY] Clock case ${i} mode mismatch: PY=${pyClkArr[i].mode} TS=${tsClkArr[i].mode}`);
+  }
+  const msErr = Math.abs(pyClkArr[i].think_time_ms - tsClkArr[i].thinkTimeMs);
+  maxClkErr = Math.max(maxClkErr, msErr);
+  if (msErr > 0) {
+    throw new Error(`[PARITY] Clock case ${i} think_time_ms mismatch: PY=${pyClkArr[i].think_time_ms} TS=${tsClkArr[i].thinkTimeMs}`);
+  }
+}
+console.log(`  OK  Python <-> TS HumanThinkClock v4.6 parity (maxErr=${maxClkErr.toExponential(2)})`);
+
+// 2.7) Live Python <-> TypeScript parity for ShiroAvatarDirector
+console.log('Checking live Python <-> TypeScript ShiroAvatarDirector parity...');
+const pyAvOut = execFileSync(pyBinEarly, ['-c', `
+import json, shiro_avatar_director as sad
+d = sad.ShiroAvatarDirector("TRICKSTER")
+snaps = []
+snaps.append(d.step(0).__dict__)
+d.set_talking(True, 100)
+snaps.append(d.step(150, 0.8).__dict__)
+d.set_talking(False, 200)
+snaps.append(d.step(350, 0.3).__dict__)
+snaps.append(d.step(450, 0.0).__dict__)
+d.trigger_reaction("react_yandere_jumpscare", 500)
+snaps.append(d.step(700, 0.0).__dict__)
+d.set_facet("COLD_PRODIGY", 2000)
+snaps.append(d.step(2000, 0.0).__dict__)
+blinks = [sad.compute_blink_interval_ms(i * 97) for i in range(1, 15)]
+print(json.dumps({"clips": list(sad.ALL_AVATAR_CLIP_FILENAMES), "snaps": snaps, "blinks": blinks}))
+`], { encoding: 'utf8' });
+const _avTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-av-'));
+let tsAvOut;
+try {
+  const avUrl = pathToFileURL(path.resolve('src/engine/shiroAvatarDirector.ts')).href;
+  const avScriptPath = path.join(_avTmpDir, '_av.mjs');
+  fs.writeFileSync(avScriptPath, `
+import { ALL_AVATAR_CLIP_FILENAMES, computeBlinkIntervalMs, ShiroAvatarDirector } from ${JSON.stringify(avUrl)};
+const d = new ShiroAvatarDirector('TRICKSTER');
+const snaps = [];
+snaps.push(d.step(0));
+d.setTalking(true, 100);
+snaps.push(d.step(150, 0.8));
+d.setTalking(false, 200);
+snaps.push(d.step(350, 0.3));
+snaps.push(d.step(450, 0.0));
+d.triggerReaction('react_yandere_jumpscare', 500);
+snaps.push(d.step(700, 0.0));
+d.setFacet('COLD_PRODIGY', 2000);
+snaps.push(d.step(2000, 0.0));
+const blinks = Array.from({ length: 14 }, (_, idx) => computeBlinkIntervalMs((idx + 1) * 97));
+console.log(JSON.stringify({ clips: [...ALL_AVATAR_CLIP_FILENAMES], snaps, blinks }));
+`, 'utf8');
+  const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsAvOut = fs.existsSync(_tsxCli)
+    ? execFileSync(process.execPath, [_tsxCli, avScriptPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', avScriptPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_avTmpDir, { recursive: true, force: true });
+}
+const pyAv = JSON.parse(pyAvOut);
+const tsAv = JSON.parse(tsAvOut);
+if (JSON.stringify(pyAv.clips) !== JSON.stringify(tsAv.clips)) {
+  throw new Error('[PARITY] ShiroAvatarDirector clip list mismatch!');
+}
+let maxAvErr = 0;
+for (let i = 0; i < pyAv.blinks.length; i++) {
+  maxAvErr = Math.max(maxAvErr, Math.abs(pyAv.blinks[i] - tsAv.blinks[i]));
+}
+for (let i = 0; i < pyAv.snaps.length; i++) {
+  if (pyAv.snaps[i].clip_id !== tsAv.snaps[i].clipId || pyAv.snaps[i].tier !== tsAv.snaps[i].tier || pyAv.snaps[i].mouth_shape !== tsAv.snaps[i].mouthShape) {
+    throw new Error(`[PARITY] ShiroAvatarDirector snap ${i} mismatch: PY=${JSON.stringify(pyAv.snaps[i])} TS=${JSON.stringify(tsAv.snaps[i])}`);
+  }
+}
+if (maxAvErr > 0) throw new Error(`[PARITY] Blink interval mismatch maxErr=${maxAvErr}`);
+console.log(`  OK  Python <-> TS ShiroAvatarDirector parity (14 clips, maxErr=${maxAvErr.toExponential(2)})`);
 
 // 3) Verify every generated .py file from pythonSuiteGenerator.ts passes ast.parse
 console.log('Checking generated Python suite AST validity...');

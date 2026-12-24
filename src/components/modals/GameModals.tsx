@@ -71,6 +71,8 @@ interface GameOverModalProps {
   humiliationScore: number;
   pgn: string;
   miniReview?: PostGameReviewData | null;
+  dueGrudgeCount?: number;
+  onStartGrudgePuzzle?: () => void;
   onPlayAgain: () => void;
   onReturnTitle: () => void;
 }
@@ -85,6 +87,8 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
   humiliationScore,
   pgn,
   miniReview,
+  dueGrudgeCount = 0,
+  onStartGrudgePuzzle,
   onPlayAgain,
   onReturnTitle,
 }) => {
@@ -185,6 +189,22 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
             </div>
 
             <p className="text-xs leading-relaxed text-[#E2E8F0]">{miniReview.summaryText}</p>
+            {onStartGrudgePuzzle && (
+              <button
+                type="button"
+                data-testid="btn-grudge-puzzle"
+                onClick={onStartGrudgePuzzle}
+                disabled={dueGrudgeCount <= 0}
+                className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-[#3B0764]/90 hover:bg-[#581C87] disabled:opacity-45 disabled:cursor-not-allowed border border-[#C084FC]/50 text-[#F3E8FF] font-semibold text-xs cursor-pointer transition-colors"
+              >
+                <Zap className="w-3.5 h-3.5 text-[#E879F9]" />
+                <span>
+                  {dueGrudgeCount > 0
+                    ? `Sửa sai cùng Shiro (Grudge Puzzle · ${dueGrudgeCount})`
+                    : 'Sửa sai cùng Shiro (Grudge Puzzle · 0 bài đến hạn)'}
+                </span>
+              </button>
+            )}
           </div>
         )}
 

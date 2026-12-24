@@ -1250,3 +1250,363 @@ export function selectSafePremove(
   return null;
 }
 
+// ==============================================================================
+// v4.6: HUMAN THINK CLOCK (Log-Normal + Deterministic PRNG, 100% PY <-> TS Parity)
+// ==============================================================================
+
+export const THINK_CLOCK_SNAP_MIN_MS = 250;
+export const THINK_CLOCK_SNAP_MAX_MS = 650;
+export const THINK_CLOCK_RECAPTURE_PROB_MIN = 0.75;
+export const THINK_CLOCK_DEEP_TANK_ENTROPY_MIN = 0.72;
+export const THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP = 35;
+export const THINK_CLOCK_DEEP_TANK_MULT_MIN = 2.2;
+export const THINK_CLOCK_DEEP_TANK_MULT_MAX = 3.5;
+export const THINK_CLOCK_BASE_MIN_MS = 300;
+export const THINK_CLOCK_BASE_MAX_MS = 14000;
+export const THINK_CLOCK_BASE_DIVISOR = 32.0;
+export const THINK_CLOCK_INC_WEIGHT = 0.7;
+export const THINK_CLOCK_TIME_SCRAMBLE_MS = 15000;
+export const THINK_CLOCK_TIME_SCRAMBLE_CAP_MS = 900;
+export const THINK_CLOCK_TIME_SCRAMBLE_FRAC = 0.08;
+export const THINK_CLOCK_FIRST_MOVE_MAX_MS = 1799;
+export const THINK_CLOCK_SAFETY_RESERVE_MS = 1500;
+export const THINK_CLOCK_IDLE_CHATTER_MIN_MS = 45000;
+export const THINK_CLOCK_DAYDREAM_PROB = 0.15;
+export const THINK_CLOCK_DAYDREAM_MIN_MS = 1500;
+export const THINK_CLOCK_DAYDREAM_MAX_MS = 2800;
+export const THINK_CLOCK_YANDERE_MULT = 0.65;
+export const THINK_CLOCK_TRICKSTER_TRAP_MULT = 0.75;
+export const THINK_CLOCK_COLD_PRODIGY_MULT = 1.15;
+export const THINK_CLOCK_COLD_PRODIGY_SIGMA = 0.14;
+export const THINK_CLOCK_DEFAULT_SIGMA = 0.28;
+export const THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN = 8.0;
+export const THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX = 18.0;
+export const THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX = 0.35;
+
+export const WEAKNESS_MOTIFS = [
+  'HUNG_PIECE',
+  'MISSED_FORK_OR_PIN',
+  'BACK_RANK_WEAKNESS',
+  'GREEDY_PAWN_GRAB',
+  'KING_SAFETY_COLLAPSE',
+  'TIME_SCRAMBLE_BLUNDER',
+] as const;
+
+export type WeaknessMotifTag = (typeof WEAKNESS_MOTIFS)[number];
+
+export const WEAKNESS_EVAL_DROP_MIN_CP = 180;
+export const WEAKNESS_EVAL_BEFORE_MIN_CP = -250;
+export const WEAKNESS_EVAL_BEFORE_MAX_CP = 400;
+export const WEAKNESS_PUZZLES_MAX_LRU = 120;
+export const EBBINGHAUS_STAGES_DAYS = [1, 3, 7, 14] as const;
+
+export type ThinkClockMode = 'SNAP_MOVE' | 'LOG_NORMAL' | 'CRITICAL_DEEP_TANK' | 'TIME_SCRAMBLE';
+
+export interface HumanThinkClockInput {
+  fen: string;
+  ply: number;
+  remainingMs: number;
+  incrementMs?: number;
+  legalMoveCount?: number;
+  inGambitBook?: boolean;
+  isObviousRecapture?: boolean;
+  top1Prob?: number;
+  maiaProbsTop5?: number[];
+  multiPvEvalsCp?: number[];
+  evalGapCp?: number | null;
+  phase?: 'opening' | 'middlegame' | 'endgame';
+  facet?: 'TRICKSTER' | 'YANDERE_BERSERK' | 'COLD_PRODIGY' | 'SLEEPY_DEREDERE';
+  tilt?: number;
+  fatigue?: number;
+  isTrapSacrifice?: boolean;
+  isQuietPosition?: boolean;
+}
+
+export interface HumanThinkClockResult {
+  thinkTimeMs: number;
+  baseMs: number;
+  mode: ThinkClockMode;
+  entropy: number;
+  seedUint32: number;
+  zNormal: number;
+  soulMult: number;
+  daydreamAddedMs: number;
+  triggerIdleChatter: boolean;
+  timeScramble: boolean;
+  accuracyPenaltyPct: number;
+  maiaTempBump: number;
+}
+
+export function normalizeFenForSeed(fen: string): string {
+  const parts = String(fen || '').trim().split(/\s+/).filter(Boolean);
+  return parts.length >= 4 ? parts.slice(0, 4).join(' ') : parts.join(' ');
+}
+
+export function computeClockBucket(remainingMs: number): number {
+  return Math.floor(Math.max(0, Number(remainingMs) || 0) / 1000);
+}
+
+/**
+ * FNV-1a 32-bit hash over UTF-8 bytes of `${normFen}|${ply}|${clockBucket}`.
+ * Identical bit-for-bit output to Python `hash_seed_uint32`.
+ */
+export function hashSeedUint32(fen: string, ply: number, remainingMs: number): number {
+  const raw = `${normalizeFenForSeed(fen)}|${Math.trunc(Number(ply) || 0)}|${computeClockBucket(remainingMs)}`;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x80) {
+      h ^= code;
+      h = Math.imul(h, 16777619) >>> 0;
+    } else {
+      const encoded = new TextEncoder().encode(raw[i]);
+      for (let j = 0; j < encoded.length; j++) {
+        h ^= encoded[j];
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+    }
+  }
+  return h >>> 0;
+}
+
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1) >>> 0;
+    t = ((t + Math.imul(t ^ (t >>> 7), t | 61)) ^ t) >>> 0;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296.0;
+  };
+}
+
+export function boxMullerNormal(u1: number, u2: number): number {
+  const safeU1 = Math.max(1e-12, Math.min(1.0, Number(u1) || 0));
+  const safeU2 = Math.max(0.0, Math.min(1.0, Number(u2) || 0));
+  return Math.sqrt(-2.0 * Math.log(safeU1)) * Math.cos(2.0 * Math.PI * safeU2);
+}
+
+export function computeNormalizedEntropy(
+  maiaProbsTop5?: number[],
+  multiPvEvalsCp?: number[]
+): number {
+  let probs: number[] = [];
+  if (Array.isArray(maiaProbsTop5)) {
+    probs = maiaProbsTop5
+      .map((p) => Number(p))
+      .filter((p) => Number.isFinite(p) && p > 0)
+      .sort((a, b) => b - a)
+      .slice(0, 5);
+  }
+  if (probs.length === 0 && Array.isArray(multiPvEvalsCp)) {
+    const evals = multiPvEvalsCp
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v))
+      .sort((a, b) => b - a)
+      .slice(0, 5);
+    if (evals.length > 0) {
+      const mx = evals[0];
+      probs = evals.map((cp) => Math.exp(Math.max(-30.0, (cp - mx) / 60.0)));
+    }
+  }
+  if (probs.length === 0) return 0.5;
+  if (probs.length === 1) return 0.0;
+  const sum = probs.reduce((acc, p) => acc + p, 0);
+  if (sum <= 0) return 0.0;
+  const norm = probs.map((p) => p / sum);
+  let h = 0.0;
+  for (const p of norm) {
+    if (p > 1e-12) h -= p * Math.log(p);
+  }
+  return clamp(h / Math.log(norm.length), 0.0, 1.0);
+}
+
+export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThinkClockResult {
+  const remainingMs = Math.max(0, Number(input.remainingMs) || 0);
+  const incrementMs = Math.max(0, Number(input.incrementMs) || 0);
+  const ply = Math.max(0, Math.trunc(Number(input.ply) || 0));
+  const legalMoveCount = input.legalMoveCount !== undefined ? Math.max(1, Math.trunc(input.legalMoveCount)) : 20;
+  const inGambitBook = Boolean(input.inGambitBook);
+  const isObviousRecapture = Boolean(input.isObviousRecapture);
+  const top1Prob = Number(input.top1Prob) || 0;
+  const phase = input.phase || 'middlegame';
+  const facet = input.facet || 'TRICKSTER';
+  const tilt = Number(input.tilt) || 0;
+  const fatigue = Number(input.fatigue) || 0;
+  const isTrapSacrifice = Boolean(input.isTrapSacrifice);
+  const isQuietPosition = Boolean(input.isQuietPosition);
+
+  const seedUint32 = hashSeedUint32(input.fen, ply, remainingMs);
+  const rng = mulberry32(seedUint32);
+  const zNormal = boxMullerNormal(rng(), rng());
+  const uSnap = rng();
+  const uTank = rng();
+  const uDaydream = rng();
+  const uDaydreamAmt = rng();
+
+  const baseMs = clamp(
+    remainingMs / THINK_CLOCK_BASE_DIVISOR + THINK_CLOCK_INC_WEIGHT * incrementMs,
+    THINK_CLOCK_BASE_MIN_MS,
+    THINK_CLOCK_BASE_MAX_MS
+  );
+  const timeScramble = remainingMs < THINK_CLOCK_TIME_SCRAMBLE_MS;
+  let accuracyPenaltyPct = 0.0;
+  let maiaTempBump = 0.0;
+  if (timeScramble) {
+    const urgency = clamp(
+      (THINK_CLOCK_TIME_SCRAMBLE_MS - remainingMs) / THINK_CLOCK_TIME_SCRAMBLE_MS,
+      0.0,
+      1.0
+    );
+    accuracyPenaltyPct =
+      Math.round(
+        (THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN +
+          urgency * (THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX - THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN)) *
+          100
+      ) / 100;
+    maiaTempBump = Math.round((0.10 + urgency * (THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX - 0.10)) * 1000) / 1000;
+  }
+
+  const entropy = computeNormalizedEntropy(input.maiaProbsTop5, input.multiPvEvalsCp);
+  let gapCp = 999.0;
+  if (input.evalGapCp !== null && input.evalGapCp !== undefined && Number.isFinite(input.evalGapCp)) {
+    gapCp = Math.abs(Number(input.evalGapCp));
+  } else if (Array.isArray(input.multiPvEvalsCp) && input.multiPvEvalsCp.length >= 2) {
+    const sorted = [...input.multiPvEvalsCp].sort((a, b) => b - a);
+    gapCp = Math.abs(sorted[0] - sorted[1]);
+  }
+
+  const isSnap =
+    inGambitBook ||
+    legalMoveCount === 1 ||
+    (isObviousRecapture && top1Prob > THINK_CLOCK_RECAPTURE_PROB_MIN);
+  const isDeepTank =
+    !isSnap &&
+    phase === 'middlegame' &&
+    entropy > THINK_CLOCK_DEEP_TANK_ENTROPY_MIN &&
+    gapCp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP;
+
+  let mode: ThinkClockMode = 'LOG_NORMAL';
+  let tierMs = baseMs;
+  if (isSnap) {
+    mode = 'SNAP_MOVE';
+    tierMs = THINK_CLOCK_SNAP_MIN_MS + uSnap * (THINK_CLOCK_SNAP_MAX_MS - THINK_CLOCK_SNAP_MIN_MS);
+  } else {
+    const sigma = facet === 'COLD_PRODIGY' ? THINK_CLOCK_COLD_PRODIGY_SIGMA : THINK_CLOCK_DEFAULT_SIGMA;
+    if (isDeepTank) {
+      mode = 'CRITICAL_DEEP_TANK';
+      const tankMult =
+        THINK_CLOCK_DEEP_TANK_MULT_MIN +
+        uTank * (THINK_CLOCK_DEEP_TANK_MULT_MAX - THINK_CLOCK_DEEP_TANK_MULT_MIN);
+      const jitter = clamp(Math.exp(zNormal * (sigma * 0.45)), 0.85, 1.2);
+      tierMs = baseMs * tankMult * jitter;
+    } else {
+      const logNormMult = clamp(Math.exp(zNormal * sigma), 0.55, 1.95);
+      tierMs = baseMs * logNormMult;
+    }
+  }
+
+  let soulMult = 1.0;
+  let daydreamAddedMs = 0;
+  let triggerIdleChatter = false;
+  if (!isSnap) {
+    if (facet === 'YANDERE_BERSERK' || tilt >= 7.0) {
+      soulMult = THINK_CLOCK_YANDERE_MULT;
+    } else if (facet === 'TRICKSTER' && isTrapSacrifice) {
+      soulMult = THINK_CLOCK_TRICKSTER_TRAP_MULT;
+    } else if (facet === 'COLD_PRODIGY') {
+      soulMult = THINK_CLOCK_COLD_PRODIGY_MULT;
+    } else if (facet === 'SLEEPY_DEREDERE' || fatigue >= 6.0) {
+      if (isQuietPosition && uDaydream < THINK_CLOCK_DAYDREAM_PROB) {
+        daydreamAddedMs = Math.round(
+          THINK_CLOCK_DAYDREAM_MIN_MS +
+            uDaydreamAmt * (THINK_CLOCK_DAYDREAM_MAX_MS - THINK_CLOCK_DAYDREAM_MIN_MS)
+        );
+        if (remainingMs > THINK_CLOCK_IDLE_CHATTER_MIN_MS) {
+          triggerIdleChatter = true;
+        }
+      }
+    }
+  }
+
+  let ms = tierMs * soulMult + daydreamAddedMs;
+
+  if (timeScramble) {
+    const scrambleCap = Math.min(
+      THINK_CLOCK_TIME_SCRAMBLE_CAP_MS,
+      remainingMs * THINK_CLOCK_TIME_SCRAMBLE_FRAC
+    );
+    ms = Math.min(ms, scrambleCap);
+    mode = 'TIME_SCRAMBLE';
+  }
+
+  if (ply <= 1) {
+    ms = Math.min(ms, THINK_CLOCK_FIRST_MOVE_MAX_MS);
+  }
+
+  if (remainingMs > THINK_CLOCK_SAFETY_RESERVE_MS) {
+    ms = Math.min(ms, remainingMs - THINK_CLOCK_SAFETY_RESERVE_MS);
+  } else {
+    ms = Math.min(ms, remainingMs * THINK_CLOCK_TIME_SCRAMBLE_FRAC);
+  }
+
+  const thinkTimeMs = Math.max(0, Math.round(ms));
+
+  return {
+    thinkTimeMs,
+    baseMs: Math.round(baseMs),
+    mode,
+    entropy,
+    seedUint32,
+    zNormal,
+    soulMult,
+    daydreamAddedMs,
+    triggerIdleChatter,
+    timeScramble,
+    accuracyPenaltyPct,
+    maiaTempBump,
+  };
+}
+
+/**
+ * Weakness Exploit Bias v4.6:
+ * Among Top-3 Maia candidates within <= 35cp SF gap, boost branches matching opponent's top weakness motif_tag.
+ */
+export function computeWeaknessExploitBiasV46(
+  weaknessProfile: Partial<Record<string, number>> | null | undefined,
+  candidateMotifTags: string[],
+  evalGapCp: number
+): { bonus: number; matchedMotif: string } {
+  if (!weaknessProfile || candidateMotifTags.length === 0 || Math.abs(evalGapCp) > 35) {
+    return { bonus: 0, matchedMotif: '' };
+  }
+  let topMotif = '';
+  let topCount = 0;
+  let total = 0;
+  for (const m of WEAKNESS_MOTIFS) {
+    const c = Math.max(0, Number(weaknessProfile[m]) || 0);
+    total += c;
+    if (c > topCount) {
+      topCount = c;
+      topMotif = m;
+    }
+  }
+  if (total <= 0) return { bonus: 0, matchedMotif: '' };
+
+  let bestBonus = 0;
+  let bestMotif = '';
+  for (const raw of candidateMotifTags) {
+    const key = String(raw || '').trim().toUpperCase();
+    const count = Math.max(0, Number(weaknessProfile[key]) || 0);
+    if (count <= 0) continue;
+    const isTop = key === topMotif;
+    const share = count / Math.max(3, total);
+    const val = clamp((isTop ? 0.14 : 0.08) + share * 0.14, 0, 0.28);
+    if (val > bestBonus) {
+      bestBonus = val;
+      bestMotif = key;
+    }
+  }
+  return { bonus: Number(bestBonus.toFixed(3)), matchedMotif: bestMotif };
+}
+
+

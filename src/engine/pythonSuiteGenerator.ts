@@ -19,6 +19,7 @@ export type PythonSuiteFilename =
   | 'local_upgrade_bridge.py'
   | 'shiro_neural_core.py'
   | 'shiro_facets_plan.py'
+  | 'shiro_avatar_director.py'
   | 'shiro_nim_client.py'
   | 'shiro_lichess_gate.py'
   | 'generate_phantom_icon.py'
@@ -82,6 +83,18 @@ export const PYTHON_SUITE_META: readonly PythonSuiteMetaEntry[] = [
     ],
   },
   {
+    filename: 'shiro_avatar_director.py',
+    titleVi: 'Đạo diễn Avatar Anime VTuber 14 WebP Alpha + Fallback (Pure Stdlib)',
+    badge: '60 FPS Avatar',
+    descriptionVi:
+      'Máy trạng thái 3 tầng ưu tiên (ONE_SHOT_REACTION > TALK_LOOP > IDLE_LOOP) điều phối 14 clip .webp trong suốt tại /assets/shiro_clips/ kèm Hold-frame 220ms và Fallback Anime tách lớp.',
+    highlightsVi: [
+      '4 IDLE_LOOP + 4 TALK_LOOP + 6 ONE_SHOT_REACTION khớp 1-1 với TypeScript',
+      'Hold-frame 220ms chống nháy khẩu hình giữa các token stream của LLM',
+      'Chớp mắt tất định 3.2s–5.5s (120ms) + phản ứng [shake] / [wave] / [glitch]',
+    ],
+  },
+  {
     filename: 'shiro_nim_client.py',
     titleVi: 'Cổng Local-First Hybrid LLM (Ollama · Cloud NIM Failover · Offline)',
     badge: 'Hybrid LLM',
@@ -110,7 +123,7 @@ export const PYTHON_SUITE_META: readonly PythonSuiteMetaEntry[] = [
     titleVi: 'Trình Tạo Icon Chuẩn Windows (.ICO 7 Độ Phân Giải 16..256px)',
     badge: 'Zero-Dep ICO',
     descriptionVi:
-      'Tự vẽ huy hiệu Phantom Chess (khiên vàng đồng + quân Mã bóng đêm) sắc nét bằng Python chuẩn (không cần Pillow), xuất file phantom_chess.ico để PyInstaller nhúng vào file .EXE.',
+      'Tự vẽ huy hiệu Shiro (khiên vàng đồng + quân Mã bóng đêm) sắc nét bằng Python chuẩn (không cần Pillow), xuất file phantom_chess.ico để PyInstaller nhúng vào file .EXE.',
     highlightsVi: [
       'Xuất chuẩn Windows ICO gồm 7 cỡ: 16, 24, 32, 48, 64, 128, 256px',
       'Không cần cài thêm thư viện ngoài (chỉ dùng math, struct, zlib)',
@@ -165,6 +178,7 @@ const RAW_FILE_LOADERS: Record<PythonSuiteFilename, () => Promise<{ default: str
   'local_upgrade_bridge.py': () => import('../../local_upgrade_bridge.py?raw'),
   'shiro_neural_core.py': () => import('../../shiro_neural_core.py?raw'),
   'shiro_facets_plan.py': () => import('../../shiro_facets_plan.py?raw'),
+  'shiro_avatar_director.py': () => import('../../shiro_avatar_director.py?raw'),
   'shiro_nim_client.py': () => import('../../shiro_nim_client.py?raw'),
   'shiro_lichess_gate.py': () => import('../../shiro_lichess_gate.py?raw'),
   'generate_phantom_icon.py': () => import('../../generate_phantom_icon.py?raw'),

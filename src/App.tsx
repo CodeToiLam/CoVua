@@ -6,6 +6,9 @@ import {
   MoveClassification,
   PIECE_VALUES,
   PositionAnalysis,
+  shouldCaptureWeaknessPuzzle,
+  TacticalMotifClassifier,
+  WEAKNESS_MOTIF_LABELS_V5_VI,
 } from './engine/chessCore';
 import {
   buildHumanTypingPlan,
@@ -14,7 +17,14 @@ import {
   HumiliationLevel,
   HumiliationTaunt,
 } from './engine/humiliationEngine';
-import { EARLY_PRECISION_SHIELD_MAX_MOVE, HumanMimicrySession, PERSONA_ARCHETYPES, SafePremoveResult, selectSafePremove } from './engine/humanMimicry';
+import {
+  computeHumanThinkClockV46,
+  EARLY_PRECISION_SHIELD_MAX_MOVE,
+  HumanMimicrySession,
+  PERSONA_ARCHETYPES,
+  SafePremoveResult,
+  selectSafePremove,
+} from './engine/humanMimicry';
 import { BulletPredictionEngine, BulletTelemetrySnapshot } from './engine/bulletPredictor';
 import {
   applyPlayerReaction,
@@ -84,12 +94,19 @@ import {
   clearRelationalMemory,
   formatGambitLoreBlock,
   getOrCreateRelationship,
+  gradeWeaknessPuzzle,
+  listDueWeaknessPuzzles,
   loadRelationalMemory,
+  loadWeaknessPuzzleStore,
   markMemoryRecalledInStore,
   recordGameBondAndEpisode,
+  recordWeaknessPuzzle,
   RelationalMemoryStore,
   saveRelationalMemory,
+  saveWeaknessPuzzleStore,
   selectRecallableMemory,
+  WeaknessPuzzleRecord,
+  WeaknessPuzzleStore,
 } from './engine/shiroRelationalMemory';
 import { decorateOfflineDialogue } from './engine/shiroDialogueTags';
 import {
@@ -140,7 +157,7 @@ import { Eye, RotateCcw } from 'lucide-react';
 
 type GameState = 'playing' | 'paused' | 'gameover';
 
-const INITIAL_CLOCK_SECS = 300; // 5+0 Blitz
+const INITIAL_CLOCK_SECS = 600; // 10+0 Rapid (chính)
 // Realistic blunder scenario: White just played Qd5?? hanging the Queen on d5 to Black's Qxd5
 const BLUNDER_DEMO_FEN = 'r1bqkbnr/ppp1pppp/2n5/3Q4/8/4P3/PPPP1PPP/RNB1KBNR b KQkq - 0 4';
 
@@ -199,7 +216,7 @@ export default function App() {
   });
   const [isCheckingCloud, setIsCheckingCloud] = useState<boolean>(false);
   const [overlayPreset, setOverlayPreset] = useState<OverlayPreset>('HUMILIATE');
-  const [timeControlMins, setTimeControlMins] = useState<number>(5);
+  const [timeControlMins, setTimeControlMins] = useState<number>(10);
   const [autoClickEnabled, setAutoClickEnabled] = useState<boolean>(false);
   const [autoChatEnabled, setAutoChatEnabled] = useState<boolean>(true);
   const [chatLang, setChatLang] = useState<ChatLanguage>('en');
@@ -214,13 +231,20 @@ export default function App() {
     statusText: '',
   });
   const [overlayLogs, setOverlayLogs] = useState<string[]>([
-    '[SYSTEM] Phantom Chess Command Hub sẵn sàng (Khóa An Toàn 4 Lớp · Auto OFF mặc định).',
+    '[SYSTEM] Shiro Command Hub sẵn sàng (Khóa An Toàn 4 Lớp · Auto OFF mặc định).',
   ]);
   const [adaptiveMemory, setAdaptiveMemory] = useState<AdaptiveMemoryData>(() => loadAdaptiveMemory());
   const [brainSoulState, setBrainSoulState] = useState<BrainSoulPersistedState>(() => loadBrainSoulState());
   const [relationalStore, setRelationalStore] = useState<RelationalMemoryStore>(() => loadRelationalMemory());
   const relationalStoreRef = useRef<RelationalMemoryStore>(relationalStore);
   relationalStoreRef.current = relationalStore;
+  const [weaknessStore, setWeaknessStore] = useState<WeaknessPuzzleStore>(() => loadWeaknessPuzzleStore());
+  const weaknessStoreRef = useRef<WeaknessPuzzleStore>(weaknessStore);
+  weaknessStoreRef.current = weaknessStore;
+  const [activeGrudgePuzzle, setActiveGrudgePuzzle] = useState<WeaknessPuzzleRecord | null>(null);
+  const [grudgeHintVisible, setGrudgeHintVisible] = useState<boolean>(false);
+  const [grudgeStatusNote, setGrudgeStatusNote] = useState<string>('');
+  const grudgeHintTimerRef = useRef<number | null>(null);
   const recalledMemoryIdsRef = useRef<Set<string>>(new Set());
   const maxEvalSwingRef = useRef<number>(0);
   const hadPromotionWinRef = useRef<boolean>(false);
@@ -1913,11 +1937,102 @@ export default function App() {
 
   const handlePlayerMove = useCallback(
     (from: Square, to: Square, promotion?: PieceSymbol) => {
+      if (activeGrudgePuzzle) {
+        const puzChess = new Chess(activeGrudgePuzzle.fenBefore);
+        let tried;
+        try {
+          tried = puzChess.move({ from, to, promotion: promotion || 'q' });
+        } catch {
+          return;
+        }
+        if (!tried) return;
+        const triedUci = `${tried.from}${tried.to}${tried.promotion || ''}`.toLowerCase();
+        const bestUci = (activeGrudgePuzzle.bestSolutionPv.split(/\s+/)[0] || '').toLowerCase();
+        const isSolved = Boolean(bestUci && triedUci === bestUci);
+        const langNow = normalizeShiroChatLang(chatLangRef.current);
+        const graded = gradeWeaknessPuzzle(weaknessStoreRef.current, activeGrudgePuzzle.id, isSolved, { lang: langNow });
+        weaknessStoreRef.current = graded.nextStore;
+        saveWeaknessPuzzleStore(graded.nextStore);
+        setWeaknessStore(graded.nextStore);
+        if (grudgeHintTimerRef.current !== null) {
+          window.clearTimeout(grudgeHintTimerRef.current);
+          grudgeHintTimerRef.current = null;
+        }
+        if (isSolved) {
+          soundFx.playMove();
+          const curRel = getOrCreateRelationship(relationalStoreRef.current);
+          const nextRelStore: RelationalMemoryStore = {
+            ...relationalStoreRef.current,
+            relationships: {
+              ...relationalStoreRef.current.relationships,
+              [curRel.opponentId]: {
+                ...curRel,
+                respect: Math.min(100, curRel.respect + graded.respectDelta),
+                affinity: Math.min(100, curRel.affinity + graded.affinityDelta),
+                updatedAt: Date.now(),
+              },
+            },
+          };
+          relationalStoreRef.current = nextRelStore;
+          saveRelationalMemory(nextRelStore);
+          setRelationalStore(nextRelStore);
+          const okMsg =
+            langNow === 'vi'
+              ? `[wave]Chuẩn quá rồi!![/wave] Anh phục thù thành công bài ${WEAKNESS_MOTIF_LABELS_V5_VI[activeGrudgePuzzle.motifTag]} (Stage ${graded.updated?.ebbinghausStage ?? 1}) ♡`
+              : `[wave]Clean revenge![/wave] Solved ${activeGrudgePuzzle.motifTag} (Stage ${graded.updated?.ebbinghausStage ?? 1}) ♡`;
+          setGrudgeStatusNote(`Đã giải đúng! Ebbinghaus Stage ${graded.updated?.ebbinghausStage ?? 1}`);
+          setCoachReaction({
+            trigger: 'player_brilliant',
+            avatarMood: 'impressed',
+            badgeSym: '!!',
+            badgeLabel: 'Phục thù thành công',
+            badgeColor: '#06B6D4',
+            bubbleText: okMsg,
+            promptTag: 'grudge_solved',
+            shouldCallLlm: false,
+            throttled: false,
+            isHighImpact: true,
+            moveNumber: 0,
+            timestampMs: Date.now(),
+          });
+          setGrudgeHintVisible(false);
+          setFen(puzChess.fen());
+          setLastMove({ from: tried.from, to: tried.to });
+          window.setTimeout(() => {
+            setActiveGrudgePuzzle(null);
+            setGrudgeStatusNote('');
+            setGameState('playing');
+          }, 950);
+        } else {
+          soundFx.playBlunderSting();
+          setGrudgeStatusNote('Chưa đúng — thử lại nhé (Gợi ý mũi tên sau 10s)');
+          setCoachReaction({
+            trigger: 'player_blunder',
+            avatarMood: 'smug',
+            badgeSym: '??',
+            badgeLabel: 'Sai lại bài cũ',
+            badgeColor: '#EF4444',
+            bubbleText: graded.roast,
+            promptTag: 'grudge_failed',
+            shouldCallLlm: false,
+            throttled: false,
+            isHighImpact: true,
+            moveNumber: 0,
+            timestampMs: Date.now(),
+          });
+          grudgeHintTimerRef.current = window.setTimeout(() => {
+            setGrudgeHintVisible(true);
+          }, 10000);
+        }
+        return;
+      }
+
       if (gameStateRef.current !== 'playing' || isBotThinking) return;
       const chess = chessRef.current;
       const pColor = playerColorRef.current;
       if (chess.turn() !== pColor) return;
 
+      const fenBeforeMove = chess.fen();
       const preAnalysis = analysisRef.current;
       const legalBefore = chess.moves().length;
       const mvNumBefore = chess.moveNumber();
@@ -2000,6 +2115,28 @@ export default function App() {
 
       if (playerClass.sym === '??' || playerClass.sym === '?' || playerClass.sym === '✖') {
         setCrueltyMeter((prev) => Math.min(100, prev + (playerClass.sym === '??' ? 22 : 12)));
+        const evalBeforeCp = Math.round((preBest?.myEval ?? 0) * 100);
+        const evalDropCp = Math.round((playerClass.cpLoss ?? 0) * 100);
+        if (preBest && shouldCaptureWeaknessPuzzle(evalBeforeCp, evalDropCp)) {
+          try {
+            const motifTag = TacticalMotifClassifier.classify(new Chess(fenBeforeMove), applied, evalDropCp, {
+              playerClockMs: playerSecsRef.current * 1000,
+            });
+            const pRec = recordWeaknessPuzzle(weaknessStoreRef.current, {
+              fenBefore: fenBeforeMove,
+              playerBlunderUci: playedUci,
+              bestSolutionPv: preBest.pv.length > 0 ? preBest.pv.join(' ') : preBest.uci,
+              motifTag,
+              phase: preAnalysis?.phase?.toLowerCase() ?? 'middlegame',
+              evalDropCp,
+            });
+            weaknessStoreRef.current = pRec.nextStore;
+            saveWeaknessPuzzleStore(pRec.nextStore);
+            setWeaknessStore(pRec.nextStore);
+          } catch {
+            // Keep game flow uninterrupted if puzzle capture fails
+          }
+        }
       }
       if (applied.promotion) {
         hadPromotionWinRef.current = true;
@@ -2322,13 +2459,35 @@ export default function App() {
         });
         if (dec) {
           pickedMove = dec.candidate;
+          const clkV46 = computeHumanThinkClockV46({
+            fen: currentFen,
+            ply: chessRef.current.history().length,
+            remainingMs: Math.max(0, botSecsRef.current * 1000),
+            incrementMs: 0,
+            legalMoveCount: posAnalysis.candidates.length,
+            inGambitBook: Boolean(dec.openingLineVi),
+            phase: (posAnalysis.phase?.toLowerCase() as 'opening' | 'middlegame' | 'endgame') || 'middlegame',
+            facet: facetControllerRef.current.snapshot().facet,
+            tilt: brainSoulRef.current.soul.tilt,
+            fatigue: brainSoulRef.current.soul.fatigue,
+            evalGapCp:
+              posAnalysis.candidates.length >= 2
+                ? Math.abs((posAnalysis.candidates[0].myEval - posAnalysis.candidates[1].myEval) * 100)
+                : 999,
+            isQuietPosition: !pickedMove.move.captured && !pickedMove.san.includes('+'),
+          });
           thinkDelayMs =
             bulletMissSurpriseMs !== null
-              ? Math.max(bulletMissSurpriseMs, Math.min(dec.thinkMs, 860))
-              : Math.max(180, Math.min(timeControlMinsRef.current <= 1 ? 720 : 1250, dec.thinkMs));
+              ? Math.max(bulletMissSurpriseMs, Math.min(clkV46.thinkTimeMs, 860))
+              : Math.max(180, Math.min(timeControlMinsRef.current <= 1 ? 720 : 1250, clkV46.thinkTimeMs));
           mouseUrgency = timeControlMinsRef.current <= 1 ? Math.max(1.52, dec.mouseUrgency) : dec.mouseUrgency;
-          isFastReflex = dec.isFastReflex;
-          pacingTag = bulletMissSurpriseMs !== null ? 'Bullet 1p · Lệch chuỗi, tính lại' : dec.pacingTagVi;
+          isFastReflex = dec.isFastReflex || clkV46.mode === 'SNAP_MOVE';
+          pacingTag =
+            bulletMissSurpriseMs !== null
+              ? 'Bullet 1p · Lệch chuỗi, tính lại'
+              : clkV46.timeScramble
+                ? `Time-Scramble (-${Math.round(clkV46.accuracyPenaltyPct)}% acc)`
+                : dec.pacingTagVi;
           if (dec.openingLineVi) {
             setActiveOpeningLine(dec.openingLineVi);
           }
@@ -2774,8 +2933,29 @@ export default function App() {
       }
 
       const bsNow = brainSoulRef.current;
-      const shiroLang = normalizeShiroChatLang(chatLangRef.current);
+      const baseLang = normalizeShiroChatLang(chatLangRef.current);
+      // Match Vietnamese automatically when the user clearly writes in Vietnamese so Shiro answers naturally
+      const looksVietnamese =
+        /[àáảãạâầấẩẫậăằắẳẵặèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]/i.test(msg) ||
+        /\b(chao|xin chao|ten gi|la ai|khoe khong|di gi|di dau|nuoc nao|nen di|goi y|ai thang|the co|danh gia|sao di|tai sao|giai thich|cam on|tam biet|em oi|anh oi|co gi|ko)\b/i.test(
+          msg
+        );
+      const shiroLang = looksVietnamese ? 'vi' : baseLang;
       const curFacetSnap = facetControllerRef.current.snapshot();
+      const curFenForChat = chessRef.current.fen();
+      const topCandForChat = analysis?.candidates?.[0] ?? null;
+      const factChat = topCandForChat ? extractCaissaLiteFact(curFenForChat, topCandForChat.move, shiroLang) : null;
+      const historyVerbose = chessRef.current.history({ verbose: true });
+      const botColorForChat: Color = playerColorRef.current === 'w' ? 'b' : 'w';
+      const lastBotMoveObj = [...historyVerbose].reverse().find((m) => m.color === botColorForChat);
+      const hangingSummary = (analysis?.hangingSquares || [])
+        .slice(0, 3)
+        .map((h) => h.square)
+        .join(', ');
+      const evalStr = analysis ? `${analysis.evalWhite >= 0 ? '+' : ''}${analysis.evalWhite.toFixed(2)}` : undefined;
+      const ifLineStr =
+        activePlanRef.current && factChat?.line ? translateIfLineEn(factChat.line, activePlanRef.current) : undefined;
+
       const offlineFallback = sanitizeFacetText(
         buildOfflineShiroReply({
           userMessage: msg,
@@ -2784,9 +2964,54 @@ export default function App() {
           fatigue: bsNow.soul.fatigue,
           facet: curFacetSnap.facet,
           chatLanguage: shiroLang,
+          evalText: evalStr,
+          evalWhite: analysis?.evalWhite,
+          playerColor: playerColorRef.current,
+          topMoveSan: topCandForChat?.san,
+          hangingSummary: hangingSummary || undefined,
+          moveNumber: moveNum,
+          lastBotMoveSan: lastBotMoveObj?.san,
+          boardFact: factChat?.line,
+          gambitName: activeOpeningLine || undefined,
+          ifLine: ifLineStr,
         }),
         curFacetSnap.facet
       );
+
+      const chatMood: ShiroCoachReaction['avatarMood'] =
+        curFacetSnap.facet === 'YANDERE_BERSERK'
+          ? 'yandere'
+          : curFacetSnap.facet === 'SLEEPY_DEREDERE'
+            ? 'sleepy'
+            : curFacetSnap.facet === 'COLD_PRODIGY'
+              ? 'focused'
+              : 'playful';
+
+      // Bake subtle Katana ZERO kinetic tags ([wave]/[shake]/[glitch]/[pause]) into UI display replies
+      const katanaEventKind: 'blunder' | 'check' | 'sweet_trap' | 'quiet' =
+        curFacetSnap.facet === 'YANDERE_BERSERK'
+          ? 'blunder'
+          : /bẫy|trap|gambit/i.test(offlineFallback)
+            ? 'sweet_trap'
+            : 'quiet';
+      const styledOfflineFallback = decorateOfflineDialogue(offlineFallback, curFacetSnap.facet, katanaEventKind);
+
+      const publishChatBubble = (text: string) => {
+        setCoachReaction((prev) => ({
+          trigger: null,
+          avatarMood: chatMood,
+          badgeSym: prev?.badgeSym ?? '',
+          badgeLabel: prev?.badgeLabel ?? '',
+          badgeColor: prev?.badgeColor ?? '#F472B6',
+          bubbleText: text,
+          promptTag: 'chat_reply',
+          shouldCallLlm: false,
+          throttled: false,
+          isHighImpact: true,
+          moveNumber: moveNum,
+          timestampMs: Date.now(),
+        }));
+      };
 
       const check = shouldInvokeShiroLlm({
         aiChatEnabled: aiChatEnabledRef.current,
@@ -2804,11 +3029,12 @@ export default function App() {
             id: `shiro-off-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             sender: 'bot',
             senderLabel: 'Kurogane Shiro',
-            text: offlineFallback,
+            text: styledOfflineFallback,
             moveNum,
             severity: 'smirk',
           },
         ]);
+        publishChatBubble(styledOfflineFallback);
         appendOverlayLog(`[AI-CHAT] Offline reply (${check.reason}): "${offlineFallback}"`);
         return;
       }
@@ -2825,11 +3051,7 @@ export default function App() {
           role: m.sender === 'user' ? 'user' : 'assistant',
           content: m.text.slice(0, 180),
         }));
-      const curFenForChat = chessRef.current.fen();
-      const botColorForChat = playerColorRef.current === 'w' ? 'b' : 'w';
       const kzChat = extractKingZoneChunk(curFenForChat, botColorForChat);
-      const topCandForChat = analysis?.candidates?.[0];
-      const factChat = topCandForChat ? extractCaissaLiteFact(curFenForChat, topCandForChat.move, shiroLang) : null;
       const nReadoutChat = neuralCoreRef.current.getReadout();
       const curRelForChat = getOrCreateRelationship(relationalStoreRef.current);
       const bondLineChat = formatGambitLoreBlock(curRelForChat, activeOpeningLine || '', null);
@@ -2839,13 +3061,13 @@ export default function App() {
           tilt: bsNow.soul.tilt,
           confidence: bsNow.soul.confidence,
           fatigue: bsNow.soul.fatigue,
-          evalText: analysis ? `${analysis.evalWhite >= 0 ? '+' : ''}${analysis.evalWhite.toFixed(2)}` : undefined,
+          evalText: evalStr,
           kingZoneSummary: shiroLang === 'en' ? kzChat?.summaryEn : kzChat?.summaryVi,
           boardFact: factChat?.line,
           neuralTagVi: nReadoutChat.neuralTagVi || undefined,
           neuralTagEn: nReadoutChat.neuralTagEn || undefined,
           facet: curFacetSnap.facet,
-          ifLine: activePlanRef.current ? translateIfLineEn(factChat?.line || '', activePlanRef.current) : undefined,
+          ifLine: ifLineStr,
           bondMemoryLine: bondLineChat,
           llmProvider: llmProviderRef.current,
           arrowTag: latestArrowTagRef.current || undefined,
@@ -2863,13 +3085,14 @@ export default function App() {
       }).then((res) => {
         setStreamingThought(null);
         if (res.text) {
+          const styledText = decorateOfflineDialogue(res.text, curFacetSnap.facet, katanaEventKind);
           setChatMessages((prev) => [
             ...prev,
             {
               id: `shiro-chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               sender: 'bot',
               senderLabel: 'Kurogane Shiro',
-              text: res.text,
+              text: styledText,
               moveNum,
               severity: res.usedLlm ? 'smirk' : 'info',
               cognitive: factChat
@@ -2880,6 +3103,7 @@ export default function App() {
                 : undefined,
             },
           ]);
+          publishChatBubble(styledText);
           appendOverlayLog(
             res.usedLlm
               ? `[AI-CHAT] Cloud (${res.elapsedMs}ms): "${res.text}"`
@@ -2890,6 +3114,14 @@ export default function App() {
     },
     [activeOpeningLine, analysis, appendOverlayLog]
   );
+
+  const handleToggleSfxBlip = useCallback(() => {
+    setSfxBlip((v) => !v);
+  }, []);
+
+  const handleShiroTypingChange = useCallback((isTyping: boolean) => {
+    isShiroTypingRef.current = isTyping;
+  }, []);
 
   // Derived UI data
   const turn = useMemo(() => new Chess(fen).turn(), [fen]);
@@ -2905,21 +3137,28 @@ export default function App() {
       .map((h) => h.square);
   }, [analysis]);
 
+  const arrowsClockActive = shouldAutoSketchArrows(sketchArrowsEnabled, botSecs, arrowsWereActiveRef.current);
+  arrowsWereActiveRef.current = arrowsClockActive;
+
   const intentSketch = useMemo(() => {
-    const active = shouldAutoSketchArrows(sketchArrowsEnabled, botSecs, arrowsWereActiveRef.current);
-    arrowsWereActiveRef.current = active;
-    if (!active || gameState !== 'playing' || isBotThinking) {
+    if (!arrowsClockActive || gameState !== 'playing' || isBotThinking) {
       return { arrows: [] as BoardArrow[], circles: [] as BoardCircle[], tag: '' };
     }
     const shiroColor: Color = playerColor === 'w' ? 'b' : 'w';
     const planUci = (activePlanRef.current?.steps || []).filter((s) => s.side === 'bot').map((s) => s.uci);
+    const fallbackMovesUci =
+      turn === shiroColor && analysis?.candidates?.length
+        ? analysis.candidates.slice(0, 2).map((c) => `${c.move.from}${c.move.to}`)
+        : [];
     const res = buildIntentArrowsFromPosition({
       fen,
       shiroColor,
       facet: facetState.facet,
       planMovesUci: planUci,
+      fallbackMovesUci,
       hangingSquares,
       allowDecoy: true,
+      alwaysShowIntent: true,
     });
     return {
       arrows: res.arrows.map((a) => ({
@@ -2934,7 +3173,7 @@ export default function App() {
       })),
       tag: res.tag,
     };
-  }, [botSecs, facetState.facet, fen, gameState, hangingSquares, isBotThinking, playerColor, sketchArrowsEnabled]);
+  }, [analysis, arrowsClockActive, facetState.facet, fen, gameState, hangingSquares, isBotThinking, playerColor, turn]);
 
   useEffect(() => {
     latestArrowTagRef.current = intentSketch.tag;
@@ -2944,25 +3183,41 @@ export default function App() {
       return;
     }
     const first = intentSketch.arrows[0];
-    const sig = `${fen}:${first.from}->${first.to}`;
+    const sig = `${activeTab}:${fen}:${first.from}->${first.to}`;
     if (sig === lastArrowSigRef.current) return;
     lastArrowSigRef.current = sig;
-    const pts = buildArrowLineWaypoints(first.from, first.to, orientation, 10);
+    const pts = buildArrowLineWaypoints(first.from, first.to, orientation, 14);
     let idx = 0;
     const timer = window.setInterval(() => {
       if (idx >= pts.length) {
         window.clearInterval(timer);
-        setVirtualArrowCursor(null);
+        window.setTimeout(() => setVirtualArrowCursor(null), 180);
         return;
       }
       setVirtualArrowCursor(pts[idx]);
       idx += 1;
-    }, 34);
+    }, 38);
     return () => {
       window.clearInterval(timer);
       setVirtualArrowCursor(null);
     };
-  }, [fen, intentSketch, orientation]);
+  }, [activeTab, fen, intentSketch, orientation]);
+
+  const virtualArrowCursorNode = virtualArrowCursor ? (
+    <div
+      aria-hidden="true"
+      data-testid="shiro-rightclick-cursor"
+      className="pointer-events-none absolute z-30 -ml-3 -mt-3 transition-all duration-75"
+      style={{
+        left: `${(virtualArrowCursor.x / 800) * 100}%`,
+        top: `${(virtualArrowCursor.y / 800) * 100}%`,
+      }}
+    >
+      <div className="relative w-6 h-6 rounded-full bg-[#F59E0B]/30 border-2 border-[#FDE68A] shadow-[0_0_16px_rgba(245,158,11,0.95)] flex items-center justify-center">
+        <div className="w-2 h-2 rounded-full bg-white" />
+      </div>
+    </div>
+  ) : null;
 
   // Idle & Off-Topic Banter (10.5s - 13.5s while player thinks on a live board)
   useEffect(() => {
@@ -3088,11 +3343,22 @@ export default function App() {
         }
       }
     }
+    if (activeGrudgePuzzle && grudgeHintVisible) {
+      const hintUci = (activeGrudgePuzzle.bestSolutionPv.split(/\s+/)[0] || '').toLowerCase();
+      if (hintUci.length >= 4) {
+        base.push({
+          from: hintUci.slice(0, 2) as Square,
+          to: hintUci.slice(2, 4) as Square,
+          color: 'rgba(192, 132, 252, 0.55)',
+          dashed: true,
+        });
+      }
+    }
     if (intentSketch.arrows.length > 0) {
       return [...base, ...intentSketch.arrows];
     }
     return base;
-  }, [analysis, intentSketch.arrows, isBotThinking, playerColor, queuedPremove, showHints, turn]);
+  }, [activeGrudgePuzzle, analysis, grudgeHintVisible, intentSketch.arrows, isBotThinking, playerColor, queuedPremove, showHints, turn]);
 
   // Game Over accuracy metrics
   const gameStats = useMemo(() => {
@@ -3277,16 +3543,14 @@ export default function App() {
                 streamingThought={streamingThought}
                 idleText={
                   normalizeShiroChatLang(chatLang) === 'en'
-                    ? 'Ready when you are—make a move and let us see what you cook~'
-                    : 'Sẵn sàng rồi nè—đi một nước đi để em xem anh tính gì nào~'
+                    ? '[wave]Ready when you are~[/wave] [pause] make a move and let us see what you cook!'
+                    : '[wave]Sẵn sàng rồi nè~[/wave] [pause] đi một nước đi để em xem anh tính gì nào!'
                 }
                 lang={normalizeShiroChatLang(chatLang)}
                 sfxBlip={sfxBlip}
-                onToggleSfxBlip={() => setSfxBlip((v) => !v)}
+                onToggleSfxBlip={handleToggleSfxBlip}
                 onInterrupt={handleShiroInterrupt}
-                onTypingChange={(t) => {
-                  isShiroTypingRef.current = t;
-                }}
+                onTypingChange={handleShiroTypingChange}
                 interruptSignal={interruptSignal}
               />
               <div className="flex items-center gap-1.5" data-testid="board-quick-reactions">
@@ -3339,12 +3603,41 @@ export default function App() {
               </div>
             </div>
 
+            {activeGrudgePuzzle && (
+              <div
+                data-testid="grudge-puzzle-banner"
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#2E1065]/90 border border-[#C084FC]/50 text-xs text-[#F3E8FF]"
+              >
+                <div className="min-w-0">
+                  <span className="font-bold">⚔ Phục thù nước lỗi:</span>{' '}
+                  <span className="text-[#E9D5FF]">{WEAKNESS_MOTIF_LABELS_V5_VI[activeGrudgePuzzle.motifTag]}</span>
+                  {grudgeStatusNote && <span className="ml-2 text-[#FDE68A]">{grudgeStatusNote}</span>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (grudgeHintTimerRef.current !== null) {
+                      window.clearTimeout(grudgeHintTimerRef.current);
+                      grudgeHintTimerRef.current = null;
+                    }
+                    setActiveGrudgePuzzle(null);
+                    setGrudgeHintVisible(false);
+                    setGrudgeStatusNote('');
+                    setFen(chessRef.current.fen());
+                  }}
+                  className="px-2 py-0.5 rounded-md bg-[#4C1D95] hover:bg-[#5B21B6] text-[11px] font-semibold cursor-pointer shrink-0"
+                >
+                  Thoát
+                </button>
+              </div>
+            )}
+
             {/* Unified Interactive Chessboard + Eval Bar */}
             <ChessBoardView
-              fen={fen}
-              orientation={orientation}
-              playerColor={playerColor}
-              isPlayerTurn={isPlayerTurn}
+              fen={activeGrudgePuzzle ? activeGrudgePuzzle.fenBefore : fen}
+              orientation={activeGrudgePuzzle ? (activeGrudgePuzzle.fenBefore.split(' ')[1] === 'b' ? 'b' : 'w') : orientation}
+              playerColor={activeGrudgePuzzle ? (activeGrudgePuzzle.fenBefore.split(' ')[1] === 'b' ? 'b' : 'w') : playerColor}
+              isPlayerTurn={activeGrudgePuzzle ? true : isPlayerTurn}
               isThinking={isBotThinking}
               lastMove={lastMove}
               lastMoveBadge={lastMoveBadge}
@@ -3354,18 +3647,7 @@ export default function App() {
               circles={intentSketch.circles}
               hangingSquares={hangingSquares}
               onPlayerMove={handlePlayerMove}
-              overlayChildren={
-                virtualArrowCursor ? (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute z-30 w-4 h-4 -ml-2 -mt-2 rounded-full bg-[#F59E0B] border-2 border-white shadow-[0_0_12px_rgba(245,158,11,0.9)] transition-all duration-75"
-                    style={{
-                      left: `${(virtualArrowCursor.x / 800) * 100}%`,
-                      top: `${(virtualArrowCursor.y / 800) * 100}%`,
-                    }}
-                  />
-                ) : null
-              }
+              overlayChildren={virtualArrowCursorNode}
             />
 
             {/* Bottom Player Strip (Human User) */}
@@ -3459,10 +3741,10 @@ export default function App() {
                 }}
                 className="h-8 px-2 rounded-lg bg-[#090C12] border border-[#EDEAE4]/12 font-mono-num text-[#99F6E4] font-semibold cursor-pointer"
               >
-                <option value={1}>1p Bullet</option>
+                <option value={10}>10p Rapid (Chính)</option>
                 <option value={3}>3p Blitz</option>
+                <option value={1}>1p Bullet</option>
                 <option value={5}>5p Blitz</option>
-                <option value={10}>10p Rapid</option>
               </select>
 
               <select
@@ -3558,6 +3840,8 @@ export default function App() {
           evalWhite={evalWhite}
           mate={mate}
           arrows={boardArrows}
+          circles={intentSketch.circles}
+          arrowCursorOverlay={virtualArrowCursorNode}
           hangingSquares={hangingSquares}
           analysis={analysis}
           persona={persona}
@@ -3635,6 +3919,16 @@ export default function App() {
           onAppendLog={appendOverlayLog}
           bulletTelemetry={bulletTelemetry}
           safetyAlert={safetyAlert}
+          coachReaction={coachReaction}
+          facet={facetState.facet}
+          streamingThought={streamingThought}
+          sfxBlip={sfxBlip}
+          onToggleSfxBlip={handleToggleSfxBlip}
+          onInterruptShiro={handleShiroInterrupt}
+          onShiroTypingChange={handleShiroTypingChange}
+          interruptSignal={interruptSignal}
+          onSendShiroChat={handleSendShiroChat}
+          onPlayerReaction={handlePlayerReaction}
         />
       )}
 
@@ -3754,6 +4048,24 @@ export default function App() {
         humiliationScore={crueltyMeter}
         pgn={chessRef.current.pgn() || fen}
         miniReview={postGameMiniReview}
+        dueGrudgeCount={listDueWeaknessPuzzles(weaknessStore).length}
+        onStartGrudgePuzzle={() => {
+          const due = listDueWeaknessPuzzles(weaknessStoreRef.current, Math.trunc(Date.now() / 1000), 1);
+          if (due.length === 0) return;
+          const p = due[0];
+          setActiveGrudgePuzzle(p);
+          setGrudgeHintVisible(false);
+          setGrudgeStatusNote('Tìm nước đúng nhất (Gợi ý mũi tên sau 10s)');
+          setFen(p.fenBefore);
+          setGameState('playing');
+          setActiveTab('board');
+          if (grudgeHintTimerRef.current !== null) {
+            window.clearTimeout(grudgeHintTimerRef.current);
+          }
+          grudgeHintTimerRef.current = window.setTimeout(() => {
+            setGrudgeHintVisible(true);
+          }, 10000);
+        }}
         onPlayAgain={() => startNewGame()}
         onReturnTitle={() => {
           setGameState('playing');

@@ -6,6 +6,7 @@ import { BulletTelemetrySnapshot } from '../../engine/bulletPredictor';
 import { ShiroCognitiveMeta } from '../../engine/shiroTalkEngine';
 import { FacetState } from '../../engine/shiroFacetsPlan';
 import { PlayerReactionAction } from '../../engine/brainSoulArm';
+import { getKatanaThemeVars, KatanaRichText } from './ShiroCoachBubble';
 import { Flame, MessageSquareWarning, ShieldCheck, Activity, Sparkles, Clock, Zap, Cloud, Globe, Send } from 'lucide-react';
 
 export interface ChatEntry {
@@ -412,17 +413,18 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                   <span className="font-mono-num">Nước {msg.moveNum}</span>
                 </div>
                 <div
-                  className={`rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border ${
+                  style={msg.sender === 'bot' ? getKatanaThemeVars(facetState?.facet || 'TRICKSTER') : undefined}
+                  className={
                     msg.sender === 'user'
-                      ? 'bg-[#2A1727] border-[#F472B6]/45 text-[#FCE7F3] max-w-[88%]'
+                      ? 'rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border bg-[#2A1727] border-[#F472B6]/45 text-[#FCE7F3] max-w-[88%]'
                       : msg.sender === 'system'
-                        ? 'bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5] text-xs'
-                        : msg.severity === 'brutal'
-                          ? 'bg-[#221216] border-[#DC2626]/45 text-[#FEF2F2]'
-                          : 'bg-[#191E2A] border-[#EDEAE4]/10 text-[#EDEAE4]'
-                  }`}
+                        ? 'rounded-xl px-3.5 py-2.5 leading-relaxed border bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5] text-xs'
+                        : 'katana-bubble pl-4 pr-3.5 py-2.5 text-sm leading-relaxed text-[#F8F5EF]'
+                  }
                 >
-                  <div>{msg.text}</div>
+                  <div className={msg.sender === 'bot' ? 'relative z-[2]' : undefined}>
+                    {msg.sender === 'bot' ? <KatanaRichText text={msg.text} /> : msg.text}
+                  </div>
                   {msg.cognitive &&
                     (msg.cognitive.sweetTrapBadge ||
                       msg.cognitive.memoryBadge ||
@@ -431,7 +433,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                       msg.cognitive.tempoLabelVi ||
                       msg.cognitive.boardFactLine) && (
                       <div
-                        className="mt-1.5 pt-1.5 border-t border-[#EDEAE4]/10 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-num"
+                        className="relative z-[2] mt-1.5 pt-1.5 border-t border-[#EDEAE4]/10 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono-num"
                         data-testid="shiro-cognitive-chips"
                       >
                         {msg.cognitive.sweetTrapBadge && (

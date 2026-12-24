@@ -1819,4 +1819,321 @@ def pick_idle_chatter_line(
     return random.choice(fresh or pool)
 
 
+# ==============================================================================
+# v4.6 / v5: WEAKNESS & GRUDGE PUZZLES (SQLite user_version = 5, LRU 120)
+# ==============================================================================
+
+WEAKNESS_MOTIFS: tuple[str, ...] = (
+    "HUNG_PIECE",
+    "MISSED_FORK_OR_PIN",
+    "BACK_RANK_WEAKNESS",
+    "GREEDY_PAWN_GRAB",
+    "KING_SAFETY_COLLAPSE",
+    "TIME_SCRAMBLE_BLUNDER",
+)
+WEAKNESS_PUZZLES_MAX_LRU = 120
+EBBINGHAUS_STAGES_DAYS: tuple[int, ...] = (1, 3, 7, 14)
+
+GRUDGE_ROAST_LINES_VI: dict[str, list[str]] = {
+    "HUNG_PIECE": [
+        "[shake]Lại treo quân nữa rồi!![/shake] Lần trước sập hố cũng y chang kiểu này luôn~",
+        "[glitch]Ôi trời ơi...[/glitch] quân để không cho em ăn miễn phí thế à? [wave]Học lại đi nha ♡[/wave]",
+    ],
+    "MISSED_FORK_OR_PIN": [
+        "[shake]Dính bắt đôi/ghim tập hai rồi![/shake] Mắt anh để đi đâu thế hả~",
+        "[glitch]Cú ghim này quen lắm đúng không?[/glitch] Sai lại đúng bài cũ rồi nhé ☆",
+    ],
+    "BACK_RANK_WEAKNESS": [
+        "[shake]Hàng ngang cuối vẫn hở toang!![/shake] Em chiếu hết anh mấy lần vì lỗi này rồi đó!",
+        "[wave]Thoát hiểm bằng cách mở cửa sổ cho Vua đi anh ơi~[/wave] [glitch]Chưa rút kinh nghiệm gì hết![/glitch]",
+    ],
+    "GREEDY_PAWN_GRAB": [
+        "[shake]Tham ăn tốt nữa rồi!![/shake] Mồi độc của em mà cứ đớp hoài à~",
+        "[glitch]Miếng phô mai miễn phí[/glitch] luôn nằm trong bẫy chuột nha anh ♡",
+    ],
+    "KING_SAFETY_COLLAPSE": [
+        "[shake]Vua còn đứng giữa bàn cờ kìa![/shake] Nhập thành giùm em đi trước khi bị xé toạc~",
+        "[glitch]Thành Vua nát bét lại rồi![/glitch] Đừng phá khiên Tốt nữa nhé.",
+    ],
+    "TIME_SCRAMBLE_BLUNDER": [
+        "[shake]Cạn giờ lại run tay rồi!![/shake] Dưới 15 giây mà anh bấm vội thế này thì thua em chắc~",
+        "[glitch]Áp lực đồng hồ nuốt chửng rồi kìa![/glitch] Bình tĩnh nhìn kỹ nước này đi!",
+    ],
+}
+
+GRUDGE_ROAST_LINES_EN: dict[str, list[str]] = {
+    "HUNG_PIECE": [
+        "[shake]Hanging another piece?![/shake] Exact same mistake as last time~",
+        "[glitch]Free juicer alert![/glitch] Did you seriously forget this tactic? [wave]Try again ♡[/wave]",
+    ],
+    "MISSED_FORK_OR_PIN": [
+        "[shake]Walked straight into the fork/pin again![/shake] My eyes are wide open~",
+        "[glitch]Déjà vu![/glitch] Same tactical blindspot as before ☆",
+    ],
+    "BACK_RANK_WEAKNESS": [
+        "[shake]Back rank wide open again!![/shake] Give your king some air!",
+        "[wave]Remember luft?[/wave] [glitch]That back rank just cost you twice.[/glitch]",
+    ],
+    "GREEDY_PAWN_GRAB": [
+        "[shake]Still grabbing poisoned pawns?![/shake] Classic greed trap~",
+        "[glitch]Free cheese[/glitch] is only in mousetraps, senpai ♡",
+    ],
+    "KING_SAFETY_COLLAPSE": [
+        "[shake]King stuck in the center again![/shake] Castle before it blows up~",
+        "[glitch]Shield shredded![/glitch] Don't repeat that blunder.",
+    ],
+    "TIME_SCRAMBLE_BLUNDER": [
+        "[shake]Flag panic hit hard![/shake] Under 15 seconds and still misclicking~",
+        "[glitch]Clock pressure ate that move![/glitch] Look sharper this time!",
+    ],
+}
+
+
+def pick_grudge_roast_line(motif_tag: str, lang: str = "vi", rng: Optional[random.Random] = None) -> str:
+    m_key = str(motif_tag or "HUNG_PIECE").strip().upper()
+    if m_key not in WEAKNESS_MOTIFS:
+        m_key = "HUNG_PIECE"
+    bank = GRUDGE_ROAST_LINES_VI if str(lang or "vi").lower() == "vi" else GRUDGE_ROAST_LINES_EN
+    pool = bank.get(m_key, bank["HUNG_PIECE"])
+    r = rng if rng is not None else random
+    return pool[int(r.random() * len(pool)) % len(pool)]
+
+
+def compute_ebbinghaus_next_due(current_stage: int, solved: bool, now_ts: int) -> tuple[int, int]:
+    """
+    Returns (next_stage, next_due_ts):
+    - solved: increments stage (0->1: +1d, 1->2: +3d, 2->3: +7d, 3->4: +14d, cap 4)
+    - failed: resets stage = 0 (due immediately / +0s)
+    """
+    if not solved:
+        return 0, int(now_ts)
+    stage_idx = max(0, min(len(EBBINGHAUS_STAGES_DAYS) - 1, int(current_stage)))
+    next_stage = min(len(EBBINGHAUS_STAGES_DAYS), int(current_stage) + 1)
+    delay_sec = EBBINGHAUS_STAGES_DAYS[stage_idx] * 86400
+    return next_stage, int(now_ts) + delay_sec
+
+
+def ensure_relational_schema_v5(cursor: sqlite3.Cursor) -> None:
+    """Safe idempotent migration v0..v4 -> v5 without losing existing data."""
+    ensure_relational_schema_v4(cursor)
+    _sqlite_ensure_col(cursor, "player_relationships", "weakness_profile_json", "TEXT DEFAULT '{}'")
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS weakness_puzzles ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "player_id TEXT DEFAULT 'local_player', "
+        "fen_before TEXT NOT NULL, "
+        "player_blunder_uci TEXT NOT NULL, "
+        "best_solution_pv TEXT DEFAULT '', "
+        "motif_tag TEXT NOT NULL, "
+        "phase TEXT DEFAULT 'middlegame', "
+        "eval_drop_cp INTEGER DEFAULT 0, "
+        "ebbinghaus_stage INTEGER DEFAULT 0, "
+        "next_due_ts INTEGER DEFAULT 0, "
+        "solved_count INTEGER DEFAULT 0, "
+        "fail_count INTEGER DEFAULT 0, "
+        "created_ts INTEGER DEFAULT 0)"
+    )
+
+
+def _normalize_weakness_profile(raw: Any) -> dict[str, int]:
+    out = {m: 0 for m in WEAKNESS_MOTIFS}
+    if isinstance(raw, dict):
+        for m in WEAKNESS_MOTIFS:
+            try:
+                out[m] = max(0, int(raw.get(m, 0) or 0))
+            except Exception:
+                out[m] = 0
+    return out
+
+
+def db_get_weakness_profile(conn: sqlite3.Connection, player_id: str = DEFAULT_OPPONENT_ID) -> dict[str, int]:
+    ensure_relational_schema_v5(conn.cursor())
+    opp = normalize_opponent_id(player_id)
+    row = conn.execute(
+        "SELECT weakness_profile_json FROM player_relationships WHERE opponent_id=?",
+        (opp,),
+    ).fetchone()
+    if not row or not row[0]:
+        return {m: 0 for m in WEAKNESS_MOTIFS}
+    try:
+        parsed = json.loads(row[0])
+    except Exception:
+        parsed = {}
+    return _normalize_weakness_profile(parsed)
+
+
+def db_record_weakness_puzzle(
+    conn: sqlite3.Connection,
+    *,
+    player_id: str = DEFAULT_OPPONENT_ID,
+    fen_before: str,
+    player_blunder_uci: str,
+    best_solution_pv: str,
+    motif_tag: str,
+    phase: str = "middlegame",
+    eval_drop_cp: int = 180,
+    now_ts: Optional[int] = None,
+    max_lru: int = WEAKNESS_PUZZLES_MAX_LRU,
+) -> dict[str, Any]:
+    ensure_relational_schema_v5(conn.cursor())
+    opp = normalize_opponent_id(player_id)
+    m_key = str(motif_tag or "HUNG_PIECE").strip().upper()
+    if m_key not in WEAKNESS_MOTIFS:
+        m_key = "HUNG_PIECE"
+    ts = int(time.time() if now_ts is None else now_ts)
+    fen_clean = str(fen_before or "").strip()
+    blunder_clean = str(player_blunder_uci or "").strip().lower()
+    pv_clean = str(best_solution_pv or "").strip()
+    phase_clean = str(phase or "middlegame").strip().lower()
+    drop_i = max(0, int(round(eval_drop_cp)))
+
+    # Ensure player_relationships row exists and bump motif frequency
+    cur_rel = conn.execute(
+        "SELECT weakness_profile_json FROM player_relationships WHERE opponent_id=?",
+        (opp,),
+    ).fetchone()
+    if not cur_rel:
+        prof = {m: 0 for m in WEAKNESS_MOTIFS}
+        prof[m_key] = 1
+        conn.execute(
+            "INSERT INTO player_relationships (opponent_id, weakness_profile_json, updated_ts) VALUES (?,?,?)",
+            (opp, json.dumps(prof, ensure_ascii=False), float(ts)),
+        )
+    else:
+        try:
+            prof = _normalize_weakness_profile(json.loads(cur_rel[0] or "{}"))
+        except Exception:
+            prof = {m: 0 for m in WEAKNESS_MOTIFS}
+        prof[m_key] = prof.get(m_key, 0) + 1
+        conn.execute(
+            "UPDATE player_relationships SET weakness_profile_json=?, updated_ts=? WHERE opponent_id=?",
+            (json.dumps(prof, ensure_ascii=False), float(ts), opp),
+        )
+
+    cur = conn.execute(
+        "INSERT INTO weakness_puzzles "
+        "(player_id, fen_before, player_blunder_uci, best_solution_pv, motif_tag, phase, "
+        "eval_drop_cp, ebbinghaus_stage, next_due_ts, solved_count, fail_count, created_ts) "
+        "VALUES (?,?,?,?,?,?,?,0,?,0,0,?)",
+        (opp, fen_clean, blunder_clean, pv_clean, m_key, phase_clean, drop_i, ts, ts),
+    )
+    new_id = int(cur.lastrowid or 0)
+
+    cap = max(1, int(max_lru or WEAKNESS_PUZZLES_MAX_LRU))
+    conn.execute(
+        "DELETE FROM weakness_puzzles WHERE id NOT IN ("
+        "SELECT id FROM weakness_puzzles ORDER BY eval_drop_cp DESC, created_ts DESC, id DESC LIMIT ?)",
+        (cap,),
+    )
+    conn.commit()
+    return {
+        "id": new_id,
+        "player_id": opp,
+        "fen_before": fen_clean,
+        "player_blunder_uci": blunder_clean,
+        "best_solution_pv": pv_clean,
+        "motif_tag": m_key,
+        "phase": phase_clean,
+        "eval_drop_cp": drop_i,
+        "ebbinghaus_stage": 0,
+        "next_due_ts": ts,
+        "solved_count": 0,
+        "fail_count": 0,
+        "created_ts": ts,
+    }
+
+
+def db_list_due_weakness_puzzles(
+    conn: sqlite3.Connection,
+    player_id: str = DEFAULT_OPPONENT_ID,
+    *,
+    now_ts: Optional[int] = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    ensure_relational_schema_v5(conn.cursor())
+    opp = normalize_opponent_id(player_id)
+    ts = int(time.time() if now_ts is None else now_ts)
+    rows = conn.execute(
+        "SELECT id, player_id, fen_before, player_blunder_uci, best_solution_pv, motif_tag, phase, "
+        "eval_drop_cp, ebbinghaus_stage, next_due_ts, solved_count, fail_count, created_ts "
+        "FROM weakness_puzzles WHERE player_id=? AND next_due_ts <= ? "
+        "ORDER BY next_due_ts ASC, eval_drop_cp DESC, id DESC LIMIT ?",
+        (opp, ts, max(1, int(limit))),
+    ).fetchall()
+    return [
+        {
+            "id": int(r[0]),
+            "player_id": str(r[1]),
+            "fen_before": str(r[2]),
+            "player_blunder_uci": str(r[3]),
+            "best_solution_pv": str(r[4]),
+            "motif_tag": str(r[5]),
+            "phase": str(r[6]),
+            "eval_drop_cp": int(r[7] or 0),
+            "ebbinghaus_stage": int(r[8] or 0),
+            "next_due_ts": int(r[9] or 0),
+            "solved_count": int(r[10] or 0),
+            "fail_count": int(r[11] or 0),
+            "created_ts": int(r[12] or 0),
+        }
+        for r in rows
+    ]
+
+
+def db_grade_weakness_puzzle(
+    conn: sqlite3.Connection,
+    puzzle_id: int,
+    solved: bool,
+    *,
+    now_ts: Optional[int] = None,
+    lang: str = "vi",
+) -> Optional[dict[str, Any]]:
+    ensure_relational_schema_v5(conn.cursor())
+    ts = int(time.time() if now_ts is None else now_ts)
+    row = conn.execute(
+        "SELECT id, player_id, fen_before, player_blunder_uci, best_solution_pv, motif_tag, phase, "
+        "eval_drop_cp, ebbinghaus_stage, next_due_ts, solved_count, fail_count, created_ts "
+        "FROM weakness_puzzles WHERE id=?",
+        (int(puzzle_id),),
+    ).fetchone()
+    if not row:
+        return None
+    opp = str(row[1] or DEFAULT_OPPONENT_ID)
+    motif_tag = str(row[5] or "HUNG_PIECE")
+    cur_stage = int(row[8] or 0)
+    solved_cnt = int(row[10] or 0)
+    fail_cnt = int(row[11] or 0)
+
+    next_stage, next_due = compute_ebbinghaus_next_due(cur_stage, bool(solved), ts)
+    if solved:
+        solved_cnt += 1
+        rel = db_get_relationship(conn, opp)
+        rel["respect"] = clamp_respect(rel["respect"] + 3.0)
+        rel["affinity"] = clamp_affinity(rel["affinity"] + 2.0)
+        rel["updated_ts"] = float(ts)
+        _db_upsert_relationship(conn, rel)
+        roast = ""
+    else:
+        fail_cnt += 1
+        roast = pick_grudge_roast_line(motif_tag, lang=lang)
+
+    conn.execute(
+        "UPDATE weakness_puzzles SET ebbinghaus_stage=?, next_due_ts=?, solved_count=?, fail_count=? WHERE id=?",
+        (next_stage, next_due, solved_cnt, fail_cnt, int(puzzle_id)),
+    )
+    conn.commit()
+    return {
+        "id": int(row[0]),
+        "player_id": opp,
+        "motif_tag": motif_tag,
+        "ebbinghaus_stage": next_stage,
+        "next_due_ts": next_due,
+        "solved_count": solved_cnt,
+        "fail_count": fail_cnt,
+        "solved": bool(solved),
+        "roast": roast,
+    }
+
+
+
 

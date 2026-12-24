@@ -533,3 +533,100 @@ test('Nemotron 3.5 multi-model failover circuit breaker cools down 3m and reopen
   assert.equal(cb.getActiveModel(DEFAULT_NIM_MODELS, t0 + 180_001), DEFAULT_NIM_MODELS[0]);
   assert.equal(cb.isOpen(DEFAULT_NIM_MODELS[0], t0 + 180_001), false);
 });
+
+test('buildOfflineShiroReply handles natural conversational Q&A in VI and EN using live board context', () => {
+  // Vietnamese greetings, identity, move hint, eval, explain move, threats, thanks
+  assert.match(
+    buildOfflineShiroReply({ userMessage: 'chào em', tilt: 1, confidence: 5, fatigue: 1, chatLanguage: 'vi', moveNumber: 3, rng: () => 0.1 }),
+    /Chào|Shiro/i
+  );
+  assert.match(
+    buildOfflineShiroReply({ userMessage: 'em tên gì vậy?', tilt: 1, confidence: 5, fatigue: 1, chatLanguage: 'vi' }),
+    /Kurogane Shiro/i
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'nên đi nước nào bây giờ?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'vi',
+      topMoveSan: 'Nf3',
+      evalText: '+0.65',
+    }),
+    /Nf3/
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'ai đang thắng?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'vi',
+      evalWhite: 2.1,
+      playerColor: 'w',
+      evalText: '+2.10',
+      moveNumber: 12,
+    }),
+    /anh đang dẫn|\+2\.10/i
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'sao em đi nước đó?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'vi',
+      lastBotMoveSan: 'Bc5',
+      boardFact: 'Tượng→c5',
+    }),
+    /Bc5/
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'có quân nào treo không?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'vi',
+      hangingSummary: 'd5, f7',
+    }),
+    /d5, f7/
+  );
+  assert.match(
+    buildOfflineShiroReply({ userMessage: 'cảm ơn em nhé', tilt: 1, confidence: 5, fatigue: 1, chatLanguage: 'vi' }),
+    /Không có gì/i
+  );
+
+  // English Q&A stays strictly English
+  assert.match(
+    buildOfflineShiroReply({ userMessage: 'who are you?', tilt: 1, confidence: 5, fatigue: 1, chatLanguage: 'en' }),
+    /Kurogane Shiro/i
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'what should I play?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'en',
+      topMoveSan: 'e4',
+      evalText: '+0.40',
+    }),
+    /e4/
+  );
+  assert.match(
+    buildOfflineShiroReply({
+      userMessage: 'who is winning?',
+      tilt: 1,
+      confidence: 5,
+      fatigue: 1,
+      chatLanguage: 'en',
+      evalWhite: -1.8,
+      playerColor: 'w',
+      evalText: '-1.80',
+    }),
+    /my favor|-1\.80/i
+  );
+});
+

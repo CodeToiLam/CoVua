@@ -77,3 +77,30 @@ test('pickIdleChatterLine avoids repeating recent lines and supports arrow bante
   const viLine = pickIdleChatterLine('SLEEPY_DEREDERE', 'vi', [], { rng: () => 0.0 });
   assert.ok(viLine.length > 5);
 });
+
+test('buildIntentArrowsFromPosition draws intent arrows on player turn even with empty planMovesUci', () => {
+  const whiteToMoveFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const res = buildIntentArrowsFromPosition({
+    fen: whiteToMoveFen,
+    shiroColor: 'b',
+    facet: 'TRICKSTER',
+    planMovesUci: [],
+    alwaysShowIntent: true,
+    allowDecoy: true,
+    rng: () => 0.2,
+  });
+  assert.ok(res.arrows.length >= 1, 'Shiro should draw at least one intent arrow on player turn');
+  assert.ok(res.circles.length >= 1, 'Shiro should draw at least one target circle');
+  assert.match(res.tag, /^\[ARROW_DRAWN: [a-h][1-8]->[a-h][1-8]\]$/);
+
+  const yandereEmpty = buildIntentArrowsFromPosition({
+    fen: whiteToMoveFen,
+    shiroColor: 'b',
+    facet: 'YANDERE_BERSERK',
+    planMovesUci: [],
+    alwaysShowIntent: true,
+  });
+  assert.ok(yandereEmpty.arrows.length >= 1);
+  assert.equal(yandereEmpty.arrows[0].color, ARROW_COLOR_YANDERE);
+});
+

@@ -570,7 +570,7 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
             try:
                 self.assertTrue(os.path.exists(f"{db_path}.bak"))
                 cur_ver = mem.conn.execute("PRAGMA user_version;").fetchone()[0]
-                self.assertEqual(cur_ver, 4)
+                self.assertEqual(cur_ver, 5)
                 jmode = str(mem.conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
                 self.assertEqual(jmode, "wal")
                 # Legacy rows preserved intact
@@ -579,8 +579,8 @@ class TestUnifiedCognitiveLoopAndAutoMigration(unittest.TestCase):
                 # Legacy mistake_memory gained missing columns safely
                 cols = {r[1] for r in mem.conn.execute("PRAGMA table_info(mistake_memory)").fetchall()}
                 self.assertTrue({"hit_count", "stability", "last_seen_game_id"}.issubset(cols))
-                v4_tables = {r[0] for r in mem.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                self.assertTrue({"player_relationships", "episodic_memories"}.issubset(v4_tables))
+                v5_tables = {r[0] for r in mem.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertTrue({"player_relationships", "episodic_memories", "weakness_puzzles"}.issubset(v5_tables))
                 # New v4.2 tables functional
                 mem.record_opponent_weakness("pin", "kings_gambit", 5)
                 prof = mem.get_opponent_weakness_profile()

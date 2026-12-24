@@ -4217,3 +4217,441 @@ class SoulEngine:
         text, ts = self.pick_bark("draw_decline", secs_left=secs_left, force=True)
         return False, text, ts
 
+
+# ==============================================================================
+# v4.6: HUMAN THINK CLOCK (Log-Normal + Deterministic PRNG, 100% PY <-> TS Parity)
+# ==============================================================================
+
+THINK_CLOCK_SNAP_MIN_MS = 250
+THINK_CLOCK_SNAP_MAX_MS = 650
+THINK_CLOCK_RECAPTURE_PROB_MIN = 0.75
+THINK_CLOCK_DEEP_TANK_ENTROPY_MIN = 0.72
+THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP = 35
+THINK_CLOCK_DEEP_TANK_MULT_MIN = 2.2
+THINK_CLOCK_DEEP_TANK_MULT_MAX = 3.5
+THINK_CLOCK_BASE_MIN_MS = 300
+THINK_CLOCK_BASE_MAX_MS = 14000
+THINK_CLOCK_BASE_DIVISOR = 32.0
+THINK_CLOCK_INC_WEIGHT = 0.7
+THINK_CLOCK_TIME_SCRAMBLE_MS = 15000
+THINK_CLOCK_TIME_SCRAMBLE_CAP_MS = 900
+THINK_CLOCK_TIME_SCRAMBLE_FRAC = 0.08
+THINK_CLOCK_FIRST_MOVE_MAX_MS = 1799
+THINK_CLOCK_SAFETY_RESERVE_MS = 1500
+THINK_CLOCK_IDLE_CHATTER_MIN_MS = 45000
+THINK_CLOCK_DAYDREAM_PROB = 0.15
+THINK_CLOCK_DAYDREAM_MIN_MS = 1500
+THINK_CLOCK_DAYDREAM_MAX_MS = 2800
+THINK_CLOCK_YANDERE_MULT = 0.65
+THINK_CLOCK_TRICKSTER_TRAP_MULT = 0.75
+THINK_CLOCK_COLD_PRODIGY_MULT = 1.15
+THINK_CLOCK_COLD_PRODIGY_SIGMA = 0.14
+THINK_CLOCK_DEFAULT_SIGMA = 0.28
+THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN = 8.0
+THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX = 18.0
+THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX = 0.35
+
+WEAKNESS_MOTIFS: tuple[str, ...] = (
+    "HUNG_PIECE",
+    "MISSED_FORK_OR_PIN",
+    "BACK_RANK_WEAKNESS",
+    "GREEDY_PAWN_GRAB",
+    "KING_SAFETY_COLLAPSE",
+    "TIME_SCRAMBLE_BLUNDER",
+)
+WEAKNESS_EVAL_DROP_MIN_CP = 180
+WEAKNESS_EVAL_BEFORE_MIN_CP = -250
+WEAKNESS_EVAL_BEFORE_MAX_CP = 400
+WEAKNESS_PUZZLES_MAX_LRU = 120
+EBBINGHAUS_STAGES_DAYS: tuple[int, ...] = (1, 3, 7, 14)
+
+
+def _u32(x: int) -> int:
+    return int(x) & 0xFFFFFFFF
+
+
+def _imul32(a: int, b: int) -> int:
+    return (_u32(a) * _u32(b)) & 0xFFFFFFFF
+
+
+def normalize_fen_for_seed(fen: str) -> str:
+    parts = [p for p in str(fen or "").strip().split() if p]
+    return " ".join(parts[:4]) if len(parts) >= 4 else " ".join(parts)
+
+
+def compute_clock_bucket(remaining_ms: float) -> int:
+    return int(max(0.0, float(remaining_ms or 0.0)) // 1000)
+
+
+def hash_seed_uint32(fen: str, ply: int, remaining_ms: float) -> int:
+    """FNV-1a 32-bit hash over UTF-8 bytes of f'{norm_fen}|{ply}|{clock_bucket}'."""
+    raw = f"{normalize_fen_for_seed(fen)}|{int(ply or 0)}|{compute_clock_bucket(remaining_ms)}"
+    h = 2166136261
+    for b in raw.encode("utf-8"):
+        h ^= b
+        h = _imul32(h, 16777619)
+    return _u32(h)
+
+
+def mulberry32(seed: int):
+    state = [_u32(seed)]
+
+    def _next() -> float:
+        state[0] = _u32(state[0] + 0x6D2B79F5)
+        a = state[0]
+        t = _imul32(a ^ (a >> 15), a | 1)
+        t = _u32((t + _imul32(t ^ (t >> 7), t | 61)) ^ t)
+        return _u32(t ^ (t >> 14)) / 4294967296.0
+
+    return _next
+
+
+def box_muller_normal(u1: float, u2: float) -> float:
+    safe_u1 = max(1e-12, min(1.0, float(u1 or 0.0)))
+    safe_u2 = max(0.0, min(1.0, float(u2 or 0.0)))
+    return math.sqrt(-2.0 * math.log(safe_u1)) * math.cos(2.0 * math.pi * safe_u2)
+
+
+def compute_normalized_entropy(
+    maia_probs_top5: list[float] | tuple[float, ...] | None = None,
+    multipv_evals_cp: list[float] | tuple[float, ...] | None = None,
+) -> float:
+    probs: list[float] = []
+    if maia_probs_top5:
+        probs = sorted(
+            [float(p) for p in maia_probs_top5 if p is not None and math.isfinite(float(p)) and float(p) > 0.0],
+            reverse=True,
+        )[:5]
+    if not probs and multipv_evals_cp:
+        evals = sorted(
+            [float(v) for v in multipv_evals_cp if v is not None and math.isfinite(float(v))],
+            reverse=True,
+        )[:5]
+        if evals:
+            mx = evals[0]
+            probs = [math.exp(max(-30.0, (cp - mx) / 60.0)) for cp in evals]
+    if not probs:
+        return 0.5
+    if len(probs) == 1:
+        return 0.0
+    total = sum(probs)
+    if total <= 0.0:
+        return 0.0
+    norm = [p / total for p in probs]
+    h = 0.0
+    for p in norm:
+        if p > 1e-12:
+            h -= p * math.log(p)
+    return _clamp(h / math.log(len(norm)), 0.0, 1.0)
+
+
+def compute_human_think_clock_v46(
+    *,
+    fen: str,
+    ply: int,
+    remaining_ms: float,
+    increment_ms: float = 0.0,
+    legal_move_count: int = 20,
+    in_gambit_book: bool = False,
+    is_obvious_recapture: bool = False,
+    top1_prob: float = 0.0,
+    maia_probs_top5: list[float] | None = None,
+    multipv_evals_cp: list[float] | None = None,
+    eval_gap_cp: float | None = None,
+    phase: str = "middlegame",
+    facet: str = "TRICKSTER",
+    tilt: float = 0.0,
+    fatigue: float = 0.0,
+    is_trap_sacrifice: bool = False,
+    is_quiet_position: bool = False,
+) -> dict:
+    """HumanThinkClock v4.6 — 4-tier Log-Normal + Deterministic PRNG, 100% parity with TS."""
+    rem_ms = max(0.0, float(remaining_ms or 0.0))
+    inc_ms = max(0.0, float(increment_ms or 0.0))
+    ply_i = max(0, int(ply or 0))
+    legal_cnt = max(1, int(legal_move_count if legal_move_count is not None else 20))
+    top1_p = float(top1_prob or 0.0)
+    phase_s = str(phase or "middlegame").strip().lower()
+    facet_u = str(facet or "TRICKSTER").strip().upper()
+    tilt_f = float(tilt or 0.0)
+    fatigue_f = float(fatigue or 0.0)
+
+    seed_u32 = hash_seed_uint32(fen, ply_i, rem_ms)
+    rng = mulberry32(seed_u32)
+    z_normal = box_muller_normal(rng(), rng())
+    u_snap = rng()
+    u_tank = rng()
+    u_daydream = rng()
+    u_daydream_amt = rng()
+
+    base_ms = _clamp(
+        rem_ms / THINK_CLOCK_BASE_DIVISOR + THINK_CLOCK_INC_WEIGHT * inc_ms,
+        THINK_CLOCK_BASE_MIN_MS,
+        THINK_CLOCK_BASE_MAX_MS,
+    )
+    time_scramble = rem_ms < THINK_CLOCK_TIME_SCRAMBLE_MS
+    accuracy_penalty_pct = 0.0
+    maia_temp_bump = 0.0
+    if time_scramble:
+        urgency = _clamp((THINK_CLOCK_TIME_SCRAMBLE_MS - rem_ms) / THINK_CLOCK_TIME_SCRAMBLE_MS, 0.0, 1.0)
+        accuracy_penalty_pct = round(
+            THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN
+            + urgency * (THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX - THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN),
+            2,
+        )
+        maia_temp_bump = round(0.10 + urgency * (THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX - 0.10), 3)
+
+    entropy = compute_normalized_entropy(maia_probs_top5, multipv_evals_cp)
+    gap_cp = 999.0
+    if eval_gap_cp is not None and math.isfinite(float(eval_gap_cp)):
+        gap_cp = abs(float(eval_gap_cp))
+    elif multipv_evals_cp and len(multipv_evals_cp) >= 2:
+        sorted_ev = sorted([float(v) for v in multipv_evals_cp], reverse=True)
+        gap_cp = abs(sorted_ev[0] - sorted_ev[1])
+
+    is_snap = bool(
+        in_gambit_book
+        or legal_cnt == 1
+        or (is_obvious_recapture and top1_p > THINK_CLOCK_RECAPTURE_PROB_MIN)
+    )
+    is_deep_tank = (
+        (not is_snap)
+        and phase_s == "middlegame"
+        and entropy > THINK_CLOCK_DEEP_TANK_ENTROPY_MIN
+        and gap_cp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP
+    )
+
+    mode = "LOG_NORMAL"
+    tier_ms = base_ms
+    if is_snap:
+        mode = "SNAP_MOVE"
+        tier_ms = THINK_CLOCK_SNAP_MIN_MS + u_snap * (THINK_CLOCK_SNAP_MAX_MS - THINK_CLOCK_SNAP_MIN_MS)
+    else:
+        sigma = THINK_CLOCK_COLD_PRODIGY_SIGMA if facet_u == "COLD_PRODIGY" else THINK_CLOCK_DEFAULT_SIGMA
+        if is_deep_tank:
+            mode = "CRITICAL_DEEP_TANK"
+            tank_mult = THINK_CLOCK_DEEP_TANK_MULT_MIN + u_tank * (
+                THINK_CLOCK_DEEP_TANK_MULT_MAX - THINK_CLOCK_DEEP_TANK_MULT_MIN
+            )
+            jitter = _clamp(math.exp(z_normal * (sigma * 0.45)), 0.85, 1.2)
+            tier_ms = base_ms * tank_mult * jitter
+        else:
+            log_norm_mult = _clamp(math.exp(z_normal * sigma), 0.55, 1.95)
+            tier_ms = base_ms * log_norm_mult
+
+    soul_mult = 1.0
+    daydream_added_ms = 0
+    trigger_idle_chatter = False
+    if not is_snap:
+        if facet_u == "YANDERE_BERSERK" or tilt_f >= 7.0:
+            soul_mult = THINK_CLOCK_YANDERE_MULT
+        elif facet_u == "TRICKSTER" and is_trap_sacrifice:
+            soul_mult = THINK_CLOCK_TRICKSTER_TRAP_MULT
+        elif facet_u == "COLD_PRODIGY":
+            soul_mult = THINK_CLOCK_COLD_PRODIGY_MULT
+        elif facet_u == "SLEEPY_DEREDERE" or fatigue_f >= 6.0:
+            if is_quiet_position and u_daydream < THINK_CLOCK_DAYDREAM_PROB:
+                daydream_added_ms = int(
+                    math.floor(
+                        THINK_CLOCK_DAYDREAM_MIN_MS
+                        + u_daydream_amt * (THINK_CLOCK_DAYDREAM_MAX_MS - THINK_CLOCK_DAYDREAM_MIN_MS)
+                        + 0.5
+                    )
+                )
+                if rem_ms > THINK_CLOCK_IDLE_CHATTER_MIN_MS:
+                    trigger_idle_chatter = True
+
+    ms = tier_ms * soul_mult + daydream_added_ms
+
+    if time_scramble:
+        scramble_cap = min(THINK_CLOCK_TIME_SCRAMBLE_CAP_MS, rem_ms * THINK_CLOCK_TIME_SCRAMBLE_FRAC)
+        ms = min(ms, scramble_cap)
+        mode = "TIME_SCRAMBLE"
+
+    if ply_i <= 1:
+        ms = min(ms, THINK_CLOCK_FIRST_MOVE_MAX_MS)
+
+    if rem_ms > THINK_CLOCK_SAFETY_RESERVE_MS:
+        ms = min(ms, rem_ms - THINK_CLOCK_SAFETY_RESERVE_MS)
+    else:
+        ms = min(ms, rem_ms * THINK_CLOCK_TIME_SCRAMBLE_FRAC)
+
+    think_time_ms = max(0, int(math.floor(ms + 0.5)))
+
+    return {
+        "think_time_ms": think_time_ms,
+        "base_ms": int(math.floor(base_ms + 0.5)),
+        "mode": mode,
+        "entropy": entropy,
+        "seed_uint32": seed_u32,
+        "z_normal": z_normal,
+        "soul_mult": soul_mult,
+        "daydream_added_ms": daydream_added_ms,
+        "trigger_idle_chatter": trigger_idle_chatter,
+        "time_scramble": time_scramble,
+        "accuracy_penalty_pct": accuracy_penalty_pct,
+        "maia_temp_bump": maia_temp_bump,
+    }
+
+
+def should_capture_weakness_puzzle(eval_before_cp: float, eval_drop_cp: float) -> bool:
+    return (
+        float(eval_drop_cp) >= WEAKNESS_EVAL_DROP_MIN_CP
+        and WEAKNESS_EVAL_BEFORE_MIN_CP <= float(eval_before_cp) <= WEAKNESS_EVAL_BEFORE_MAX_CP
+    )
+
+
+class TacticalMotifClassifier:
+    """Zero-LLM deterministic 6-motif tactical blunder classifier (python-chess)."""
+
+    @staticmethod
+    def classify(
+        board: chess.Board,
+        blunder_move: chess.Move,
+        eval_drop_cp: float,
+        *,
+        player_clock_ms: float | None = None,
+    ) -> str:
+        # 1. Time scramble blunder
+        if (
+            float(eval_drop_cp) >= WEAKNESS_EVAL_DROP_MIN_CP
+            and player_clock_ms is not None
+            and float(player_clock_ms) < THINK_CLOCK_TIME_SCRAMBLE_MS
+        ):
+            return "TIME_SCRAMBLE_BLUNDER"
+
+        us = board.turn
+        enemy = not us
+        mover = board.piece_at(blunder_move.from_square)
+        captured_before = board.piece_at(blunder_move.to_square)
+        is_pinned_before = board.is_pinned(us, blunder_move.from_square)
+
+        b_after = board.copy(stack=False)
+        try:
+            b_after.push(blunder_move)
+        except Exception:
+            return "HUNG_PIECE"
+
+        # 2. Back-rank weakness
+        k_sq = b_after.king(us)
+        home_rank = 0 if us == chess.WHITE else 7
+        if k_sq is not None and chess.square_rank(k_sq) == home_rank:
+            for om in b_after.legal_moves:
+                op = b_after.piece_at(om.from_square)
+                if op and op.piece_type in (chess.ROOK, chess.QUEEN) and chess.square_rank(om.to_square) == home_rank:
+                    if b_after.gives_check(om):
+                        b_chk = b_after.copy(stack=False)
+                        b_chk.push(om)
+                        if b_chk.is_checkmate():
+                            return "BACK_RANK_WEAKNESS"
+                        # Also detect classic pawn-trapped king on home rank
+                        kf = chess.square_file(k_sq)
+                        esc_rank = 1 if us == chess.WHITE else 6
+                        blocked = 0
+                        checked_files = 0
+                        for df in (-1, 0, 1):
+                            nf = kf + df
+                            if 0 <= nf <= 7:
+                                checked_files += 1
+                                p_esc = b_after.piece_at(chess.square(nf, esc_rank))
+                                if p_esc is not None and p_esc.color == us and p_esc.piece_type == chess.PAWN:
+                                    blocked += 1
+                        if blocked >= max(2, checked_files - 1):
+                            return "BACK_RANK_WEAKNESS"
+
+        # 3. Greedy pawn grab in opening
+        if (
+            board.fullmove_number <= 12
+            and captured_before is not None
+            and captured_before.piece_type == chess.PAWN
+        ):
+            return "GREEDY_PAWN_GRAB"
+
+        # 4. Missed fork or moved pinned piece
+        if is_pinned_before:
+            return "MISSED_FORK_OR_PIN"
+        for om in b_after.legal_moves:
+            op = b_after.piece_at(om.from_square)
+            if not op or op.piece_type not in (chess.KNIGHT, chess.QUEEN, chess.BISHOP, chess.PAWN):
+                continue
+            b_f = b_after.copy(stack=False)
+            b_f.push(om)
+            attacked_high = 0
+            for sq in chess.SQUARES:
+                if b_f.color_at(sq) == us:
+                    pt = b_f.piece_type_at(sq)
+                    if pt in (chess.KING, chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT) and (om.to_square in b_f.attackers(enemy, sq)):
+                        if (
+                            pt == chess.KING
+                            or not b_f.is_attacked_by(us, sq)
+                            or PIECE_VALUES.get(pt, 0) > PIECE_VALUES.get(op.piece_type, 0)
+                        ):
+                            attacked_high += 1
+            if attacked_high >= 2:
+                return "MISSED_FORK_OR_PIN"
+
+        # 5. King safety collapse (uncastled after move 12 with open center or weakened pawn shield)
+        if k_sq is not None:
+            kf = chess.square_file(k_sq)
+            uncastled_late = (
+                board.fullmove_number >= 12
+                and chess.square_rank(k_sq) == home_rank
+                and kf in (3, 4, 5)
+            )
+            if uncastled_late:
+                e_open = not any(
+                    (pc := board.piece_at(chess.square(4, r))) is not None and pc.color == us and pc.piece_type == chess.PAWN
+                    for r in range(8)
+                )
+                d_open = not any(
+                    (pc := board.piece_at(chess.square(3, r))) is not None and pc.color == us and pc.piece_type == chess.PAWN
+                    for r in range(8)
+                )
+                if e_open or d_open:
+                    return "KING_SAFETY_COLLAPSE"
+            if mover is not None and mover.piece_type == chess.PAWN and board.fullmove_number >= 5:
+                if abs(chess.square_file(blunder_move.from_square) - kf) <= 1 and any(b_after.gives_check(om) for om in b_after.legal_moves):
+                    return "KING_SAFETY_COLLAPSE"
+
+        # 6. Hung piece (or default material blunder)
+        if _leaves_piece_hanging(board, blunder_move):
+            return "HUNG_PIECE"
+        return "HUNG_PIECE"
+
+
+def compute_weakness_exploit_bias_v46(
+    weakness_profile: dict | None,
+    candidate_motif_tags: list[str] | tuple[str, ...],
+    eval_gap_cp: float,
+) -> tuple[float, str]:
+    """Boost candidate among Top-3 Maia moves (<= 35cp SF gap) matching opponent's top weakness motif_tag."""
+    if not isinstance(weakness_profile, dict) or not candidate_motif_tags or abs(float(eval_gap_cp)) > 35.0:
+        return 0.0, ""
+    top_motif = ""
+    top_count = 0
+    total = 0
+    for m in WEAKNESS_MOTIFS:
+        c = max(0, int(weakness_profile.get(m, 0) or 0))
+        total += c
+        if c > top_count:
+            top_count = c
+            top_motif = m
+    if total <= 0:
+        return 0.0, ""
+
+    best_bonus = 0.0
+    best_motif = ""
+    for raw in candidate_motif_tags:
+        key = str(raw or "").strip().upper()
+        count = max(0, int(weakness_profile.get(key, 0) or 0))
+        if count <= 0:
+            continue
+        is_top = key == top_motif
+        share = count / max(3.0, float(total))
+        val = _clamp((0.14 if is_top else 0.08) + share * 0.14, 0.0, EXPLOIT_BIAS_MAX_CAP)
+        if val > best_bonus:
+            best_bonus = val
+            best_motif = key
+    return round(best_bonus, 3), best_motif
+
+

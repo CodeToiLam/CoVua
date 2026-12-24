@@ -122,11 +122,11 @@ export const CommandHubDock: React.FC<CommandHubDockProps> = ({
           onClick={() => onSelectTab('board')}
           className="flex items-center gap-2 text-left cursor-pointer shrink-0 group focus-visible:outline-2 focus-visible:outline-[#C89B54] rounded-lg px-1 py-0.5"
           aria-label="Về bàn cờ chính"
-          title="Phantom Chess Command Hub"
+          title="Shiro Command Hub"
         >
           <PhantomCrestSvg className="w-6 h-6 shrink-0" />
           <span className="hidden lg:inline font-display font-bold text-sm tracking-tight text-[#F6F2EA] group-hover:text-[#E6C384] transition-colors whitespace-nowrap">
-            Phantom Chess
+            Shiro
           </span>
         </button>
 
