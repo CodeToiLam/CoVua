@@ -168,10 +168,10 @@ test('parseSseDeltaChunk parses proxy deltas, raw NIM deltas, fallback markers, 
 
 test('buildOfflineShiroReply stays in Cute Brutal Gambit Girl voice', () => {
   const patReply = buildOfflineShiroReply({ userMessage: 'Em ngoan giỏi lắm', tilt: 2, confidence: 7, fatigue: 1, chatLanguage: 'vi', rng: () => 0.1 });
-  assert.match(patReply, /em|anh/i);
+  assert.match(patReply, /cảm ơn|nghiêm túc|vui|nhường/i);
 
   const teaseYandere = buildOfflineShiroReply({ userMessage: 'gà quá haha', tilt: 8, confidence: 5, fatigue: 1, chatLanguage: 'vi', rng: () => 0.1 });
-  assert.match(teaseYandere, /khô máu|Vua/i);
+  assert.match(teaseYandere, /gắt|hở|Vua/i);
 });
 
 test('streamer mode caps recentHistory to 6, avoids question spam, and blends math delay with stream time', () => {
@@ -287,7 +287,7 @@ test('Cognitive payload stays pure text (NO JSON) and strips [HESITATE] marker s
     chatLanguage: 'vi',
   });
   assert.equal(payload.stream, true);
-  assert.match(payload.messages[0].content, /KHÔNG dùng JSON/);
+  assert.match(payload.messages[0].content, /không JSON/i);
   assert.match(payload.messages[1].content, /SWEET_TRAP/);
   assert.match(payload.messages[1].content, /KÝ ỨC MỜ NHẠT 42%/);
   assert.match(payload.messages[1].content, /SỰ THẬT BÀN CỜ/);
@@ -369,8 +369,8 @@ test('Default EN VTuber chat config, voice OFF default, EN grounding, and full O
     decidedMoveDesc: describeMoveNaturalEn({ san: 'Nxf7', uci: 'g5f7', isCapture: true, isGambitSac: true }),
     userMessage: 'nuoc nay ngon ko em',
   });
-  assert.match(payloadEn.messages[0].content, /English Chess VTuber/i);
-  assert.match(payloadEn.messages[0].content, /Vietnamese/i);
+  assert.match(payloadEn.messages[0].content, /STREAMER/i);
+  assert.match(payloadEn.messages[0].content, /v4\.7/);
   assert.match(payloadEn.messages[1].content, /SWEET_TRAP\(/);
   assert.match(payloadEn.messages[1].content, /\[FACT\]:/);
   assert.match(payloadEn.messages[1].content, /U:"nuoc nay ngon ko em"/);
@@ -381,7 +381,7 @@ test('Default EN VTuber chat config, voice OFF default, EN grounding, and full O
 
   // Even when player writes Vietnamese without diacritics in EN mode, Shiro answers in English
   const viInEn = buildOfflineShiroReply({ userMessage: 'em gioi qua khen ne', tilt: 1, confidence: 6, fatigue: 1, rng: () => 0.1 });
-  assert.match(viInEn, /headpats|flattery/i);
+  assert.match(viInEn, /appreciate|seriously|thanks|sharp|playing/i);
 
   for (const key of Object.keys(OFFLINE_SHIRO_BANK_EN) as Array<keyof typeof OFFLINE_SHIRO_BANK_EN>) {
     const line = buildOfflineShiroReply({ eventKey: key, tilt: 2, confidence: 5, fatigue: 1, rng: () => 0.1 });

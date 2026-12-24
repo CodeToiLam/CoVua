@@ -501,7 +501,7 @@ class TestShiroNimClient(unittest.TestCase):
             chat_language="vi",
         )
         self.assertTrue(payload["stream"])
-        self.assertIn("KHÔNG dùng JSON", payload["messages"][0]["content"])
+        self.assertIn("không JSON", payload["messages"][0]["content"])
         user_msg = payload["messages"][1]["content"]
         self.assertIn("SWEET_TRAP", user_msg)
         self.assertIn("KÝ ỨC MỜ NHẠT 34%", user_msg)
@@ -573,8 +573,8 @@ class TestShiroNimClient(unittest.TestCase):
             decided_move_desc=sn.describe_move_natural(san="Nxf7", uci="g5f7", is_capture=True, is_gambit_sac=True),
             user_message="danh hay qua em oi",
         )
-        self.assertIn("English Chess VTuber", payload_en["messages"][0]["content"])
-        self.assertIn("Vietnamese", payload_en["messages"][0]["content"])
+        self.assertIn("STREAMER", payload_en["messages"][0]["content"])
+        self.assertIn("v4.7", payload_en["messages"][0]["content"])
         self.assertIn("SWEET_TRAP(", payload_en["messages"][1]["content"])
         self.assertIn("[FACT]:", payload_en["messages"][1]["content"])
         self.assertLess(sn.estimate_payload_tokens(payload_en), 220)

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Volume2, VolumeX } from 'lucide-react';
+import { ImagePlus, Volume2, VolumeX } from 'lucide-react';
 import type { ShiroAvatarMood, ShiroCoachReaction } from '../../engine/shiroCoachReactor';
 import type { ShiroFacet } from '../../engine/shiroFacetsPlan';
 import {
@@ -24,17 +24,19 @@ interface ShiroAvatarSvgProps {
   reactionTriggerKey?: number;
   blipPulse?: number;
   textFx?: ShiroAvatarTextFx;
+  customPortraitUrl?: string | null;
 }
 
 export const ShiroAvatarSvg: React.FC<ShiroAvatarSvgProps> = ({
   mood,
   facet,
-  size = 52,
+  size = 64,
   isTalking = false,
   reactionClipId = '',
   reactionTriggerKey = 0,
   blipPulse = 0,
   textFx,
+  customPortraitUrl,
 }) => {
   return (
     <ShiroLayeredAvatar
@@ -46,9 +48,92 @@ export const ShiroAvatarSvg: React.FC<ShiroAvatarSvgProps> = ({
       reactionTriggerKey={reactionTriggerKey}
       blipPulse={blipPulse}
       textFx={textFx}
+      customPortraitUrl={customPortraitUrl}
     />
   );
 };
+
+function renderKatanaGroups(
+  groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'> }>
+) {
+  let charOffset = 0;
+  return groups.map((g, gi) => {
+    if (g.effect === 'shake') {
+      // Group per word so micro-tremor feels crisp and readable, never jarring letter chaos
+      const words = g.text.split(/(\s+)/);
+      return (
+        <span key={gi} className="inline">
+          {words.map((w, wi) => {
+            if (!w) return null;
+            if (/^\s+$/.test(w)) return <React.Fragment key={wi}>{w}</React.Fragment>;
+            const idx = charOffset++;
+            return (
+              <span
+                key={wi}
+                className="shiro-tag-shake"
+                style={{ animationDelay: `${(idx % 4) * -70}ms` }}
+              >
+                {w}
+              </span>
+            );
+          })}
+        </span>
+      );
+    }
+    if (g.effect === 'wave') {
+      const chars = Array.from(g.text);
+      return (
+        <span key={gi} className="inline">
+          {chars.map((ch, ci) => {
+            const idx = charOffset++;
+            if (ch === ' ') {
+              return (
+                <span key={ci} className="inline-block w-[0.26em]" aria-hidden="true">
+                  {' '}
+                </span>
+              );
+            }
+            return (
+              <span
+                key={ci}
+                className="shiro-tag-wave"
+                style={{ animationDelay: `${idx * 65}ms` }}
+              >
+                {ch}
+              </span>
+            );
+          })}
+        </span>
+      );
+    }
+    if (g.effect === 'glitch') {
+      charOffset += g.text.length;
+      return (
+        <span key={gi} className="shiro-tag-glitch">
+          {g.text}
+        </span>
+      );
+    }
+    if (g.effect === 'whisper') {
+      charOffset += g.text.length;
+      return (
+        <span key={gi} className="shiro-tag-whisper">
+          {g.text}
+        </span>
+      );
+    }
+    if (g.effect === 'accent') {
+      charOffset += g.text.length;
+      return (
+        <span key={gi} className="shiro-tag-accent">
+          {g.text}
+        </span>
+      );
+    }
+    charOffset += g.text.length;
+    return <React.Fragment key={gi}>{g.text}</React.Fragment>;
+  });
+}
 
 export const KatanaRichText: React.FC<{ text: string; className?: string }> = ({ text, className }) => {
   const groups = useMemo(() => {
@@ -65,64 +150,22 @@ export const KatanaRichText: React.FC<{ text: string; className?: string }> = ({
     return out;
   }, [text]);
 
-  return (
-    <span className={className}>
-      {groups.map((g, i) => {
-        if (g.effect === 'shake') {
-          return (
-            <span key={i} className="shiro-tag-shake">
-              {g.text}
-            </span>
-          );
-        }
-        if (g.effect === 'wave') {
-          return (
-            <span key={i} className="shiro-tag-wave">
-              {g.text}
-            </span>
-          );
-        }
-        if (g.effect === 'glitch') {
-          return (
-            <span key={i} className="shiro-tag-glitch">
-              {g.text}
-            </span>
-          );
-        }
-        return <React.Fragment key={i}>{g.text}</React.Fragment>;
-      })}
-    </span>
-  );
+  return <span className={className}>{renderKatanaGroups(groups)}</span>;
 };
 
 export function getKatanaThemeVars(facet: ShiroFacet, mood?: ShiroAvatarMood): React.CSSProperties {
-  if (facet === 'YANDERE_BERSERK' || mood === 'yandere') {
-    return {
-      ['--katana-accent' as string]: '#FB7185',
-      ['--katana-border' as string]: 'rgba(251, 113, 133, 0.72)',
-      ['--katana-glow' as string]: 'rgba(244, 63, 94, 0.24)',
-    };
-  }
-  if (facet === 'COLD_PRODIGY' || mood === 'focused') {
-    return {
-      ['--katana-accent' as string]: '#38BDF8',
-      ['--katana-border' as string]: 'rgba(56, 189, 248, 0.68)',
-      ['--katana-glow' as string]: 'rgba(14, 165, 233, 0.22)',
-    };
-  }
-  if (facet === 'SLEEPY_DEREDERE' || mood === 'sleepy') {
-    return {
-      ['--katana-accent' as string]: '#A78BFA',
-      ['--katana-border' as string]: 'rgba(167, 139, 250, 0.65)',
-      ['--katana-glow' as string]: 'rgba(139, 92, 246, 0.20)',
-    };
-  }
+  const isDanger = facet === 'YANDERE_BERSERK' || mood === 'yandere';
   return {
-    ['--katana-accent' as string]: '#F472B6',
-    ['--katana-border' as string]: 'rgba(244, 114, 182, 0.68)',
-    ['--katana-glow' as string]: 'rgba(236, 72, 153, 0.20)',
+    ['--accent' as string]: isDanger ? '#ef4444' : '#6366f1',
   };
 }
+
+const FACET_LABELS: Record<ShiroFacet, string> = {
+  TRICKSTER: 'Trickster',
+  COLD_PRODIGY: 'Prodigy',
+  YANDERE_BERSERK: 'Berserk',
+  SLEEPY_DEREDERE: 'Deredere',
+};
 
 interface ShiroCoachBubbleProps {
   reaction: ShiroCoachReaction | null;
@@ -135,6 +178,10 @@ interface ShiroCoachBubbleProps {
   onInterrupt?: () => void;
   onTypingChange?: (isTyping: boolean) => void;
   interruptSignal?: number;
+  customPortraitUrl?: string | null;
+  onUploadCustomPortrait?: (file: File) => void;
+  avatarSize?: number;
+  compact?: boolean;
 }
 
 export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
@@ -148,6 +195,10 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   onInterrupt,
   onTypingChange,
   interruptSignal = 0,
+  customPortraitUrl = null,
+  onUploadCustomPortrait,
+  avatarSize = 68,
+  compact = false,
 }) => {
   const mood: ShiroAvatarMood =
     reaction?.avatarMood ??
@@ -163,7 +214,10 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   const bubbleRaw = (streamingThought && streamingThought.trim()) || reaction?.bubbleText || idleText;
   const reactionTs = reaction?.timestampMs ?? 0;
   const hasReaction = Boolean(reaction);
-  const timeline = useMemo(() => buildTypewriterTimeline(bubbleRaw, 17, 220), [bubbleRaw]);
+  const timeline = useMemo(
+    () => buildTypewriterTimeline(bubbleRaw, 18, 220, isStreaming),
+    [bubbleRaw, isStreaming]
+  );
 
   const [visibleCount, setVisibleCount] = useState<number>(timeline.length);
   const [cutFlash, setCutFlash] = useState<boolean>(false);
@@ -171,6 +225,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   const [reactionTriggerKey, setReactionTriggerKey] = useState<number>(0);
   const timerRef = useRef<number | null>(null);
   const blipDecayRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastRawRef = useRef<string>('');
   const lastReactionTsRef = useRef<number>(0);
   const sfxRef = useRef<boolean>(sfxBlip);
@@ -200,7 +255,6 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
     const prevRaw = lastRawRef.current;
     const prevTs = lastReactionTsRef.current;
 
-    // Ignore unrelated parent re-renders (such as 250ms chess clock ticks) when content hasn't changed
     if (prevRaw === bubbleRaw && (!reactionTs || prevTs === reactionTs)) {
       if (!isStreaming && timerRef.current === null) {
         onTypingChangeRef.current?.(false);
@@ -216,7 +270,6 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
     lastRawRef.current = bubbleRaw;
     lastReactionTsRef.current = reactionTs;
 
-    // For live streaming growth (or seamless handoff from streamed text to final text), reveal immediately without restarting
     if (
       prevRaw &&
       ((isStreaming && bubbleRaw.startsWith(prevRaw.slice(0, Math.min(8, prevRaw.length)))) ||
@@ -233,7 +286,6 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
       return;
     }
 
-    // Initial idle message displays calmly without animating on first load
     if (!prevRaw && !hasReaction && !isStreaming) {
       setVisibleCount(timeline.length);
       onTypingChangeRef.current?.(false);
@@ -259,7 +311,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
         }
       }
       if (idx < timeline.length) {
-        timerRef.current = window.setTimeout(step, item?.delayMs ?? 17);
+        timerRef.current = window.setTimeout(step, item?.delayMs ?? 18);
       } else {
         timerRef.current = null;
         onTypingChangeRef.current?.(false);
@@ -282,7 +334,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   useEffect(() => {
     if (interruptSignal > 0) {
       setCutFlash(true);
-      const t = window.setTimeout(() => setCutFlash(false), 360);
+      const t = window.setTimeout(() => setCutFlash(false), 320);
       return () => window.clearTimeout(t);
     }
   }, [interruptSignal]);
@@ -298,12 +350,11 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
     setVisibleCount(timeline.length);
     setBlipPulse(0);
     setCutFlash(true);
-    window.setTimeout(() => setCutFlash(false), 360);
+    window.setTimeout(() => setCutFlash(false), 300);
     onTypingChangeRef.current?.(false);
     onInterrupt?.();
   };
 
-  // Group visible chars back into spans by effect so CSS shake/wave/glitch stay smooth
   const renderedSpans = useMemo(() => {
     const slice = timeline.slice(0, visibleCount);
     const groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'> }> = [];
@@ -318,160 +369,140 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
     return groups;
   }, [timeline, visibleCount]);
 
-  const themeVars = useMemo(() => getKatanaThemeVars(facet, mood), [facet, mood]);
-  const facetTag =
-    facet === 'YANDERE_BERSERK'
-      ? 'BERSERK'
-      : facet === 'COLD_PRODIGY'
-        ? 'PRODIGY'
-        : facet === 'SLEEPY_DEREDERE'
-          ? 'DEREDERE'
-          : 'TRICKSTER';
+  const isYandere = facet === 'YANDERE_BERSERK';
 
   return (
     <div
       data-testid="shiro-coach-cluster"
-      style={themeVars}
-      className="flex items-start gap-2.5 w-full min-w-0"
+      style={getKatanaThemeVars(facet, mood)}
+      className={`rounded-xl bg-[#18181b] border transition-colors ${
+        isYandere ? 'border-[#ef4444]/55' : 'border-[#27272a]'
+      } ${compact ? 'p-3' : 'p-3.5'}`}
     >
-      <ShiroAvatarSvg
-        mood={mood}
-        facet={facet}
-        size={62}
-        isTalking={isMidTypewriter}
-        reactionClipId={reactionClipId}
-        reactionTriggerKey={reactionTriggerKey}
-        blipPulse={blipPulse}
-        textFx={textFx}
-      />
-
-      <div className="relative flex-1 min-w-0">
-        <span
-          aria-hidden="true"
-          style={{ backgroundColor: 'var(--katana-accent)' }}
-          className="absolute -left-[6px] top-[24px] w-2.5 h-2.5 rotate-45 shadow-[0_0_8px_var(--katana-accent)] z-[0]"
+      <div className="flex items-start gap-3 min-w-0">
+        <ShiroLayeredAvatar
+          mood={mood}
+          facet={facet}
+          size={avatarSize}
+          isTalking={isMidTypewriter}
+          reactionClipId={reactionClipId}
+          reactionTriggerKey={reactionTriggerKey}
+          blipPulse={blipPulse}
+          textFx={textFx}
+          customPortraitUrl={customPortraitUrl}
         />
-        <div
-          data-testid="shiro-coach-bubble"
-          onClick={handleBubbleClick}
-          role={isMidTypewriter ? 'button' : undefined}
-          tabIndex={isMidTypewriter ? 0 : undefined}
-          onKeyDown={(e) => {
-            if (isMidTypewriter && (e.key === 'Enter' || e.key === ' ')) {
-              e.preventDefault();
-              handleBubbleClick();
-            }
-          }}
-          title={
-            isMidTypewriter
-              ? lang === 'en'
-                ? 'Click to cut off Shiro'
-                : 'Chạm để ngắt lời Shiro'
-              : undefined
-          }
-          className={`katana-bubble relative z-[1] pl-3.5 pr-2.5 py-2 flex flex-col gap-1 min-h-[60px] transition-colors ${
-            isMidTypewriter ? 'cursor-pointer' : ''
-          }`}
-        >
-          <div className="relative z-[2] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span
-                style={{ color: 'var(--katana-accent)' }}
-                className="font-mono-num text-[9.5px] font-extrabold tracking-[0.14em] uppercase whitespace-nowrap truncate"
-              >
-                SHIRO · {facetTag}
+
+        <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold text-[#fafafa] shrink-0 pr-0.5">
+                Shiro
               </span>
-              {isMidTypewriter && (
-                <span className="font-mono-num text-[9px] font-bold text-[#FDE68A] opacity-80 whitespace-nowrap hidden sm:inline">
-                  [CLICK TO CUT]
-                </span>
-              )}
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#a1a1aa] shrink-0">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${isYandere ? 'bg-[#ef4444]' : 'bg-[#6366f1]'}`}
+                />
+                {FACET_LABELS[facet]}
+              </span>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              {reaction?.badgeSym && (
-                <div
-                  data-testid="shiro-move-badge"
-                  style={{
-                    borderColor: `${reaction.badgeColor}88`,
-                    backgroundColor: `${reaction.badgeColor}20`,
-                    color: reaction.badgeColor,
-                  }}
-                  className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] border font-mono-num text-[10px] font-extrabold whitespace-nowrap"
-                  title={lang === 'en' ? `Last move: ${reaction.badgeLabel}` : `Nước vừa đi: ${reaction.badgeLabel}`}
-                >
-                  <span>{reaction.badgeSym}</span>
-                  <span className="hidden sm:inline font-sans font-bold text-[9.5px] tracking-wide">
-                    {reaction.badgeLabel}
-                  </span>
-                </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {onUploadCustomPortrait && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUploadCustomPortrait(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-testid="shiro-upload-portrait-btn"
+                    onClick={() => fileInputRef.current?.click()}
+                    title="Đổi ảnh/clip Shiro tùy chỉnh"
+                    aria-label="Đổi ảnh/clip Shiro tùy chỉnh"
+                    className="w-7 h-7 rounded-lg text-[#9ca3af] hover:text-[#f4f4f5] hover:bg-[#222631] flex items-center justify-center cursor-pointer transition-colors"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                  </button>
+                </>
               )}
 
               {onToggleSfxBlip && (
                 <button
                   type="button"
                   data-testid="shiro-sfx-blip-toggle"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleSfxBlip();
-                  }}
-                  aria-label={sfxBlip ? 'Mute Shiro voice blips' : 'Enable Shiro voice blips'}
-                  title={
+                  onClick={onToggleSfxBlip}
+                  aria-label={sfxBlip ? 'Mute voice blips' : 'Unmute voice blips'}
+                  title={sfxBlip ? 'Voice blips: ON' : 'Voice blips: OFF'}
+                  className={`w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-colors ${
                     sfxBlip
-                      ? lang === 'en'
-                        ? 'Voice Blip: ON'
-                        : 'Tiếng thoại: BẬT'
-                      : lang === 'en'
-                        ? 'Voice Blip: OFF'
-                        : 'Tiếng thoại: TẮT'
-                  }
-                  className={`w-5 h-5 rounded-[3px] border flex items-center justify-center cursor-pointer transition-colors ${
-                    sfxBlip
-                      ? 'bg-[#291724] border-[#F472B6]/65 text-[#F9A8D4]'
-                      : 'bg-[#090C14] border-[#EDEAE4]/15 text-[#64748B] hover:text-[#CBD5E1]'
+                      ? 'bg-[#6366f1]/20 text-[#a5b4fc]'
+                      : 'text-[#9ca3af] hover:text-[#f4f4f5] hover:bg-[#222631]'
                   }`}
                 >
-                  {sfxBlip ? <Volume2 className="w-2.5 h-2.5" /> : <VolumeX className="w-2.5 h-2.5" />}
+                  {sfxBlip ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
                 </button>
               )}
             </div>
           </div>
 
-          <p className="relative z-[2] text-[12.5px] leading-snug text-[#F8F5EF] font-medium min-w-0 break-words">
-            {renderedSpans.map((g, i) => {
-              if (g.effect === 'shake') {
-                return (
-                  <span key={i} className="shiro-tag-shake">
-                    {g.text}
-                  </span>
-                );
-              }
-              if (g.effect === 'wave') {
-                return (
-                  <span key={i} className="shiro-tag-wave">
-                    {g.text}
-                  </span>
-                );
-              }
-              if (g.effect === 'glitch') {
-                return (
-                  <span key={i} className="shiro-tag-glitch">
-                    {g.text}
-                  </span>
-                );
-              }
-              return <React.Fragment key={i}>{g.text}</React.Fragment>;
-            })}
-            <span aria-hidden="true" className="katana-caret" />
-            {cutFlash && (
+          <div className="relative min-w-0">
+            {/* Sharp Katana ZERO speech pointer linking portrait -> box */}
+            <span
+              aria-hidden="true"
+              className={`absolute -left-[4px] top-3.5 w-2 h-2 rotate-45 z-10 ${
+                isYandere ? 'bg-[#ef4444]' : 'bg-[#6366f1]'
+              }`}
+            />
+            <div
+              data-testid="shiro-coach-bubble"
+              onClick={handleBubbleClick}
+              role={isMidTypewriter ? 'button' : undefined}
+              tabIndex={isMidTypewriter ? 0 : undefined}
+              title={isMidTypewriter ? (lang === 'en' ? 'Click to cut in' : 'Nhấn để ngắt lời') : undefined}
+              onKeyDown={(e) => {
+                if (isMidTypewriter && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  handleBubbleClick();
+                }
+              }}
+              className={`shiro-katana-box ${isYandere ? 'shiro-katana-box-yandere' : ''} ${
+                cutFlash ? 'shiro-box-settle' : ''
+              } pl-3 pr-4 py-2.5 text-[13.5px] leading-relaxed text-[#fafafa] break-words min-h-[2.75rem] ${
+                isMidTypewriter ? 'cursor-pointer' : ''
+              }`}
+            >
+              {cutFlash && (
+                <span
+                  aria-hidden="true"
+                  data-testid="shiro-interrupt-flash"
+                  className="shiro-slash-overlay"
+                />
+              )}
+              <div className="relative z-[1]">
+                {renderKatanaGroups(renderedSpans)}
+                {isMidTypewriter && <span aria-hidden="true" className="shiro-type-cursor" />}
+              </div>
+            </div>
+          </div>
+
+          {reaction?.badgeSym && (
+            <div className="pt-0.5">
               <span
-                data-testid="shiro-interrupt-flash"
-                className="ml-1 font-mono-num text-[11px] font-extrabold text-[#FB7185] shiro-interrupt-flash inline-block"
+                data-testid="shiro-move-badge"
+                className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#9ca3af]"
               >
-                —!
+                <span className="font-mono-num font-semibold text-[#f4f4f5]">{reaction.badgeSym}</span>
+                <span>{reaction.badgeLabel}</span>
               </span>
-            )}
-          </p>
+            </div>
+          )}
         </div>
       </div>
     </div>

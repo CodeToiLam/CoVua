@@ -1,25 +1,27 @@
 # CODE_MAP — Shiro
 
-Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web React/TypeScript ↔ Python Desktop PyQt6 ↔ SQLite `memory.db` v5 ↔ Lichess Gate & Ollama/NIM). Mọi khoảng dòng được trích từ AST thực tế sau đợt nâng cấp **Shiro v4.6**.
+Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web React/TypeScript ↔ Python Desktop PyQt6 ↔ SQLite `memory.db` v5 ↔ Lichess Gate & Ollama/NIM). Mọi khoảng dòng được trích từ AST thực tế sau đợt nâng cấp **Shiro v4.7**.
 
 ## 1. Sơ đồ kiến trúc & luồng dữ liệu
 
 ```text
 +------------------------------------------------------------------------------+
 |                              SHIRO WEB (React/TS)                            |
-|  index.html -> src/App.tsx (Board / Overlay / Gate & API / Brain & Suite)    |
+|  index.html -> src/App.tsx (3-Zone Icon Rail: Board / Overlay / Gate / Brain)|
 |   ├─ src/components/board/ShiroCoachBubble.tsx + ShiroLayeredAvatar.tsx      |
-|   │   └─ 14 WebP Alpha Clips (/assets/shiro_clips/) / 60fps Layered SVG      |
-|   ├─ src/components/modals/GameModals.tsx (Post-Game Mini Review + Grudge)   |
-|   ├─ src/components/tabs/{GlassOverlayWorkspace,BrainSuitePanel,             |
-|   │                        CommandHubDock,GateApiPanel}.tsx                  |
-|   └─ src/engine/* (Single Source of Truth cho TS + Vitest/node:test)         |
+|   │   └─ 14 WebP Clips / 12 DiceBear Lorelei SVGs (public/assets/shiro_*)   |
+|   ├─ src/components/board/{ChessBoardView,GameSidebar,HumiliationPanel}.tsx  |
+|   ├─ src/components/modals/{GameModals,LocalExportModal,SettingsDrawer}.tsx  |
+|   ├─ src/components/tabs/{CommandHubDock,GlassOverlayWorkspace,              |
+|   │                        DesktopOverlayLivePreview,BrainSuitePanel,          |
+|   │                        GateApiPanel}.tsx                                 |
+|   └─ src/engine/* + shared_overlay_ui_spec.json (Single Source of Truth)     |
 +--------------------------------------+---------------------------------------+
                                        |  node scripts/verify_parity.mjs
                                        |  (maxErr=0.00e+0 + ast.parse)
 +--------------------------------------v---------------------------------------+
 |                       SHIRO DESKTOP (Python / PyQt6)                         |
-|  chess_assistant.py (11,588 dòng)                                            |
+|  chess_assistant.py (11,811 dòng, đọc shared_overlay_ui_spec.json)           |
 |   ├─ Vision: BrowserChessDetector -> BoardVision (template + Hungarian)      |
 |   ├─ Engine: StockfishCore + MaiaPolicy + HybridReranker + HumanMoveSelector |
 |   ├─ Memory: AdaptiveMemory (SQLite WAL, memory.db user_version = 5)         |
@@ -27,7 +29,7 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 |   │          ├─ v4: player_relationships, episodic_memories (LRU 80/100)     |
 |   │          └─ v5: weakness_puzzles (LRU 120) + weakness_profile_json       |
 |   ├─ UI: GlassFrameWindow ("Shiro") + LogDrawerWindow ("Shiro")              |
-|   │      + ShiroAvatarWidget (QMovie CacheAll WebP + cached QPainter)        |
+|   │      + ShiroAvatarWidget (QMovie CacheAll WebP + DiceBear QSvgRenderer)  |
 |   └─ Worker: AssistantController -> HumanAutoPlayer / local_upgrade_bridge   |
 +---------------------+--------------------------------+-----------------------+
                       |                                |
@@ -42,7 +44,7 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 
 ## 2. Chỉ mục chi tiết theo khoảng dòng (Line-Range Index)
 
-### `chess_assistant.py` (11,588 dòng)
+### `chess_assistant.py` (11,811 dòng)
 
 | Thành phần | Dòng | Vai trò |
 |---|---:|---|
@@ -62,12 +64,12 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 | `VisionObservation` / `_hungarian_min_cost` | 4125–4174 | Khớp quân bằng thuật toán Hungarian |
 | `HumanAutoPlayer` | 4195–4685 | Thực thi chuột tự động + cầu nối `local_upgrade_bridge` |
 | `solve_piece_types` / `BoardVision` | 4689–6344 | Nhận diện 64 ô bằng template & kiểm tra logic |
-| `_format_mode_label`, `_set_style_if_changed`, `_set_text_if_changed` | 6347–6371 | Chống re-render thừa Qt (bảo vệ FPS) |
-| `LichessMiniBoardWidget` | 6374–6442 | Bàn cờ thu nhỏ Live Spectator |
-| `ShiroAvatarWidget` | 6445–6675 | Dual-mode `QMovie(CacheAll)` `.webp` alpha + cached `QPainter` Anime fallback |
-| `LogDrawerWindow` | 6679–7813 | Cửa sổ `"Shiro"` chứa các Tab điều khiển, Tab 3 `Shiro Brain`, nút `btn_grudge_puzzle` |
-| `BoardCanvasOverlay` | 7816–8029 | Lớp vẽ mũi tên ý định trong suốt lên bàn cờ |
-| `GlassFrameWindow` | 8032–8718 | Khung kính chính `"Shiro"` đính kèm bàn cờ |
+| `_format_mode_label`, `_set_style_if_changed`, `_set_text_if_changed`, `_load_shared_overlay_ui_spec` | 6347–6420 | Chống re-render thừa Qt + đồng bộ Dark Zinc từ `shared_overlay_ui_spec.json` |
+| `LichessMiniBoardWidget` | 6423–6491 | Bàn cờ thu nhỏ Live Spectator |
+| `ShiroAvatarWidget` | 6494–6698 | Dual-mode `QMovie(CacheAll)` `.webp` alpha + DiceBear Lorelei SVG (`QSvgRenderer`/`QPixmap`) |
+| `LogDrawerWindow` | 6699–7865 | Cửa sổ `"Shiro"` Fluent Dark Zinc (`shared_overlay_ui_spec.json`) |
+| `BoardCanvasOverlay` | 7868–8205 | Lớp vẽ mũi tên ý định trong suốt lên bàn cờ (nét `7px`) |
+| `GlassFrameWindow` | 8207–8780 | Khung kính chính `"Shiro"` Fluent Dark Zinc đính kèm bàn cờ |
 | `AssistantController` | 8723–11409 | Bộ điều phối luồng Vision / Brain / AutoPlayer / Lichess / Shiro |
 | `_LocalOllamaLifecycle` | 11412–11554 | Quản lý vòng đời tiến trình Ollama cục bộ |
 
@@ -96,6 +98,7 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 | `shiro_nim_client.py` (2,487) | `ShuffleBag` (218–237), `strip_thinking_blocks` (341–350), `detect_sweet_trap` (375–395), `classify_fading_memory` (398–436), `extract_caissa_lite_fact` (478–601), `NimModelCircuitBreaker` (644–725), `build_offline_shiro_reply` (1084–1239), `ShiroQuotaGuard` (1242–1286), `build_shiro_payload` (1374–1579), `_NimKeepAliveClient` (1663–1815), `stream_shiro_thought` (1828–2084), `probe_local_llm` (2146–2217), `stream_local_llm_thought` (2238–2398), `stream_hybrid_shiro_thought` (2401–2478) |
 | `shiro_neural_core.py` (430) | `build_sensory_vector` (123–146), `ShiroNeuralCore` (149–430) |
 | `shiro_avatar_director.py` (241) | `normalize_avatar_facet` (68–70), `compute_blink_interval_ms` (73–77), `detect_fx_from_text` (80–86), `resolve_reaction_clip_id` (89–108), `resolve_mouth_shape` (111–124), `ShiroAvatarDirector` (140–241) |
+| `shiro_commentary_director.py` (373) | `DIALOGUE_SCHEMA_VERSION` (`4.7.0`), `ShiroCommentaryDirector` (108–340), `compute_silence_cooldown_ply` (44–47), `find_banned_dialogue_terms` (50–52), `build_v47_system_prompt` (343–372) |
 | `local_upgrade_bridge.py` (1,521) | `verify_vision_sanity` (88–155), `PanicKillSwitchMonitor` (158–261), `find_chat_input_box` (684–714), `execute_arm_command` (943–1052), `sketch_intent_arrows` (1061–1154), `install_ballistic_mouse_upgrade` (1158–1367), `find_stockfish_universal` (1411–1443), `resolve_local_maia3_dir` (1446–1474) |
 | `generate_phantom_icon.py` (220) | `_sample_phantom_crest` (58–142), `generate_phantom_ico` (194–214) |
 
@@ -103,23 +106,32 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 
 | File (Số dòng) | Điểm neo chính (Dòng) |
 |---|---|
-| `src/App.tsx` (4,085) | `App` (190), `handleShiroInterrupt` (388), `runAsyncAnalysis` (866), `triggerBotTurn` (878), `startNewGame` (1790), `handlePlayerMove` (1938), `handleUndo` (2236), `handleResign` (2283), `handlePlayerReaction` (2811), `handleSendShiroChat` (2894), `handleToggleLichessGate` (3404) |
-| `src/components/board/ShiroLayeredAvatar.tsx` | Dual-mode 14 WebP Alpha Clips + Layered Anime SVG Portrait 60 FPS (thở `sin(t)`, tóc mái trễ pha, chớp mắt `3.2–5.5s`, 3 khẩu hình) |
-| `src/components/board/ShiroCoachBubble.tsx` | Bóng thoại Katana ZERO, typewriter + `sfx_blip` lip-sync + `ShiroAvatarSvg` |
+| `src/App.tsx` (4,002) | `App`, bố cục 3 vùng Dark Zinc (`52px` Icon Rail + Board + `360px` Right Panel), English default `chatLang = 'en'` |
+| `src/components/board/ShiroLayeredAvatar.tsx` | Dual-mode 14 WebP Alpha Clips + 12 DiceBear Lorelei SVGs (`public/assets/shiro_portraits/`) + upload ảnh tùy chỉnh |
+| `src/components/board/ShiroCoachBubble.tsx` (510) | Bóng thoại Katana ZERO mượt (per-word `[shake]`, `[wave]`, `[glitch]`, `[whisper]`, `[accent]`), `sfx_blip`, hỗ trợ streaming AI cục bộ |
+| `src/components/board/ChessBoardView.tsx` (411) | Bàn cờ tương tác + thanh Eval Bar mảnh `12px` chuẩn Dark Zinc |
+| `src/components/board/GameSidebar.tsx` (247) | Cột phải cố định `360px` gồm 3 khối gọn gàng (`#121215`/`#18181b`/`#27272a`) |
 | `src/components/modals/GameModals.tsx` | `Post-Game Mini Review` & nút **Sửa sai cùng Shiro (Grudge Puzzle)** |
-| `src/components/tabs/GlassOverlayWorkspace.tsx` (909) | Không gian Overlay mô phỏng kèm tab chat Shiro Katana ZERO |
-| `src/components/tabs/BrainSuitePanel.tsx` (679) | Bảng Brain, Soul, Neural Core & xuất bộ mã Python |
-| `src/components/tabs/CommandHubDock.tsx` (269) | Thanh điều hướng trung tâm thương hiệu **Shiro** |
+| `src/components/modals/SettingsDrawer.tsx` (285) | Ngăn kéo Settings Dark Zinc chứa các thanh trượt chuyên sâu |
+| `src/components/tabs/CommandHubDock.tsx` (223) | Thanh Icon Rail dọc `52px` (desktop) & top bar 4 tab (mobile) |
+| `src/components/tabs/DesktopOverlayLivePreview.tsx` (424) | Bản xem trước Desktop Windows 11 1:1 dùng `SHARED_OVERLAY_UI_SPEC`, slider độ mờ, facet/scenario tester & xuất patch JSON |
+| `src/components/tabs/GlassOverlayWorkspace.tsx` (954) | Không gian Overlay (`1:1 Preview` mặc định / `Live ROI & Logs`) |
+| `src/components/tabs/BrainSuitePanel.tsx` | Bảng Brain, Soul, Neural Core & xuất bộ mã Python |
 | `src/components/tabs/GateApiPanel.tsx` | Cấu hình Lichess Gate & API |
-| `src/engine/humanMimicry.ts` (1,613) | `HumanMimicrySession` (218), `hashSeedUint32` (1353), `mulberry32` (1372), `boxMullerNormal` (1382), `computeNormalizedEntropy` (1388), `computeHumanThinkClockV46` (1423), `computeWeaknessExploitBiasV46` (1574) |
-| `src/engine/chessCore.ts` (1,275) | `evaluateBoardCp` (332), `extractTacticalMotifs` (555), `analyzePosition` (700), `shouldCaptureWeaknessPuzzle` (1073), `TacticalMotifClassifier` (1141) |
-| `src/engine/shiroRelationalMemory.ts` (1,165) | `resolveRelationshipTier` (195), `recordGameBondAndEpisode` (660), `pickGrudgeRoastLine` (977), `computeEbbinghausNextDue` (985), `recordWeaknessPuzzle` (1015), `listDueWeaknessPuzzles` (1074), `gradeWeaknessPuzzle` (1089) |
-| `src/engine/shiroFacetsPlan.ts` (668) | `FacetController` (300), `buildGreedyShortPlan` (478), `evaluatePlanContinuity` (566), `translateIfLineEn` (634) |
-| `src/engine/shiroAvatarDirector.ts` (269) | `computeBlinkIntervalMs` (90), `detectFxFromText` (97), `resolveReactionClipId` (106), `resolveMouthShape` (143), `ShiroAvatarDirector` (154) |
-| `src/engine/shiroNeuralCore.ts` (569) | `buildSensoryVector` (166), `ShiroNeuralCore` (182), `loadNeuralCore` (515), `saveNeuralCore` (530) |
-| `src/engine/shiroTalkEngine.ts` (2,012) | `NimModelCircuitBreaker` (53), `buildShiroNimPayload` (987), `buildOfflineShiroReply` (1426), `streamShiroThought` (1837) |
-| `src/engine/shiroIntentArrows.ts` (268) | `shouldAutoSketchArrows` (43), `buildArrowLineWaypoints` (63), `buildIntentArrowsFromPosition` (155) |
-| `src/engine/pythonSuiteGenerator.ts` (215) | `PYTHON_SUITE_META` (36), `buildPythonSuiteFromSources` (151), `loadUpgradedPythonSuite` (211) |
+| `src/engine/overlayUiSpec.ts` (63) | Kiểu mạnh `SHARED_OVERLAY_UI_SPEC` & `buildOverlayConfigPatch` đọc từ `shared_overlay_ui_spec.json` |
+| `src/engine/shiroDialogueTags.ts` (272) | Bộ phân tích tag Katana ZERO + `sanitizeLocalAiDialogue` (lọc bracket dở khi streaming Ollama) |
+| `src/engine/shiroDialogueTags.test.ts` (127) | Unit tests tag Katana ZERO, streaming safety & nhịp dấu câu |
+| `src/engine/humanMimicry.ts` | `HumanMimicrySession`, `hashSeedUint32`, `mulberry32`, `boxMullerNormal`, `computeNormalizedEntropy`, `computeHumanThinkClockV46`, `computeWeaknessExploitBiasV46` |
+| `src/engine/chessCore.ts` | `evaluateBoardCp`, `extractTacticalMotifs`, `analyzePosition`, `shouldCaptureWeaknessPuzzle`, `TacticalMotifClassifier` |
+| `src/engine/shiroRelationalMemory.ts` | `resolveRelationshipTier`, `recordGameBondAndEpisode`, `pickGrudgeRoastLine`, `computeEbbinghausNextDue`, `recordWeaknessPuzzle`, `listDueWeaknessPuzzles`, `gradeWeaknessPuzzle` |
+| `src/engine/shiroFacetsPlan.ts` | `FacetController`, `buildGreedyShortPlan`, `evaluatePlanContinuity`, `translateIfLineEn` |
+| `src/engine/shiroAvatarDirector.ts` | `computeBlinkIntervalMs`, `detectFxFromText`, `resolveReactionClipId`, `resolveMouthShape`, `ShiroAvatarDirector` |
+| `src/engine/shiroCommentaryDirector.ts` (401) | `DIALOGUE_SCHEMA_VERSION` (`4.7.0`), `ShiroCommentaryDirector`, `buildV47SystemPrompt`, `findBannedDialogueTerms`, đọc `shared_shiro_dialogue_bank_v47.json` |
+| `src/engine/shiroNeuralCore.ts` | `buildSensoryVector`, `ShiroNeuralCore`, `loadNeuralCore`, `saveNeuralCore` |
+| `src/engine/shiroTalkEngine.ts` | `NimModelCircuitBreaker`, `buildShiroNimPayload` (`commentaryTier`/`useFewShotV47`), `buildOfflineShiroReply`, `streamShiroThought` |
+| `src/engine/shiroIntentArrows.ts` | `shouldAutoSketchArrows`, `buildArrowLineWaypoints`, `buildIntentArrowsFromPosition` |
+| `src/engine/pythonSuiteGenerator.ts` | `PYTHON_SUITE_META`, `buildPythonSuiteFromSources`, `loadUpgradedPythonSuite` |
+| `scripts/generate_shiro_portraits.mjs` (93) | Sinh 12 SVG DiceBear Lorelei dùng chung cho Web & PyQt6 |
 
 ## 3. Bảng đối chiếu Parity 1-1 (Python ↔ TypeScript)
 
@@ -130,6 +142,7 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 | **Grudge Puzzles v5 & Ebbinghaus** | `shiro_facets_plan.py`: `ensure_relational_schema_v5`, `db_*_weakness_puzzle*` | `src/engine/shiroRelationalMemory.ts`: `recordWeaknessPuzzle`, `listDueWeaknessPuzzles`, `gradeWeaknessPuzzle` | Marker schema `user_version = 5`, LRU 120 |
 | **Vi mạch 24 nơ-ron LTC + LIF** | `shiro_neural_core.py`: `ShiroNeuralCore` | `src/engine/shiroNeuralCore.ts`: `ShiroNeuralCore` | Thực thi chéo `maxErr=0.00e+0` |
 | **Avatar VTuber 14 WebP + Fallback** | `shiro_avatar_director.py`: `ShiroAvatarDirector`, `compute_blink_interval_ms` | `src/engine/shiroAvatarDirector.ts`: `ShiroAvatarDirector`, `computeBlinkIntervalMs` | 14 clips + chuyển trạng thái + blink `maxErr=0.00e+0` |
-| **LLM Payload & Prompt Grounding** | `shiro_nim_client.py`: `build_shiro_payload` (`weakness_motif_tag`, `best_fix_move`) | `src/engine/shiroTalkEngine.ts`: `buildShiroNimPayload` | Hằng số + marker grounding |
+| **Natural Commentary v4.7** | `shiro_commentary_director.py`: `ShiroCommentaryDirector`, `build_v47_system_prompt` | `src/engine/shiroCommentaryDirector.ts`: `ShiroCommentaryDirector`, `buildV47SystemPrompt` | Bank `shared_shiro_dialogue_bank_v47.json` + thực thi chéo `maxErr=0.00e+0` |
+| **LLM Payload & Prompt Grounding** | `shiro_nim_client.py`: `build_shiro_payload` (`weakness_motif_tag`, `best_fix_move`, `commentary_tier`, `use_few_shot_v47`) | `src/engine/shiroTalkEngine.ts`: `buildShiroNimPayload` | Hằng số + marker grounding |
 | **4 Facets & Short-Horizon Plan** | `shiro_facets_plan.py`: `FacetController`, `build_greedy_short_plan` | `src/engine/shiroFacetsPlan.ts`: `FacetController`, `buildGreedyShortPlan` | Hằng số + marker |
 | **Bộ xuất Python Suite** | Các file `.py` & `build.bat` gốc | `src/engine/pythonSuiteGenerator.ts` | `ast.parse` cho toàn bộ file `.py` sinh ra |

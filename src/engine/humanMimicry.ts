@@ -437,19 +437,19 @@ export class HumanMimicrySession {
       isFastReflex = true;
       mouseUrgency = 1.68;
       factors.push('Mate1Snap');
-    } else if (isEarlyOpening || (isBook && mvNum <= 12)) {
-      const opMean = (mvNum <= 2 ? 0.34 : 0.44) * p.speedFactor;
-      rawSec = this.sampleExGauss(opMean);
-      pacingTagVi = mvNum <= 2 ? 'Mở đầu quen tay' : 'Tủ khai cuộc điên cuồng';
+    } else if (isEarlyOpening || (isBook && mvNum <= 8)) {
+      const opMean = mvNum <= 1 ? 1.25 : 2.1 * p.speedFactor;
+      rawSec = clamp(this.sampleLogNorm(opMean, 0.22), mvNum <= 1 ? 0.9 : 1.2, mvNum <= 1 ? 1.7 : 3.2);
+      pacingTagVi = mvNum <= 1 ? 'Mở màn tự nhiên' : 'Khai cuộc trong sách';
+      isFastReflex = false;
+      mouseUrgency = mvNum <= 1 ? 1.28 : 1.18;
+      factors.push('BookOpening');
+    } else if ((isRecapture && mvNum >= 3 && top1Prob >= 0.82)) {
+      const obMean = 0.68 * p.speedFactor * clamp(tcScale ** 0.25, 0.8, 1.05);
+      rawSec = clamp(this.sampleExGauss(obMean), 0.45, 0.95);
+      pacingTagVi = 'Phản xạ ăn lại';
       isFastReflex = true;
-      mouseUrgency = mvNum <= 2 ? 1.58 : 1.46;
-      factors.push('FastOpening');
-    } else if ((isRecapture && top1Prob >= 0.62) || isEarlyCastle || isClearObvious) {
-      const obMean = (isRecapture ? 0.4 : 0.46) * p.speedFactor * clamp(tcScale ** 0.45, 0.55, 1.05);
-      rawSec = this.sampleExGauss(obMean);
-      pacingTagVi = isRecapture ? 'Phản xạ ăn lại' : isEarlyCastle ? 'Nhập thành nhanh' : 'Nước hiển nhiên';
-      isFastReflex = true;
-      mouseUrgency = isRecapture ? 1.54 : 1.42;
+      mouseUrgency = 1.48;
       factors.push('ObviousReflex');
     } else if (isOutOfBookCliff && sLeft >= 20) {
       this.didOutOfBookPause = true;
@@ -541,9 +541,11 @@ export class HumanMimicrySession {
     if (this.thinkHistorySec.length > 40) this.thinkHistorySec.shift();
     this.lastDelayFactors = factors.slice(0, 4);
 
-    // Web interactive delay stays snappy (210ms on fast reflexes up to 2850ms on deep tanks)
-    const minInteractive = isFastReflex ? 210 : 380;
-    const interactiveMs = Math.round(clamp(bounded * 1000 * fastDemoScale, minInteractive, 2850));
+    // Web interactive delay: preserve genuine human think rhythm on real games (no 0.45x crushing)
+    const minInteractive = isFastReflex ? 450 : 900;
+    const maxInteractive = sLeft < 15 ? 900 : 14000;
+    const effectiveScale = fastDemoScale !== undefined && fastDemoScale >= 0.85 ? fastDemoScale : 1.0;
+    const interactiveMs = Math.round(clamp(bounded * 1000 * effectiveScale, minInteractive, maxInteractive));
     return {
       thinkMs: interactiveMs,
       rawHumanSec: Number(bounded.toFixed(2)),
@@ -1254,21 +1256,33 @@ export function selectSafePremove(
 // v4.6: HUMAN THINK CLOCK (Log-Normal + Deterministic PRNG, 100% PY <-> TS Parity)
 // ==============================================================================
 
-export const THINK_CLOCK_SNAP_MIN_MS = 250;
-export const THINK_CLOCK_SNAP_MAX_MS = 650;
-export const THINK_CLOCK_RECAPTURE_PROB_MIN = 0.75;
+export const THINK_CLOCK_DEFAULT_REMAINING_MS = 180000;
+export const THINK_CLOCK_DEFAULT_INCREMENT_MS = 2000;
+export const THINK_CLOCK_SNAP_MIN_MS = 450;
+export const THINK_CLOCK_SNAP_MAX_MS = 950;
+export const THINK_CLOCK_RECAPTURE_PROB_MIN = 0.82;
+export const THINK_CLOCK_RECAPTURE_PLY_MIN = 4;
+export const THINK_CLOCK_FIRST_MOVE_MIN_MS = 900;
+export const THINK_CLOCK_FIRST_MOVE_MAX_MS = 1700;
+export const THINK_CLOCK_OPENING_MIN_MS = 1200;
+export const THINK_CLOCK_OPENING_MAX_MS = 3200;
+export const THINK_CLOCK_OPENING_PLY_MAX = 16;
+export const THINK_CLOCK_NORMAL_MIN_MS = 2500;
+export const THINK_CLOCK_NORMAL_MAX_MS = 6500;
+export const THINK_CLOCK_DEEP_TANK_MIN_MS = 7000;
+export const THINK_CLOCK_DEEP_TANK_MAX_MS = 14000;
+export const THINK_CLOCK_NORMAL_CLOCK_MIN_MS = 60000;
 export const THINK_CLOCK_DEEP_TANK_ENTROPY_MIN = 0.72;
 export const THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP = 35;
 export const THINK_CLOCK_DEEP_TANK_MULT_MIN = 2.2;
 export const THINK_CLOCK_DEEP_TANK_MULT_MAX = 3.5;
 export const THINK_CLOCK_BASE_MIN_MS = 300;
 export const THINK_CLOCK_BASE_MAX_MS = 14000;
-export const THINK_CLOCK_BASE_DIVISOR = 32.0;
+export const THINK_CLOCK_BASE_DIVISOR = 60.0;
 export const THINK_CLOCK_INC_WEIGHT = 0.7;
 export const THINK_CLOCK_TIME_SCRAMBLE_MS = 15000;
 export const THINK_CLOCK_TIME_SCRAMBLE_CAP_MS = 900;
 export const THINK_CLOCK_TIME_SCRAMBLE_FRAC = 0.08;
-export const THINK_CLOCK_FIRST_MOVE_MAX_MS = 1799;
 export const THINK_CLOCK_SAFETY_RESERVE_MS = 1500;
 export const THINK_CLOCK_IDLE_CHATTER_MIN_MS = 45000;
 export const THINK_CLOCK_DAYDREAM_PROB = 0.15;
@@ -1305,8 +1319,9 @@ export type ThinkClockMode = 'SNAP_MOVE' | 'LOG_NORMAL' | 'CRITICAL_DEEP_TANK' |
 export interface HumanThinkClockInput {
   fen: string;
   ply: number;
-  remainingMs: number;
-  incrementMs?: number;
+  remainingMs?: number | null;
+  incrementMs?: number | null;
+  untimed?: boolean;
   legalMoveCount?: number;
   inGambitBook?: boolean;
   isObviousRecapture?: boolean;
@@ -1421,8 +1436,23 @@ export function computeNormalizedEntropy(
 }
 
 export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThinkClockResult {
-  const remainingMs = Math.max(0, Number(input.remainingMs) || 0);
-  const incrementMs = Math.max(0, Number(input.incrementMs) || 0);
+  const isUntimed =
+    Boolean(input.untimed) ||
+    input.remainingMs === undefined ||
+    input.remainingMs === null ||
+    !Number.isFinite(Number(input.remainingMs));
+  const remainingMs = isUntimed
+    ? THINK_CLOCK_DEFAULT_REMAINING_MS
+    : Math.max(0, Number(input.remainingMs));
+  const incrementMs =
+    isUntimed ||
+    input.incrementMs === undefined ||
+    input.incrementMs === null ||
+    !Number.isFinite(Number(input.incrementMs))
+      ? isUntimed
+        ? THINK_CLOCK_DEFAULT_INCREMENT_MS
+        : 0
+      : Math.max(0, Number(input.incrementMs));
   const ply = Math.max(0, Math.trunc(Number(input.ply) || 0));
   const legalMoveCount = input.legalMoveCount !== undefined ? Math.max(1, Math.trunc(input.legalMoveCount)) : 20;
   const inGambitBook = Boolean(input.inGambitBook);
@@ -1476,11 +1506,20 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
   }
 
   const isSnap =
-    inGambitBook ||
     legalMoveCount === 1 ||
-    (isObviousRecapture && top1Prob > THINK_CLOCK_RECAPTURE_PROB_MIN);
+    (isObviousRecapture &&
+      ply >= THINK_CLOCK_RECAPTURE_PLY_MIN &&
+      top1Prob >= THINK_CLOCK_RECAPTURE_PROB_MIN);
+  const isFirstMove = !isSnap && ply <= 1;
+  const isOpeningBookMove =
+    !isSnap &&
+    !isFirstMove &&
+    ply <= THINK_CLOCK_OPENING_PLY_MAX &&
+    (inGambitBook || phase === 'opening');
   const isDeepTank =
     !isSnap &&
+    !isFirstMove &&
+    !isOpeningBookMove &&
     phase === 'middlegame' &&
     entropy > THINK_CLOCK_DEEP_TANK_ENTROPY_MIN &&
     gapCp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP;
@@ -1490,6 +1529,16 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
   if (isSnap) {
     mode = 'SNAP_MOVE';
     tierMs = THINK_CLOCK_SNAP_MIN_MS + uSnap * (THINK_CLOCK_SNAP_MAX_MS - THINK_CLOCK_SNAP_MIN_MS);
+  } else if (isFirstMove) {
+    mode = 'LOG_NORMAL';
+    tierMs =
+      THINK_CLOCK_FIRST_MOVE_MIN_MS +
+      uSnap * (THINK_CLOCK_FIRST_MOVE_MAX_MS - THINK_CLOCK_FIRST_MOVE_MIN_MS);
+  } else if (isOpeningBookMove) {
+    mode = 'LOG_NORMAL';
+    tierMs =
+      THINK_CLOCK_OPENING_MIN_MS +
+      uSnap * (THINK_CLOCK_OPENING_MAX_MS - THINK_CLOCK_OPENING_MIN_MS);
   } else {
     const sigma = facet === 'COLD_PRODIGY' ? THINK_CLOCK_COLD_PRODIGY_SIGMA : THINK_CLOCK_DEFAULT_SIGMA;
     if (isDeepTank) {
@@ -1499,16 +1548,22 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
         uTank * (THINK_CLOCK_DEEP_TANK_MULT_MAX - THINK_CLOCK_DEEP_TANK_MULT_MIN);
       const jitter = clamp(Math.exp(zNormal * (sigma * 0.45)), 0.85, 1.2);
       tierMs = baseMs * tankMult * jitter;
+      if (remainingMs > THINK_CLOCK_NORMAL_CLOCK_MIN_MS) {
+        tierMs = clamp(tierMs, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS);
+      }
     } else {
       const logNormMult = clamp(Math.exp(zNormal * sigma), 0.55, 1.95);
       tierMs = baseMs * logNormMult;
+      if (remainingMs > THINK_CLOCK_NORMAL_CLOCK_MIN_MS) {
+        tierMs = clamp(tierMs, THINK_CLOCK_NORMAL_MIN_MS, THINK_CLOCK_NORMAL_MAX_MS);
+      }
     }
   }
 
   let soulMult = 1.0;
   let daydreamAddedMs = 0;
   let triggerIdleChatter = false;
-  if (!isSnap) {
+  if (!isSnap && !isFirstMove && !isOpeningBookMove) {
     if (facet === 'YANDERE_BERSERK' || tilt >= 7.0) {
       soulMult = THINK_CLOCK_YANDERE_MULT;
     } else if (facet === 'TRICKSTER' && isTrapSacrifice) {
@@ -1529,6 +1584,10 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
   }
 
   let ms = tierMs * soulMult + daydreamAddedMs;
+
+  if (remainingMs > THINK_CLOCK_NORMAL_CLOCK_MIN_MS && isDeepTank) {
+    ms = clamp(ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS);
+  }
 
   if (timeScramble) {
     const scrambleCap = Math.min(

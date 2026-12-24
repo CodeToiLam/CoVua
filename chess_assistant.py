@@ -6371,6 +6371,55 @@ def _set_text_if_changed(widget, text: str):
         widget.setText(text)
 
 
+_DEFAULT_OVERLAY_UI_SPEC = {
+    "palette": {
+        "bgBase": "#09090b",
+        "bgSurface": "#121215",
+        "bgPanel": "#18181b",
+        "borderSubtle": "#27272a",
+        "textPrimary": "#fafafa",
+        "textMuted": "#a1a1aa",
+        "accentIndigo": "#6366f1",
+        "accentDanger": "#ef4444",
+        "accentSecondary": "#38bdf8",
+        "accentCandidate": "#f59e0b",
+    },
+    "layout": {
+        "overlayFrameRadiusPx": 12,
+        "cardRadiusPx": 10,
+    },
+    "arrows": {
+        "strokePx": 7,
+    },
+}
+
+
+def _load_shared_overlay_ui_spec() -> dict:
+    """Load shared_overlay_ui_spec.json so PyQt6 and Web Preview share identical Dark Zinc tokens."""
+    spec = {
+        "palette": dict(_DEFAULT_OVERLAY_UI_SPEC["palette"]),
+        "layout": dict(_DEFAULT_OVERLAY_UI_SPEC["layout"]),
+        "arrows": dict(_DEFAULT_OVERLAY_UI_SPEC["arrows"]),
+    }
+    try:
+        candidates = [
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared_overlay_ui_spec.json"),
+            os.path.join(os.getcwd(), "shared_overlay_ui_spec.json"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    for k in ("palette", "layout", "arrows"):
+                        if isinstance(raw.get(k), dict):
+                            spec[k].update(raw[k])
+                break
+    except Exception:
+        pass
+    return spec
+
+
 class LichessMiniBoardWidget(QWidget):
     """Compact live chessboard widget for the Lichess Bot Live Spectator Mirror."""
 
@@ -6443,29 +6492,31 @@ class LichessMiniBoardWidget(QWidget):
 
 
 class ShiroAvatarWidget(QWidget):
-    """Dual-mode Shiro VTuber avatar (QMovie CacheAll WebP alpha + cached QPainter anime fallback)."""
+    """Clean Portrait Stage avatar (QMovie CacheAll WebP alpha + shared artist portraits)."""
 
-    _PALETTES = {
-        "YANDERE_BERSERK": ("#fb7185", "#2b0a17", "#0f060d", "#f43f5e", "#fda4af", "#311226"),
-        "COLD_PRODIGY": ("#38bdf8", "#0b1d33", "#060b14", "#0ea5e9", "#bae6fd", "#16243b"),
-        "SLEEPY_DEREDERE": ("#c084fc", "#1d1233", "#0a0714", "#8b5cf6", "#e9d5ff", "#231a3a"),
-        "TRICKSTER": ("#f472b6", "#241226", "#0d0b14", "#ec4899", "#fde68a", "#241b31"),
+    _FACET_FILE_KEYS = {
+        "YANDERE_BERSERK": "yandere_berserk",
+        "COLD_PRODIGY": "cold_prodigy",
+        "SLEEPY_DEREDERE": "sleepy_deredere",
+        "TRICKSTER": "trickster",
     }
 
-    def __init__(self, size: int = 44, parent=None):
+    def __init__(self, size: int = 56, parent=None):
         super().__init__(parent)
-        self._size = max(32, int(size))
+        self._size = max(40, int(size))
         self.setFixedSize(self._size, self._size)
         self._director = _shiro_avatar.ShiroAvatarDirector("TRICKSTER") if _shiro_avatar else None
-        self._clip_dir = self._resolve_clip_dir()
+        self._clip_dir = self._resolve_asset_dir("shiro_clips")
+        self._portrait_dir = self._resolve_asset_dir("shiro_portraits")
+        self._custom_portrait_path = ""
         self._movie_label = QLabel(self)
         self._movie_label.setGeometry(0, 0, self._size, self._size)
         self._movie_label.setScaledContents(True)
         self._movie_label.hide()
         self._movie: QMovie | None = None
         self._active_clip_id = ""
-        self._fallback_cache: dict[tuple[str, str, bool], QPixmap] = {}
-        self._render_key: tuple[str, str, bool] = ("TRICKSTER", "closed", False)
+        self._portrait_cache: dict[tuple[str, str, bool, str], QPixmap] = {}
+        self._render_key: tuple[str, str, bool, str] = ("TRICKSTER", "closed", False, "")
         self._blink_count = 0
         self._is_blinking = False
         self._blink_timer = QTimer(self)
@@ -6473,18 +6524,24 @@ class ShiroAvatarWidget(QWidget):
         self._blink_timer.timeout.connect(self._on_blink_toggle)
         self._schedule_next_blink()
 
-    def _resolve_clip_dir(self) -> str:
+    def _resolve_asset_dir(self, subfolder: str) -> str:
         candidates = [
-            os.path.join(BASE_DIR, "public", "assets", "shiro_clips"),
-            os.path.join(BASE_DIR, "assets", "shiro_clips"),
+            os.path.join(BASE_DIR, "public", "assets", subfolder),
+            os.path.join(BASE_DIR, "assets", subfolder),
         ]
         meipass = getattr(sys, "_MEIPASS", "")
         if meipass:
-            candidates.insert(0, os.path.join(meipass, "public", "assets", "shiro_clips"))
+            candidates.insert(0, os.path.join(meipass, "public", "assets", subfolder))
         for c in candidates:
             if os.path.isdir(c):
                 return c
         return ""
+
+    def set_custom_portrait(self, file_path: str):
+        self._custom_portrait_path = str(file_path or "").strip()
+        self._portrait_cache.clear()
+        self._sync_state()
+        self.update()
 
     def _schedule_next_blink(self):
         self._blink_count += 1
@@ -6495,12 +6552,12 @@ class ShiroAvatarWidget(QWidget):
         self._blink_timer.start(ms)
 
     def _on_blink_toggle(self):
-        if self._movie is not None:
+        if self._movie is not None or self._custom_portrait_path:
             self._schedule_next_blink()
             return
         self._is_blinking = not self._is_blinking
         if self._is_blinking:
-            self._blink_timer.start(120)
+            self._blink_timer.start(125)
         else:
             self._schedule_next_blink()
         self._sync_state()
@@ -6534,7 +6591,7 @@ class ShiroAvatarWidget(QWidget):
             facet = "TRICKSTER"
             mouth = "closed"
 
-        if clip_id != self._active_clip_id:
+        if not self._custom_portrait_path and clip_id != self._active_clip_id:
             self._active_clip_id = clip_id
             clip_path = os.path.join(self._clip_dir, filename) if self._clip_dir else ""
             if clip_path and os.path.isfile(clip_path):
@@ -6556,121 +6613,84 @@ class ShiroAvatarWidget(QWidget):
                 self._movie_label.clear()
                 self._movie_label.hide()
 
+        if self._custom_portrait_path and self._movie is not None:
+            self._movie.stop()
+            self._movie.deleteLater()
+            self._movie = None
+            self._movie_label.clear()
+            self._movie_label.hide()
+
         if self._movie is None:
-            new_key = (facet, mouth, self._is_blinking)
+            new_key = (facet, mouth, self._is_blinking, self._custom_portrait_path)
             if new_key != self._render_key:
                 self._render_key = new_key
                 self.update()
 
-    def _build_cached_pixmap(self, facet: str, mouth: str, blinking: bool) -> QPixmap:
+    def _load_portrait_pixmap(self, facet: str, mouth: str, blinking: bool, custom_path: str) -> QPixmap:
         s = self._size
         pm = QPixmap(s, s)
         pm.fill(Qt.GlobalColor.transparent)
-        rim, bg_top, bg_bot, iris_mid, iris_bot, hair_sh = self._PALETTES.get(facet, self._PALETTES["TRICKSTER"])
+
+        target_path = ""
+        if custom_path and os.path.isfile(custom_path):
+            target_path = custom_path
+        elif self._portrait_dir:
+            fkey = self._FACET_FILE_KEYS.get(facet, "trickster")
+            expr = "blink" if blinking else ("talk" if mouth in ("open", "half") else "idle")
+            for ext in ("png", "webp", "svg"):
+                cand = os.path.join(self._portrait_dir, f"{fkey}_{expr}.{ext}")
+                if os.path.isfile(cand):
+                    target_path = cand
+                    break
+
+        src_pm = QPixmap()
+        if target_path:
+            if target_path.lower().endswith(".svg"):
+                try:
+                    from PyQt6.QtSvg import QSvgRenderer
+                    renderer = QSvgRenderer(target_path)
+                    if renderer.isValid():
+                        svg_pm = QPixmap(s, s)
+                        svg_pm.fill(Qt.GlobalColor.transparent)
+                        sp = QPainter(svg_pm)
+                        sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+                        renderer.render(sp)
+                        sp.end()
+                        src_pm = svg_pm
+                except Exception:
+                    src_pm = QPixmap(target_path)
+            else:
+                src_pm = QPixmap(target_path)
+
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        sc = s / 120.0
-        p.scale(sc, sc)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0.5, 0.5, s - 1.0, s - 1.0), 12.0, 12.0)
+        p.setClipPath(clip)
+        p.fillRect(QRectF(0, 0, s, s), QColor("#18181b"))
 
-        # Chamfered Katana frame background
-        frame = QPainterPath()
-        frame.moveTo(10, 2); frame.lineTo(118, 2); frame.lineTo(118, 110)
-        frame.lineTo(110, 118); frame.lineTo(2, 118); frame.lineTo(2, 10); frame.closeSubpath()
-        bg = QLinearGradient(0, 0, 120, 120)
-        bg.setColorAt(0.0, QColor(bg_top))
-        bg.setColorAt(1.0, QColor(bg_bot))
-        p.fillPath(frame, QBrush(bg))
+        if not src_pm.isNull():
+            scaled = src_pm.scaled(s, s, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            dx = (scaled.width() - s) // 2
+            dy = 0
+            p.drawPixmap(0, 0, scaled, dx, dy, s, s)
 
-        # Back cascading hair
-        hair_grad = QLinearGradient(0, 12, 0, 116)
-        hair_grad.setColorAt(0.0, QColor("#f8fafc"))
-        hair_grad.setColorAt(0.7, QColor("#d8d8ea"))
-        hair_grad.setColorAt(1.0, QColor(hair_sh))
-        p.setPen(QPen(QColor("#0b0d14"), 3.0))
-        p.setBrush(QBrush(hair_grad))
-        back = QPainterPath()
-        back.moveTo(18, 116); back.quadTo(12, 54, 60, 14); back.quadTo(108, 54, 102, 116); back.closeSubpath()
-        p.drawPath(back)
-
-        # Blazer collar & diamond tie
-        p.setBrush(QColor("#151926"))
-        p.drawRoundedRect(QRectF(26, 94, 68, 26), 12, 12)
-        tie = QPolygonF([QPointF(60, 99), QPointF(66, 108), QPointF(60, 116), QPointF(54, 108)])
-        p.setBrush(QColor(iris_mid))
-        p.drawPolygon(tie)
-
-        # Face
-        p.setBrush(QColor("#fff2ea"))
-        p.drawEllipse(QRectF(31, 30, 58, 59))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(251, 113, 133, 60 if facet == "COLD_PRODIGY" else 110))
-        p.drawEllipse(QRectF(33, 67, 13, 6))
-        p.drawEllipse(QRectF(74, 67, 13, 6))
-
-        # Eyes
-        if blinking:
-            p.setPen(QPen(QColor("#110e1c"), 3.2))
-            p.drawArc(QRectF(37, 59, 16, 8), 200 * 16, 140 * 16)
-            p.drawArc(QRectF(67, 59, 16, 8), 200 * 16, 140 * 16)
-        else:
-            p.setPen(QPen(QColor("#0b0d14"), 2.6))
-            p.setBrush(QColor("#fffdf9"))
-            p.drawEllipse(QRectF(36, 54, 17, 14))
-            p.drawEllipse(QRectF(67, 54, 17, 14))
-            ig = QLinearGradient(0, 55, 0, 68)
-            ig.setColorAt(0.0, QColor(iris_mid))
-            ig.setColorAt(1.0, QColor(iris_bot))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(ig))
-            p.drawEllipse(QRectF(40, 55.5, 9.5, 11))
-            p.drawEllipse(QRectF(71, 55.5, 9.5, 11))
-            p.setBrush(QColor("#120c1f"))
-            pr = 2.1 if facet == "YANDERE_BERSERK" else 3.0
-            p.drawEllipse(QPointF(44.8, 61.0), pr, pr)
-            p.drawEllipse(QPointF(75.8, 61.0), pr, pr)
-            p.setBrush(QColor("#ffffff"))
-            p.drawEllipse(QPointF(42.5, 58.2), 1.9, 1.9)
-            p.drawEllipse(QPointF(73.5, 58.2), 1.9, 1.9)
-
-        # Mouth (3 visemes)
-        p.setPen(QPen(QColor("#1e0a16"), 2.2))
-        if mouth == "open":
-            p.setBrush(QColor("#701a32"))
-            p.drawEllipse(QRectF(53, 75, 14, 10))
-        elif mouth == "half":
-            p.setBrush(QColor("#701a32"))
-            p.drawEllipse(QRectF(54.5, 76.5, 11, 5.5))
-        else:
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawArc(QRectF(53, 73, 14, 8), 205 * 16, 130 * 16)
-
-        # Front bangs + hairpin
-        p.setPen(QPen(QColor("#0b0d14"), 2.6))
-        p.setBrush(QBrush(hair_grad))
-        bangs = QPolygonF([
-            QPointF(24, 54), QPointF(33, 30), QPointF(42, 50), QPointF(51, 28),
-            QPointF(60, 48), QPointF(69, 28), QPointF(78, 50), QPointF(87, 30),
-            QPointF(96, 54), QPointF(88, 22), QPointF(60, 14), QPointF(32, 22),
-        ])
-        p.drawPolygon(bangs)
-        pin = QPolygonF([QPointF(76, 30), QPointF(83, 21), QPointF(87, 31), QPointF(94, 24), QPointF(89, 36)])
-        p.setBrush(QColor(rim))
-        p.drawPolygon(pin)
-
-        # Neon rim border
+        p.setClipping(False)
+        border_col = "#ef4444" if facet == "YANDERE_BERSERK" else "#27272a"
+        p.setPen(QPen(QColor(border_col), 1.2))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(rim), 3.0))
-        p.drawPath(frame)
+        p.drawRoundedRect(QRectF(0.6, 0.6, s - 1.2, s - 1.2), 12.0, 12.0)
         p.end()
         return pm
 
     def paintEvent(self, _event):
         if self._movie is not None:
             return
-        pm = self._fallback_cache.get(self._render_key)
+        pm = self._portrait_cache.get(self._render_key)
         if pm is None:
-            pm = self._build_cached_pixmap(*self._render_key)
-            self._fallback_cache[self._render_key] = pm
+            pm = self._load_portrait_pixmap(*self._render_key)
+            self._portrait_cache[self._render_key] = pm
         p = QPainter(self)
         p.drawPixmap(0, 0, pm)
 
@@ -6696,9 +6716,9 @@ class LogDrawerWindow(QWidget):
         _init_cfg_sz = load_config()
         _scr = QApplication.primaryScreen()
         _ag = _scr.availableGeometry() if _scr is not None else QRect(0, 0, 1280, 900)
-        _min_w = min(600, max(480, _ag.width() - 32))
+        _min_w = min(680, max(520, _ag.width() - 32))
         _min_h = min(560, max(460, _ag.height() - 32))
-        _def_w = min(760, max(_min_w, _ag.width() - 48))
+        _def_w = min(880, max(_min_w, _ag.width() - 48))
         _def_h = min(840, max(_min_h, _ag.height() - 48))
         try:
             _saved_w = int(_init_cfg_sz.get("drawer_width") or _def_w)
@@ -6720,135 +6740,268 @@ class LogDrawerWindow(QWidget):
         self.current_pgn = ""
         self._shiro_messages = []
         self._shiro_msg_index = {}
+        _ui_spec = _load_shared_overlay_ui_spec()
+        _pal = _ui_spec["palette"]
+        _lay = _ui_spec["layout"]
+        _frame_r = int(_lay.get("overlayFrameRadiusPx", 12))
+        _card_r = int(_lay.get("cardRadiusPx", 10))
         self.container = QWidget(self)
         self.container.setGeometry(0, 0, _start_w, _start_h)
         self.container.setObjectName("DrawerCard")
-        self.container.setStyleSheet("""
-            QWidget#DrawerCard {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 rgba(11, 15, 25, 252), stop:1 rgba(17, 24, 39, 252));
-                border: 1.5px solid rgba(56, 189, 248, 0.35);
-                border-radius: 14px;
-                color: #f1f5f9;
-                font-family: 'Segoe UI';
-            }
-            QPushButton {
-                background-color: rgba(30, 41, 59, 210);
-                border: 1px solid rgba(148, 163, 184, 0.25);
-                border-radius: 10px;
-                padding: 5px 11px;
-                font-size: 11.5px;
-                font-weight: bold;
-                color: #e2e8f0;
-            }
-            QPushButton:hover {
-                background-color: rgba(51, 65, 85, 240);
-                border-color: rgba(56, 189, 248, 0.6);
-            }
-            QScrollArea { background: transparent; border: none; }
-            QScrollBar:vertical { background: rgba(15, 23, 42, 160); width: 8px; border-radius: 4px; margin: 2px; }
-            QScrollBar::handle:vertical { background: rgba(56, 189, 248, 0.35); min-height: 24px; border-radius: 4px; }
-            QScrollBar::handle:vertical:hover { background: rgba(56, 189, 248, 0.6); }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+        self.container.setStyleSheet(f"""
+            QWidget#DrawerCard {{
+                background-color: {_pal['bgBase']};
+                border: 1px solid {_pal['borderSubtle']};
+                border-radius: {_frame_r}px;
+                color: {_pal['textPrimary']};
+                font-family: 'Segoe UI', 'Inter', sans-serif;
+                font-size: 13px;
+            }}
+            QPushButton {{
+                background-color: {_pal['bgPanel']};
+                border: 1px solid {_pal['borderSubtle']};
+                border-radius: 8px;
+                padding: 5px 10px;
+                font-size: 12px;
+                font-weight: 500;
+                color: {_pal['textPrimary']};
+            }}
+            QPushButton:hover {{
+                background-color: #27272a;
+                border-color: #3f3f46;
+            }}
+            QComboBox {{
+                background-color: {_pal['bgPanel']};
+                border: 1px solid {_pal['borderSubtle']};
+                border-radius: 8px;
+                padding: 3px 8px;
+                font-size: 12px;
+                font-weight: 500;
+                color: {_pal['textPrimary']};
+            }}
+            QComboBox:hover {{
+                border-color: #3f3f46;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 16px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {_pal['bgSurface']};
+                color: {_pal['textPrimary']};
+                selection-background-color: {_pal['accentIndigo']};
+                selection-color: #ffffff;
+                border: 1px solid {_pal['borderSubtle']};
+                border-radius: 8px;
+                padding: 3px;
+                outline: 0;
+            }}
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
+            QScrollBar::handle:vertical {{ background: {_pal['borderSubtle']}; min-height: 24px; border-radius: 3px; }}
+            QScrollBar::handle:vertical:hover {{ background: #3f3f46; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
         """)
-        vbox = QVBoxLayout(self.container)
+
+        # Outer horizontal shell: [52px Icon Rail] | [Main Surface]
+        shell_hbox = QHBoxLayout(self.container)
+        shell_hbox.setContentsMargins(0, 0, 0, 0)
+        shell_hbox.setSpacing(0)
+
+        # Left 52px Icon Rail (matching Dark Zinc screenshot 1:1)
+        self._rail_widget = QWidget()
+        self._rail_widget.setFixedWidth(52)
+        self._rail_widget.setStyleSheet(
+            f"background-color: {_pal['bgSurface']}; "
+            f"border-right: 1px solid {_pal['borderSubtle']}; "
+            f"border-top-left-radius: {_frame_r}px; border-bottom-left-radius: {_frame_r}px;"
+        )
+        rail_lay = QVBoxLayout(self._rail_widget)
+        rail_lay.setContentsMargins(0, 12, 0, 10)
+        rail_lay.setSpacing(6)
+        rail_lay.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+
+        brand_dot = QPushButton("●")
+        brand_dot.setFixedSize(34, 34)
+        brand_dot.setToolTip("Shiro — kéo thanh trên để di chuyển")
+        brand_dot.setStyleSheet(
+            f"QPushButton {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            "border-radius: 9px; color: #818cf8; font-size: 13px; padding: 0px; }"
+        )
+        brand_dot.clicked.connect(lambda: self._switch_rail_tab(3))
+        rail_lay.addWidget(brand_dot, alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail_lay.addSpacing(8)
+
+        self._rail_buttons = {}
+        _rail_defs = [
+            (3, "✦", "Shiro Brain & Chat"),
+            (1, "♟", "Board / Spectator"),
+            (0, "◫", "Overlay & Log"),
+            (2, "◎", "Gate & API"),
+        ]
+        for _tab_idx, _glyph, _tip in _rail_defs:
+            rb = QPushButton(_glyph)
+            rb.setFixedSize(36, 36)
+            rb.setCursor(Qt.CursorShape.PointingHandCursor)
+            rb.setToolTip(_tip)
+            rb.clicked.connect(lambda _chk=False, i=_tab_idx: self._switch_rail_tab(i))
+            self._rail_buttons[_tab_idx] = rb
+            rail_lay.addWidget(rb, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        rail_lay.addStretch(1)
+
+        self.btn_expand = QPushButton("⤢")
+        self.btn_expand.setFixedSize(34, 34)
+        self.btn_expand.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_expand.setToolTip("Mở rộng / Thu gọn bảng điều khiển")
+        self.btn_expand.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 8px; color: #a1a1aa; font-size: 15px; padding: 0px; }"
+            "QPushButton:hover { background: #18181b; color: #fafafa; }"
+        )
+        self.btn_expand.clicked.connect(self._toggle_expand)
+        rail_lay.addWidget(self.btn_expand, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        btn_hide_drawer = QPushButton("×")
+        btn_hide_drawer.setFixedSize(34, 34)
+        btn_hide_drawer.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_hide_drawer.setToolTip("Ẩn bảng (bấm ◫ trên thanh Overlay để mở lại)")
+        btn_hide_drawer.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 8px; color: #a1a1aa; font-size: 17px; padding: 0px; }"
+            "QPushButton:hover { background: rgba(239, 68, 68, 0.16); color: #f87171; }"
+        )
+        btn_hide_drawer.clicked.connect(self.hide)
+        rail_lay.addWidget(btn_hide_drawer, alignment=Qt.AlignmentFlag.AlignHCenter)
+        shell_hbox.addWidget(self._rail_widget)
+
+        # Right Main Content Surface
+        main_pane = QWidget()
+        main_pane.setStyleSheet("background: transparent;")
+        vbox = QVBoxLayout(main_pane)
         vbox.setContentsMargins(12, 10, 12, 8)
         vbox.setSpacing(8)
-        top = QHBoxLayout()
+        shell_hbox.addWidget(main_pane, stretch=1)
+
+        # Unified compact Mode Strip at top (hosts overlay mode controls cleanly in one quiet strip)
+        mode_bar_frame = QFrame()
+        mode_bar_frame.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: 10px; }}"
+        )
+        self.mode_strip_layout = QHBoxLayout(mode_bar_frame)
+        self.mode_strip_layout.setContentsMargins(8, 6, 8, 6)
+        self.mode_strip_layout.setSpacing(6)
+        vbox.addWidget(mode_bar_frame)
+
+        self._log_bar = QWidget()
+        self._log_bar.setStyleSheet("background: transparent;")
+        top = QHBoxLayout(self._log_bar)
+        top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(6)
-        t = QLabel("📊 BẢNG ĐIỀU KHIỂN & PHÂN TÍCH")
-        t.setStyleSheet("color: #38bdf8; font-weight: 800; font-size: 13px; border: none; background: transparent;")
-        top.addWidget(t)
+        self.lbl_panel_title = QLabel("Overlay & Log")
+        self.lbl_panel_title.setStyleSheet(f"color: {_pal['textMuted']}; font-weight: 600; font-size: 11.5px; border: none; background: transparent;")
+        top.addWidget(self.lbl_panel_title)
         top.addStretch()
-        self.btn_expand = QPushButton("⤢ Mở rộng")
-        self.btn_expand.setToolTip("Mở rộng / Thu gọn bảng điều khiển (hoặc kéo góc phải dưới)")
-        self.btn_expand.clicked.connect(self._toggle_expand)
-        self.btn_pause = QPushButton("⏸ Dừng")
+        self.btn_pause = QPushButton("Tạm dừng")
+        self.btn_pause.setFixedHeight(26)
+        self.btn_pause.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textMuted']}; border-radius: 7px; padding: 2px 8px; font-size: 11px; }}"
+            f"QPushButton:hover {{ color: {_pal['textPrimary']}; border-color: #3f3f46; }}"
+        )
         self.btn_pause.clicked.connect(self._toggle_pause)
-        btn_pgn = QPushButton("📑 PGN")
+        btn_pgn = QPushButton("PGN")
+        btn_pgn.setFixedHeight(26)
         btn_pgn.setStyleSheet(
-            "QPushButton { background-color: #059669; border: 1px solid #34d399; color: #ffffff; border-radius: 9px; padding: 4px 10px; }"
-            "QPushButton:hover { background-color: #10b981; }"
+            f"QPushButton {{ background: transparent; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textMuted']}; border-radius: 7px; padding: 2px 8px; font-size: 11px; }}"
+            f"QPushButton:hover {{ color: {_pal['textPrimary']}; border-color: #3f3f46; }}"
         )
         btn_pgn.clicked.connect(self._copy_pgn)
-        btn_cp = QPushButton("📋 FEN")
+        btn_cp = QPushButton("FEN")
+        btn_cp.setFixedHeight(26)
+        btn_cp.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textMuted']}; border-radius: 7px; padding: 2px 8px; font-size: 11px; }}"
+            f"QPushButton:hover {{ color: {_pal['textPrimary']}; border-color: #3f3f46; }}"
+        )
         btn_cp.clicked.connect(lambda: (QApplication.clipboard().setText(self.current_fen), self.append_log_lines(["[SYSTEM] Đã copy FEN!"])))
-        btn_cl = QPushButton("🗑")
+        btn_cl = QPushButton("Xóa log")
+        btn_cl.setFixedHeight(26)
         btn_cl.setToolTip("Xóa Log")
+        btn_cl.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textMuted']}; border-radius: 7px; padding: 2px 8px; font-size: 11px; }}"
+            f"QPushButton:hover {{ color: {_pal['textPrimary']}; border-color: #3f3f46; }}"
+        )
         btn_cl.clicked.connect(lambda: self.txt_log.clear())
-        for b in (self.btn_expand, self.btn_pause, btn_pgn, btn_cp, btn_cl):
+        for b in (self.btn_pause, btn_pgn, btn_cp, btn_cl):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             top.addWidget(b)
-        vbox.addLayout(top)
+        vbox.addWidget(self._log_bar)
 
         self.tabs = QTabWidget()
+        self.tabs.tabBar().hide()
         self.tabs.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid rgba(56,189,248,0.25); border-radius: 10px; background: rgba(9,13,22,225); }"
-            "QTabBar::tab { background: rgba(30,41,59,205); color: #94a3b8; padding: 7px 14px; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 4px; font-weight: 700; font-size: 12px; }"
-            "QTabBar::tab:selected { background: rgba(14,116,144,235); color: #f8fafc; }"
+            "QTabWidget::pane { border: none; background: transparent; padding: 0px; }"
         )
         # Tab 0: Overlay (Live Diagnostics, ASCII Vision & Console Log)
         tab_live = QWidget()
         vl1 = QVBoxLayout(tab_live)
-        vl1.setContentsMargins(10, 10, 10, 10)
+        vl1.setContentsMargins(0, 0, 0, 0)
         vl1.setSpacing(8)
-        self.lbl_metrics = QLabel("⚡ FPS: --")
+        self.lbl_metrics = QLabel("FPS: --")
         self.lbl_metrics.setWordWrap(True)
         self.lbl_metrics.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 225); color: #7dd3fc; font-family: 'Consolas'; "
-            "font-size: 12px; padding: 9px 11px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.25);"
+            f"background-color: {_pal['bgSurface']}; color: {_pal['textPrimary']}; font-family: 'Consolas'; "
+            f"font-size: 12px; padding: 10px 12px; border-radius: {_card_r}px; border: 1px solid {_pal['borderSubtle']};"
         )
         vl1.addWidget(self.lbl_metrics)
         self.lbl_ascii = QLabel("Chưa có dữ liệu bàn cờ")
         self.lbl_ascii.setStyleSheet(
-            "background-color: rgba(7, 10, 18, 235); color: #cbd5e1; font-family: 'Consolas'; "
-            "font-size: 12px; padding: 9px 11px; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.18);"
+            f"background-color: {_pal['bgSurface']}; color: {_pal['textMuted']}; font-family: 'Consolas'; "
+            f"font-size: 12px; padding: 10px 12px; border-radius: {_card_r}px; border: 1px solid {_pal['borderSubtle']};"
         )
         vl1.addWidget(self.lbl_ascii)
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setMaximumBlockCount(500)
         self.txt_log.setStyleSheet(
-            "background-color: rgba(7, 10, 18, 245); color: #cbd5e1; font-family: 'Consolas'; "
-            "font-size: 12px; border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 8px; padding: 8px;"
+            f"background-color: {_pal['bgSurface']}; color: #d4d4d8; font-family: 'Consolas'; "
+            f"font-size: 12px; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; padding: 10px;"
         )
         vl1.addWidget(self.txt_log, stretch=1)
 
         # Tab 1: Board / Spectator (Single shared board preview + Live Spectator Mirror + PGN)
         tab_pgn = QWidget()
         vl2 = QVBoxLayout(tab_pgn)
-        vl2.setContentsMargins(10, 10, 10, 10)
+        vl2.setContentsMargins(0, 0, 0, 0)
         vl2.setSpacing(8)
 
         self.lichess_mirror_frame = QFrame()
         self.lichess_mirror_frame.setVisible(True)
         self.lichess_mirror_frame.setStyleSheet(
-            "QFrame { background-color: rgba(9, 14, 26, 240); border: 1px solid rgba(52, 211, 153, 0.45); border-radius: 10px; }"
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
         )
         mir_lay = QHBoxLayout(self.lichess_mirror_frame)
-        mir_lay.setContentsMargins(10, 10, 12, 10)
-        mir_lay.setSpacing(12)
-        self.lichess_mini_board = LichessMiniBoardWidget(size=180)
+        mir_lay.setContentsMargins(12, 12, 14, 12)
+        mir_lay.setSpacing(14)
+        self.lichess_mini_board = LichessMiniBoardWidget(size=184)
         mir_lay.addWidget(self.lichess_mini_board)
         mir_info = QVBoxLayout()
-        mir_info.setSpacing(6)
+        mir_info.setSpacing(8)
         self.lbl_lichess_opponent = QLabel("Board / Spectator · Chờ ván Lichess")
-        self.lbl_lichess_opponent.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: 800; border: none; background: transparent;")
+        self.lbl_lichess_opponent.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 13px; font-weight: 600; border: none; background: transparent;")
         clocks_row = QHBoxLayout()
-        clocks_row.setSpacing(12)
+        clocks_row.setSpacing(18)
         self.lbl_lichess_clock_w = QLabel("♔ --:--")
-        self.lbl_lichess_clock_w.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        self.lbl_lichess_clock_w.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 20px; font-weight: 600; font-family: Consolas; border: none; background: transparent;")
         self.lbl_lichess_clock_b = QLabel("♚ --:--")
-        self.lbl_lichess_clock_b.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 700; font-family: Consolas; border: none; background: transparent;")
+        self.lbl_lichess_clock_b.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 20px; font-weight: 600; font-family: Consolas; border: none; background: transparent;")
         clocks_row.addWidget(self.lbl_lichess_clock_w)
         clocks_row.addWidget(self.lbl_lichess_clock_b)
         clocks_row.addStretch(1)
         bub_row = QHBoxLayout()
         bub_row.setSpacing(6)
         self.lbl_lichess_badge = QLabel("")
-        self.lbl_lichess_badge.setStyleSheet("color: #fde68a; font-size: 12px; font-weight: 900; border: none; background: transparent;")
+        self.lbl_lichess_badge.setStyleSheet("color: #818cf8; font-size: 12px; font-weight: 700; border: none; background: transparent;")
         self.lbl_lichess_bubble = QLabel("Bàn cờ dùng chung: xem trước & Live Spectator khi Gate ON.")
         self.lbl_lichess_bubble.setWordWrap(True)
-        self.lbl_lichess_bubble.setStyleSheet("color: #cbd5e1; font-size: 12px; border: none; background: transparent;")
+        self.lbl_lichess_bubble.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 12px; border: none; background: transparent;")
         bub_row.addWidget(self.lbl_lichess_badge)
         bub_row.addWidget(self.lbl_lichess_bubble, stretch=1)
         mir_info.addWidget(self.lbl_lichess_opponent)
@@ -6860,76 +7013,77 @@ class LogDrawerWindow(QWidget):
 
         self.txt_pgn_view = QPlainTextEdit()
         self.txt_pgn_view.setReadOnly(True)
-        self.txt_pgn_view.setPlaceholderText("Biên bản PGN ván đấu hiện tại sẽ tự cập nhật tại đây...")
+        self.txt_pgn_view.setPlaceholderText("Chưa có nước đi nào")
         self.txt_pgn_view.setStyleSheet(
-            "background-color: rgba(7, 10, 18, 245); color: #e2e8f0; font-family: 'Consolas'; "
-            "font-size: 13px; border: 1px solid rgba(56, 189, 248, 0.22); border-radius: 8px; padding: 10px;"
+            f"background-color: {_pal['bgSurface']}; color: {_pal['textPrimary']}; font-family: 'Consolas'; "
+            f"font-size: 13px; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; padding: 12px;"
         )
         vl2.addWidget(self.txt_pgn_view, stretch=1)
 
         # Tab 2: Gate & API (Lichess Bot Gate, Auto-Match, Challenge, Local AI Status)
         tab_gate = QWidget()
         vl_gate = QVBoxLayout(tab_gate)
-        vl_gate.setContentsMargins(10, 10, 10, 10)
+        vl_gate.setContentsMargins(0, 0, 0, 0)
         vl_gate.setSpacing(10)
 
         self._active_lichess_game_url = ""
+        gate_card = QFrame()
+        gate_card.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
+        )
+        gc_lay = QVBoxLayout(gate_card)
+        gc_lay.setContentsMargins(12, 12, 12, 12)
+        gc_lay.setSpacing(10)
+
         lichess_row = QHBoxLayout()
         lichess_row.setSpacing(8)
-        self.btn_lichess_gate_tab = QPushButton("♞ Lichess Bot Gate: OFF")
+        self.btn_lichess_gate_tab = QPushButton("Lichess Bot Gate: OFF")
         self.btn_lichess_gate_tab.setFixedHeight(32)
         self.btn_lichess_gate_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lichess_gate_tab.setToolTip("Chế độ BOT chính thức qua Lichess API (ND-JSON). Khi ON sẽ khóa cứng Auto-Click màn hình ở OFF.")
         self.btn_lichess_gate_tab.clicked.connect(self.request_toggle_lichess_gate.emit)
-        self.btn_open_lichess = QPushButton("🌐 Mở xem trên Lichess")
+        self.btn_open_lichess = QPushButton("Mở trên Lichess")
         self.btn_open_lichess.setFixedHeight(32)
         self.btn_open_lichess.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_lichess.setEnabled(False)
         self.btn_open_lichess.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 58, 138, 210); border: 1px solid rgba(96, 165, 250, 0.55); "
-            "border-radius: 8px; padding: 4px 12px; font-size: 11.5px; font-weight: 700; color: #dbeafe; } "
-            "QPushButton:disabled { background-color: rgba(15, 23, 42, 160); border-color: rgba(100, 116, 139, 0.3); color: #64748b; }"
+            f"QPushButton {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 8px; padding: 4px 12px; font-size: 12px; font-weight: 500; color: {_pal['textPrimary']}; }} "
+            "QPushButton:disabled { color: #52525b; }"
         )
         self.btn_open_lichess.clicked.connect(self._open_active_lichess_game)
         self.lbl_lichess_status = QLabel("OFF · Auto-Click độc lập")
-        self.lbl_lichess_status.setStyleSheet("color: #94a3b8; font-size: 11.5px; font-weight: 600;")
+        self.lbl_lichess_status.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11.5px; border: none; background: transparent;")
         lichess_row.addWidget(self.btn_lichess_gate_tab)
         lichess_row.addWidget(self.btn_open_lichess)
         lichess_row.addWidget(self.lbl_lichess_status, stretch=1)
-        vl_gate.addLayout(lichess_row)
+        gc_lay.addLayout(lichess_row)
 
         mm_row = QHBoxLayout()
         mm_row.setSpacing(6)
-        self.btn_lichess_auto_match = QPushButton("🎯 Auto-Match: OFF")
+        self.btn_lichess_auto_match = QPushButton("Auto-Match: OFF")
         self.btn_lichess_auto_match.setFixedHeight(30)
         self.btn_lichess_auto_match.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lichess_auto_match.setToolTip("Tự động thách đấu các tài khoản BOT online (có cooldown lịch sự, không spam người thật).")
-        self.btn_lichess_auto_match.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 41, 59, 210); border: 1px solid rgba(148, 163, 184, 0.35); "
-            "border-radius: 7px; padding: 3px 10px; font-size: 11px; font-weight: 700; color: #cbd5e1; }"
-        )
         self.btn_lichess_auto_match.clicked.connect(self.request_toggle_lichess_matchmaking.emit)
         self.cmb_lichess_tc = QComboBox()
         self.cmb_lichess_tc.addItems(["3+2", "5+3"])
         self.cmb_lichess_tc.setFixedSize(68, 30)
-        self.cmb_lichess_tc.setStyleSheet(
-            "QComboBox { background-color: rgba(15, 23, 42, 230); border: 1px solid rgba(100, 116, 139, 0.45); "
-            "border-radius: 7px; padding: 2px 6px; color: #e2e8f0; font-size: 11px; font-weight: 700; }"
-        )
         self.cmb_lichess_tc.currentTextChanged.connect(self.request_select_lichess_tc.emit)
         self.txt_lichess_target = QLineEdit()
         self.txt_lichess_target.setFixedHeight(30)
         self.txt_lichess_target.setPlaceholderText("username...")
         self.txt_lichess_target.setStyleSheet(
-            "QLineEdit { background-color: rgba(15, 23, 42, 235); border: 1px solid rgba(100, 116, 139, 0.45); "
-            "border-radius: 7px; padding: 0px 9px; color: #f8fafc; font-size: 11.5px; }"
+            f"QLineEdit {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 8px; padding: 0px 10px; color: {_pal['textPrimary']}; font-size: 12px; }}"
         )
-        self.btn_lichess_challenge = QPushButton("⚔️ Thách đấu")
+        self.btn_lichess_challenge = QPushButton("Thách đấu")
         self.btn_lichess_challenge.setFixedHeight(30)
         self.btn_lichess_challenge.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lichess_challenge.setStyleSheet(
-            "QPushButton { background-color: rgba(120, 53, 15, 220); border: 1px solid rgba(251, 191, 36, 0.55); "
-            "border-radius: 7px; padding: 3px 10px; font-size: 11px; font-weight: 700; color: #fef3c7; }"
+            f"QPushButton {{ background-color: {_pal['accentIndigo']}; border: 1px solid {_pal['accentIndigo']}; "
+            "border-radius: 8px; padding: 3px 12px; font-size: 12px; font-weight: 600; color: #ffffff; }"
+            "QPushButton:hover { background-color: #5457e5; }"
         )
         self.btn_lichess_challenge.clicked.connect(
             lambda: self.request_challenge_lichess_user.emit(self.txt_lichess_target.text().strip())
@@ -6938,21 +7092,21 @@ class LogDrawerWindow(QWidget):
         mm_row.addWidget(self.cmb_lichess_tc)
         mm_row.addWidget(self.txt_lichess_target, stretch=1)
         mm_row.addWidget(self.btn_lichess_challenge)
-        vl_gate.addLayout(mm_row)
+        gc_lay.addLayout(mm_row)
 
         api_row = QHBoxLayout()
         api_row.setSpacing(8)
-        self.lbl_shiro_state = QLabel("🖥 Sẵn sàng")
+        self.lbl_shiro_state = QLabel("Sẵn sàng")
         self.lbl_shiro_state.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 220); border: 1px solid rgba(103, 232, 249, 0.35); "
-            "border-radius: 8px; padding: 5px 10px; color: #a5f3fc; font-size: 11.5px; font-weight: 700;"
+            f"background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 8px; padding: 5px 10px; color: {_pal['textPrimary']}; font-size: 11.5px; font-weight: 500;"
         )
-        self.btn_ai_chat_tab = QPushButton("🖥 AI: ON")
+        self.btn_ai_chat_tab = QPushButton("AI: ON")
         self.btn_ai_chat_tab.setFixedHeight(30)
         self.btn_ai_chat_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ai_chat_tab.setToolTip("Bật/Tắt chat Shiro AI local (Ollama; tự fallback Offline nếu server tắt)")
         self.btn_ai_chat_tab.clicked.connect(self.request_toggle_ai_chat.emit)
-        self.btn_chat_lang_tab = QPushButton("🌐 EN")
+        self.btn_chat_lang_tab = QPushButton("EN")
         self.btn_chat_lang_tab.setFixedHeight(30)
         self.btn_chat_lang_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_chat_lang_tab.setToolTip("Switch Shiro chat language: EN (default VTuber) / VI (backup)")
@@ -6960,77 +7114,81 @@ class LogDrawerWindow(QWidget):
         api_row.addWidget(self.lbl_shiro_state, stretch=1)
         api_row.addWidget(self.btn_ai_chat_tab)
         api_row.addWidget(self.btn_chat_lang_tab)
-        vl_gate.addLayout(api_row)
+        gc_lay.addLayout(api_row)
+        vl_gate.addWidget(gate_card)
 
-        self.lbl_local_ai_status = QLabel("🤖 Local AI (Ollama): ◌ Đang kiểm tra...")
+        self.lbl_local_ai_status = QLabel("Local AI (Ollama): Đang kiểm tra...")
         self.lbl_local_ai_status.setWordWrap(True)
         self.lbl_local_ai_status.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 215); border: 1px solid rgba(148, 163, 184, 0.3); "
-            "border-radius: 8px; padding: 10px 12px; color: #cbd5e1; font-family: 'Consolas'; font-size: 11.5px;"
+            f"background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: {_card_r}px; padding: 12px; color: {_pal['textPrimary']}; font-family: 'Consolas'; font-size: 11.5px;"
         )
         vl_gate.addWidget(self.lbl_local_ai_status)
 
         lbl_gate_note = QLabel(
-            "• Lichess Bot Gate ON sẽ khóa cứng Auto-Click ở OFF để an toàn; xem trực tiếp tại [Board / Spectator].\n"
+            "• Lichess Bot Gate ON sẽ khóa cứng Auto-Click ở OFF để an toàn; xem trực tiếp tại Board / Spectator.\n"
             "• Local AI (Ollama) tự khởi động ngầm cùng app và tự tắt khi thoát (nếu không được mở sẵn bên ngoài)."
         )
         lbl_gate_note.setWordWrap(True)
         lbl_gate_note.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 175); border: 1px solid rgba(56, 189, 248, 0.18); "
-            "border-radius: 8px; padding: 10px 12px; color: #94a3b8; font-size: 11.5px;"
+            f"background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: {_card_r}px; padding: 12px; color: {_pal['textMuted']}; font-size: 11.5px;"
         )
         vl_gate.addWidget(lbl_gate_note)
         vl_gate.addStretch(1)
 
-        # Tab 3: Shiro Brain — 2-column QSplitter (Brain & Memory | Dedicated Shiro Chat)
+        # Tab 3: Shiro Brain & Chat — Clean Dark Zinc 2-column QSplitter
         tab_mem = QWidget()
         tab_mem_lay = QVBoxLayout(tab_mem)
-        tab_mem_lay.setContentsMargins(8, 8, 8, 8)
+        tab_mem_lay.setContentsMargins(0, 0, 0, 0)
         tab_mem_lay.setSpacing(6)
 
         self.brain_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.brain_splitter.setChildrenCollapsible(False)
         self.brain_splitter.setStyleSheet(
-            "QSplitter::handle { background: rgba(56, 189, 248, 0.25); width: 4px; border-radius: 2px; margin: 4px 2px; }"
-            "QSplitter::handle:hover { background: rgba(56, 189, 248, 0.65); }"
+            f"QSplitter::handle {{ background: {_pal['borderSubtle']}; width: 2px; margin: 6px 4px; border-radius: 1px; }}"
+            f"QSplitter::handle:hover {{ background: {_pal['accentIndigo']}; }}"
         )
 
         # Left pane: scrollable Brain telemetry + Ebbinghaus memory
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
+        left_scroll.setMinimumWidth(335)
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_widget = QWidget()
         left_widget.setStyleSheet("background: transparent;")
         vl3 = QVBoxLayout(left_widget)
-        vl3.setContentsMargins(4, 2, 6, 4)
+        vl3.setContentsMargins(0, 0, 8, 0)
         vl3.setSpacing(8)
 
         cfg_p = load_config()
+        prof_card = QFrame()
+        prof_card.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
+        )
+        pf_lay = QVBoxLayout(prof_card)
+        pf_lay.setContentsMargins(12, 10, 12, 10)
+        pf_lay.setSpacing(8)
+
         pers_row1 = QHBoxLayout()
-        lbl_st = QLabel("Tính cách:")
-        lbl_st.setStyleSheet("color: #7dd3fc; font-weight: 700; font-size: 12px; border: none; background: transparent;")
+        lbl_st = QLabel("Tính cách")
+        lbl_st.setStyleSheet(f"color: {_pal['textMuted']}; font-weight: 600; font-size: 12px; border: none; background: transparent;")
         self.cmb_personal_style = QComboBox()
         self.cmb_personal_style.setFixedHeight(30)
-        self.cmb_personal_style.setStyleSheet(
-            "QComboBox { background: rgba(15,23,42,235); color: #f8fafc; border: 1px solid rgba(56,189,248,0.45); "
-            "border-radius: 7px; padding: 3px 8px; font-size: 11.5px; font-weight: 700; }"
-        )
         self._style_keys = ["auto", "attacker", "tactician", "solid", "intuition", "flow"]
-        for _lbl in ("🧬 Tự học (Adaptive)", "⚔️ Sát thủ (Tấn công)", "🎯 Chiến thuật (Gài bẫy)", "🛡️ Điềm tĩnh (Vững)", "🎲 Trực giác (Tự do)", "🌊 Linh hoạt (Tự nhiên)"):
+        for _lbl in ("Tự học (Adaptive)", "Sát thủ (Tấn công)", "Chiến thuật (Gài bẫy)", "Điềm tĩnh (Vững)", "Trực giác (Tự do)", "Linh hoạt (Tự nhiên)"):
             self.cmb_personal_style.addItem(_lbl)
         _cur_st = str(cfg_p.get("personal_style_mode", "auto") or "auto").lower()
         self.cmb_personal_style.setCurrentIndex(self._style_keys.index(_cur_st) if _cur_st in self._style_keys else 0)
         self.cmb_personal_style.currentIndexChanged.connect(self._on_personal_cfg_changed)
         pers_row1.addWidget(lbl_st)
         pers_row1.addWidget(self.cmb_personal_style, stretch=1)
-        vl3.addLayout(pers_row1)
+        pf_lay.addLayout(pers_row1)
 
-        pers_row2 = QVBoxLayout()
-        pers_row2.setSpacing(5)
         elo_r = QHBoxLayout()
         self.lbl_elo_val = QLabel(f"Elo: {int(cfg_p.get('personal_elo', 2050))}")
-        self.lbl_elo_val.setStyleSheet("color: #e2e8f0; font-size: 11.5px; font-weight: 700; min-width: 78px; border: none; background: transparent;")
+        self.lbl_elo_val.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 11.5px; font-weight: 500; font-family: Consolas; min-width: 78px; border: none; background: transparent;")
         self.sld_personal_elo = QSlider(Qt.Orientation.Horizontal)
         self.sld_personal_elo.setRange(1400, 2400)
         self.sld_personal_elo.setSingleStep(50)
@@ -7039,12 +7197,12 @@ class LogDrawerWindow(QWidget):
         self.sld_personal_elo.sliderReleased.connect(self._on_personal_cfg_changed)
         elo_r.addWidget(self.lbl_elo_val)
         elo_r.addWidget(self.sld_personal_elo, stretch=1)
-        pers_row2.addLayout(elo_r)
+        pf_lay.addLayout(elo_r)
 
         str_r = QHBoxLayout()
         _cur_str_pct = int(round(float(cfg_p.get("personal_style_strength", 1.0)) * 100))
         self.lbl_str_val = QLabel(f"Cá tính: {_cur_str_pct}%")
-        self.lbl_str_val.setStyleSheet("color: #e2e8f0; font-size: 11.5px; font-weight: 700; min-width: 88px; border: none; background: transparent;")
+        self.lbl_str_val.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 11.5px; font-weight: 500; font-family: Consolas; min-width: 88px; border: none; background: transparent;")
         self.sld_personal_str = QSlider(Qt.Orientation.Horizontal)
         self.sld_personal_str.setRange(30, 150)
         self.sld_personal_str.setSingleStep(10)
@@ -7053,87 +7211,97 @@ class LogDrawerWindow(QWidget):
         self.sld_personal_str.sliderReleased.connect(self._on_personal_cfg_changed)
         str_r.addWidget(self.lbl_str_val)
         str_r.addWidget(self.sld_personal_str, stretch=1)
-        pers_row2.addLayout(str_r)
-        vl3.addLayout(pers_row2)
+        pf_lay.addLayout(str_r)
 
         mem_btns = QHBoxLayout()
         mem_btns.setSpacing(6)
-        btn_load_pgn = QPushButton("📂 Nạp PGN")
+        btn_load_pgn = QPushButton("Nạp PGN")
         btn_load_pgn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_load_pgn.setStyleSheet("QPushButton { background-color: rgba(14,116,144,220); border: 1px solid #38bdf8; color: #f0f9ff; border-radius: 9px; padding: 4px 10px; font-size: 11px; }")
+        btn_load_pgn.setStyleSheet(
+            f"QPushButton {{ background-color: {_pal['accentIndigo']}; border: 1px solid {_pal['accentIndigo']}; color: #ffffff; border-radius: 7px; padding: 4px 10px; font-size: 11.5px; }}"
+            "QPushButton:hover { background-color: #5457e5; }"
+        )
         btn_load_pgn.clicked.connect(self._import_pgn_clicked)
-        btn_ref_mem = QPushButton("🔄 Làm mới")
+        btn_ref_mem = QPushButton("Làm mới")
         btn_ref_mem.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ref_mem.setStyleSheet(f"QPushButton {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textPrimary']}; border-radius: 7px; padding: 4px 10px; font-size: 11.5px; }}")
         btn_ref_mem.clicked.connect(self.refresh_memory_tab)
-        btn_clr_mem = QPushButton("🗑 Dọn DB")
+        btn_clr_mem = QPushButton("Dọn DB")
         btn_clr_mem.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_clr_mem.setStyleSheet("QPushButton { background-color: rgba(153,27,27,200); border: 1px solid #f87171; color: #fecaca; border-radius: 9px; padding: 4px 10px; font-size: 11px; }")
+        btn_clr_mem.setStyleSheet(
+            f"QPushButton {{ background: {_pal['bgPanel']}; border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; border-radius: 7px; padding: 4px 10px; font-size: 11.5px; }}"
+            "QPushButton:hover { background: rgba(239, 68, 68, 0.16); }"
+        )
         btn_clr_mem.clicked.connect(self._clear_memory_clicked)
         mem_btns.addWidget(btn_load_pgn)
         mem_btns.addWidget(btn_ref_mem)
         mem_btns.addWidget(btn_clr_mem)
         mem_btns.addStretch()
-        vl3.addLayout(mem_btns)
+        pf_lay.addLayout(mem_btns)
+        vl3.addWidget(prof_card)
 
-        # [SOUL v4.1] 3 thanh tam ly truc quan: Cay cu / Tu tin / Met moi (0.0 .. 10.0)
-        mood_box = QVBoxLayout()
-        mood_box.setSpacing(5)
+        # Mood Card (Soul v4.1)
+        mood_card = QFrame()
+        mood_card.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
+        )
+        mood_box = QVBoxLayout(mood_card)
+        mood_box.setContentsMargins(12, 10, 12, 10)
+        mood_box.setSpacing(6)
 
         def _make_mood_bar(label_txt: str, bar_color: str):
             r = QHBoxLayout()
             r.setSpacing(8)
             lb = QLabel(label_txt)
-            lb.setFixedWidth(132)
-            lb.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+            lb.setFixedWidth(120)
+            lb.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11.5px; font-weight: 500; border: none; background: transparent;")
             pb = QProgressBar()
             pb.setRange(0, 100)
             pb.setValue(0)
-            pb.setFixedHeight(16)
+            pb.setFixedHeight(14)
             pb.setFormat("%.0f%%")
             pb.setStyleSheet(
-                "QProgressBar { background: rgba(15, 23, 42, 230); border: 1px solid rgba(148, 163, 184, 0.25); "
-                "border-radius: 6px; color: #f8fafc; font-size: 10px; font-weight: 700; text-align: center; } "
-                f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 5px; }}"
+                f"QProgressBar {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+                f"border-radius: 5px; color: {_pal['textPrimary']}; font-size: 9.5px; font-weight: 600; text-align: center; }} "
+                f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 4px; }}"
             )
             r.addWidget(lb)
             r.addWidget(pb, stretch=1)
             mood_box.addLayout(r)
             return pb
 
-        self.pb_mood_tilt = _make_mood_bar("🔪 Cay cú / Yandere", "#ef4444")
-        self.pb_mood_conf = _make_mood_bar("🍬 Tự tin / Autopilot", "#10b981")
-        self.pb_mood_fatigue = _make_mood_bar("🥺 Mệt mỏi", "#f59e0b")
-        vl3.addLayout(mood_box)
+        self.pb_mood_tilt = _make_mood_bar("Cay cú / Yandere", "#ef4444")
+        self.pb_mood_conf = _make_mood_bar("Tự tin / Autopilot", "#6366f1")
+        self.pb_mood_fatigue = _make_mood_bar("Mệt mỏi", "#71717a")
 
-        # [BOND v4] Tom tat Quan he dai han (Affinity / Respect / Tier / Habits)
-        self.lbl_bond_summary = QLabel("💞 Bond: Stranger · Aff +0 · Res 25")
+        self.lbl_bond_summary = QLabel("Bond: Stranger · Aff +0 · Res 25")
         self.lbl_bond_summary.setWordWrap(True)
         self.lbl_bond_summary.setStyleSheet(
-            "color: #fbcfe8; font-size: 11.5px; font-weight: 700; "
-            "background: rgba(30, 18, 34, 210); border: 1px solid rgba(244, 114, 182, 0.35); "
-            "border-radius: 7px; padding: 6px 9px;"
+            f"color: {_pal['textMuted']}; font-size: 11px; font-weight: 500; "
+            f"border: none; border-top: 1px solid {_pal['borderSubtle']}; padding-top: 6px; background: transparent;"
         )
-        vl3.addWidget(self.lbl_bond_summary)
+        mood_box.addWidget(self.lbl_bond_summary)
+        vl3.addWidget(mood_card)
 
-        # [NEURAL v4.4] Vi mach Than kinh Lai 24 No-ron (8 Sensory -> 12 LTC Liquid -> 4 LIF Spiking)
+        # Neural 24-Neuron Card (LTC + LIF)
         neural_frame = QFrame()
         neural_frame.setStyleSheet(
-            "QFrame { background: rgba(9, 14, 24, 235); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 9px; }"
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
         )
         nf_lay = QVBoxLayout(neural_frame)
-        nf_lay.setContentsMargins(9, 8, 9, 8)
+        nf_lay.setContentsMargins(12, 10, 12, 10)
         nf_lay.setSpacing(6)
 
         nf_hdr = QHBoxLayout()
-        lbl_nf_title = QLabel("🧬 Vi mạch 24 Nơ-ron (LTC + LIF)")
-        lbl_nf_title.setStyleSheet("color: #7dd3fc; font-size: 11.5px; font-weight: 800; border: none; background: transparent;")
+        lbl_nf_title = QLabel("Vi mạch 24 Nơ-ron")
+        lbl_nf_title.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 12px; font-weight: 600; border: none; background: transparent;")
         self.lbl_neural_spike = QLabel("Ổn định")
-        self.lbl_neural_spike.setStyleSheet("color: #cbd5e1; font-size: 10.5px; font-weight: 700; border: none; background: transparent;")
-        self.btn_reset_neural = QPushButton("Reset Nơ-ron gốc")
+        self.lbl_neural_spike.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 10.5px; font-weight: 600; border: none; background: transparent;")
+        self.btn_reset_neural = QPushButton("Reset")
         self.btn_reset_neural.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset_neural.setStyleSheet(
-            "QPushButton { background: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.38); "
-            "color: #e2e8f0; border-radius: 6px; padding: 3px 8px; font-size: 10px; font-weight: 700; }"
+            f"QPushButton {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"color: {_pal['textMuted']}; border-radius: 6px; padding: 2px 8px; font-size: 10.5px; }}"
         )
         self.btn_reset_neural.clicked.connect(self._reset_neural_clicked)
         nf_hdr.addWidget(lbl_nf_title)
@@ -7146,93 +7314,122 @@ class LogDrawerWindow(QWidget):
             r = QHBoxLayout()
             r.setSpacing(8)
             lb = QLabel(label_txt)
-            lb.setFixedWidth(78)
-            lb.setStyleSheet("color: #cbd5e1; font-size: 10.5px; font-weight: 700; border: none; background: transparent;")
+            lb.setFixedWidth(74)
+            lb.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 10.5px; font-weight: 500; border: none; background: transparent;")
             pb = QProgressBar()
             pb.setRange(0, 100)
             pb.setValue(50)
-            pb.setFixedHeight(14)
+            pb.setFixedHeight(12)
             pb.setFormat("%v%")
             pb.setStyleSheet(
-                "QProgressBar { background: rgba(15, 23, 42, 230); border: 1px solid rgba(148, 163, 184, 0.22); "
-                "border-radius: 5px; color: #f8fafc; font-size: 9.5px; font-weight: 700; text-align: center; } "
-                f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 4px; }}"
+                f"QProgressBar {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+                f"border-radius: 4px; color: {_pal['textPrimary']}; font-size: 9px; font-weight: 600; text-align: center; }} "
+                f"QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}"
             )
             r.addWidget(lb)
             r.addWidget(pb, stretch=1)
             nf_lay.addLayout(r)
             return pb
 
-        self.pb_neural_dopamine = _make_chem_bar("Dopamine", "#ec4899")
+        self.pb_neural_dopamine = _make_chem_bar("Dopamine", "#6366f1")
         self.pb_neural_cortisol = _make_chem_bar("Cortisol", "#ef4444")
-        self.pb_neural_adrenaline = _make_chem_bar("Adrenaline", "#06b6d4")
+        self.pb_neural_adrenaline = _make_chem_bar("Adrenaline", "#38bdf8")
 
         self._neural_cells = []
         grid_n = QGridLayout()
         grid_n.setSpacing(3)
         for _i in range(24):
             _lbl_c = QLabel("")
-            _lbl_c.setFixedHeight(16)
-            _lbl_c.setStyleSheet("background: #1e293b; border-radius: 3px; border: 1px solid rgba(148,163,184,0.2);")
+            _lbl_c.setFixedHeight(14)
+            _lbl_c.setStyleSheet(f"background: {_pal['bgPanel']}; border-radius: 3px; border: 1px solid {_pal['borderSubtle']};")
             self._neural_cells.append(_lbl_c)
             grid_n.addWidget(_lbl_c, _i // 8, _i % 8)
         nf_lay.addLayout(grid_n)
         vl3.addWidget(neural_frame)
 
-        lbl_traps_hdr = QLabel("🧠 Bẫy & Bài học đã nhớ (Ebbinghaus LRU 500):")
-        lbl_traps_hdr.setStyleSheet("color: #93c5fd; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
+        lbl_traps_hdr = QLabel("Bộ nhớ Ebbinghaus (LRU 500)")
+        lbl_traps_hdr.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
         vl3.addWidget(lbl_traps_hdr)
 
         self.txt_memory_view = QPlainTextEdit()
         self.txt_memory_view.setReadOnly(True)
-        self.txt_memory_view.setMinimumHeight(170)
+        self.txt_memory_view.setMinimumHeight(150)
         self.txt_memory_view.setStyleSheet(
-            "background-color: rgba(7, 10, 18, 245); color: #a7f3d0; font-family: 'Consolas'; "
-            "font-size: 11.5px; border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 8px; padding: 8px;"
+            f"background-color: {_pal['bgSurface']}; color: #d4d4d8; font-family: 'Consolas'; "
+            f"font-size: 11.5px; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; padding: 10px;"
         )
         vl3.addWidget(self.txt_memory_view, stretch=1)
         left_scroll.setWidget(left_widget)
 
-        # Right pane: Dedicated full-height Shiro Chat & Avatar
+        # Right pane: Dedicated Shiro Chat (EXACT match to the uploaded Dark Zinc screenshot!)
         right_widget = QWidget()
+        right_widget.setMinimumWidth(320)
         right_widget.setStyleSheet("background: transparent;")
         vl_chat = QVBoxLayout(right_widget)
-        vl_chat.setContentsMargins(6, 2, 2, 4)
+        vl_chat.setContentsMargins(4, 0, 0, 0)
         vl_chat.setSpacing(8)
 
-        shiro_hdr = QHBoxLayout()
-        shiro_hdr.setSpacing(8)
+        # Hero Shiro Card (portrait 56x56 + "Shiro · Trickster" + speech bubble with indigo left bar)
+        self.shiro_hero_card = QFrame()
+        self.shiro_hero_card.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
+        )
+        sh_lay = QHBoxLayout(self.shiro_hero_card)
+        sh_lay.setContentsMargins(12, 12, 12, 12)
+        sh_lay.setSpacing(12)
         self.shiro_avatar = ShiroAvatarWidget(size=56)
-        hdr_meta = QVBoxLayout()
-        hdr_meta.setSpacing(4)
-        self.lbl_shiro_mood = QLabel("🌸 Ngọt ngào rình mồi")
-        self.lbl_shiro_mood.setStyleSheet(
-            "background-color: rgba(131, 24, 67, 140); border: 1px solid rgba(244, 114, 182, 0.45); "
-            "border-radius: 8px; padding: 4px 10px; color: #fce7f3; font-size: 12px; font-weight: 800;"
-        )
-        self.lbl_shiro_facet = QLabel("🎭 TRICKSTER")
-        self.lbl_shiro_facet.setStyleSheet(
-            "background-color: rgba(31, 26, 18, 225); border: 1px solid rgba(245, 158, 11, 0.5); "
-            "border-radius: 6px; padding: 3px 8px; color: #fde68a; font-size: 10.5px; font-weight: 800;"
-        )
-        hdr_meta.addWidget(self.lbl_shiro_mood)
-        hdr_meta.addWidget(self.lbl_shiro_facet)
-        btn_clr_chat = QPushButton("🗑")
-        btn_clr_chat.setFixedSize(32, 30)
+        sh_lay.addWidget(self.shiro_avatar, alignment=Qt.AlignmentFlag.AlignTop)
+
+        sh_right = QVBoxLayout()
+        sh_right.setSpacing(6)
+        sh_title_row = QHBoxLayout()
+        sh_title_row.setSpacing(6)
+        lbl_shiro_name = QLabel("Shiro")
+        lbl_shiro_name.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 13px; font-weight: 700; border: none; background: transparent;")
+        self.lbl_shiro_facet = QLabel("· Trickster")
+        self.lbl_shiro_facet.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 12px; font-weight: 500; border: none; background: transparent;")
+        self.lbl_shiro_mood = QLabel("")
+        self.lbl_shiro_mood.setVisible(False)
+        btn_clr_chat = QPushButton("↺")
+        btn_clr_chat.setFixedSize(26, 24)
         btn_clr_chat.setToolTip("Xóa lịch sử chat Shiro")
         btn_clr_chat.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clr_chat.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 6px; color: #a1a1aa; font-size: 13px; padding: 0px; }"
+            "QPushButton:hover { background: #18181b; color: #fafafa; }"
+        )
         btn_clr_chat.clicked.connect(self.clear_shiro_chat)
-        shiro_hdr.addWidget(self.shiro_avatar)
-        shiro_hdr.addLayout(hdr_meta, stretch=1)
-        shiro_hdr.addWidget(btn_clr_chat, alignment=Qt.AlignmentFlag.AlignTop)
-        vl_chat.addLayout(shiro_hdr)
+        sh_title_row.addWidget(lbl_shiro_name)
+        sh_title_row.addWidget(self.lbl_shiro_facet)
+        sh_title_row.addStretch(1)
+        sh_title_row.addWidget(btn_clr_chat)
+        sh_right.addLayout(sh_title_row)
+
+        self.lbl_shiro_hero_line = QLabel("No rush, the board is still pretty balanced.")
+        self.lbl_shiro_hero_line.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_shiro_hero_line.setWordWrap(True)
+        self.lbl_shiro_hero_line.setStyleSheet(
+            f"background-color: {_pal['bgPanel']}; color: {_pal['textPrimary']}; "
+            f"border: none; border-left: 3px solid {_pal['accentIndigo']}; "
+            "border-radius: 0px; border-top-right-radius: 8px; border-bottom-right-radius: 8px; "
+            "padding: 7px 10px; font-size: 12.5px;"
+        )
+        self._hero_last_raw = ""
+        self._hero_tokens = []
+        self._hero_pos = 0
+        self._hero_timer = QTimer(self)
+        self._hero_timer.setSingleShot(True)
+        self._hero_timer.timeout.connect(self._tick_hero_katana)
+        sh_right.addWidget(self.lbl_shiro_hero_line)
+        sh_lay.addLayout(sh_right, stretch=1)
+        vl_chat.addWidget(self.shiro_hero_card)
 
         self.txt_shiro_log = QTextBrowser()
         self.txt_shiro_log.setOpenExternalLinks(False)
-        self.txt_shiro_log.setMinimumHeight(240)
+        self.txt_shiro_log.setMinimumHeight(200)
         self.txt_shiro_log.setStyleSheet(
-            "QTextBrowser { background-color: rgba(7, 10, 18, 248); color: #f1f5f9; "
-            "border: 1px solid rgba(244, 114, 182, 0.30); border-radius: 10px; padding: 8px; font-family: 'Segoe UI'; font-size: 13px; }"
+            f"QTextBrowser {{ background-color: {_pal['bgSurface']}; color: {_pal['textPrimary']}; "
+            f"border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; padding: 10px; font-family: 'Segoe UI'; font-size: 12.5px; }}"
         )
         vl_chat.addWidget(self.txt_shiro_log, stretch=1)
 
@@ -7240,49 +7437,43 @@ class LogDrawerWindow(QWidget):
         shiro_react.setContentsMargins(0, 0, 0, 0)
         shiro_react.setSpacing(6)
         btn_style_react = (
-            "QPushButton { background-color: rgba(30, 41, 59, 225); border: 1px solid rgba(244, 114, 182, 0.38); "
-            "border-radius: 8px; padding: 4px 8px; font-size: 11.5px; font-weight: 700; color: #f8fafc; } "
-            "QPushButton:hover { background-color: rgba(131, 24, 67, 200); border-color: #f472b6; color: #fff1f2; }"
+            f"QPushButton {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 500; color: {_pal['textPrimary']}; }} "
+            "QPushButton:hover { background-color: #27272a; border-color: #3f3f46; }"
         )
-        self.btn_react_pat = QPushButton("🍬 Xoa đầu")
+        self.btn_react_pat = QPushButton("Xoa đầu")
         self.btn_react_pat.setFixedHeight(32)
         self.btn_react_pat.setToolTip("Giảm cay cú, tăng tự tin → dễ vào Autopilot chủ quan")
         self.btn_react_pat.setStyleSheet(btn_style_react)
         self.btn_react_pat.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_react_pat.clicked.connect(lambda: self.request_player_reaction.emit("pat"))
 
-        self.btn_react_tease = QPushButton("😜 Chọc quê")
+        self.btn_react_tease = QPushButton("Chọc quê")
         self.btn_react_tease.setFixedHeight(32)
         self.btn_react_tease.setToolTip("Tăng +2.0 Cay cú (+0.5 nếu vừa đi hớ), dễ kích hoạt Yandere khô máu")
         self.btn_react_tease.setStyleSheet(btn_style_react)
         self.btn_react_tease.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_react_tease.clicked.connect(lambda: self.request_player_reaction.emit("tease"))
 
-        self.btn_react_draw = QPushButton("🏳️ Xin hòa")
+        self.btn_react_draw = QPushButton("Xin hòa")
         self.btn_react_draw.setFixedHeight(32)
         self.btn_react_draw.setToolTip("Ưu thế/Yandere → từ chối thẳng; mệt/lép → miễn cưỡng đồng ý")
         self.btn_react_draw.setStyleSheet(btn_style_react)
         self.btn_react_draw.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_react_draw.clicked.connect(lambda: self.request_player_reaction.emit("offer_draw"))
 
-        shiro_react.addWidget(self.btn_react_pat, stretch=1)
-        shiro_react.addWidget(self.btn_react_tease, stretch=1)
-        shiro_react.addWidget(self.btn_react_draw, stretch=1)
-        vl_chat.addLayout(shiro_react)
-
-        self.btn_grudge_puzzle = QPushButton("⚔ Sửa sai cùng Shiro (Grudge Puzzle)")
+        self.btn_grudge_puzzle = QPushButton("Grudge Puzzle")
         self.btn_grudge_puzzle.setFixedHeight(32)
         self.btn_grudge_puzzle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_grudge_puzzle.setToolTip("Mở lại nước blunder cũ từ memory.db v5 để luyện phản xạ (Ebbinghaus +1/+3/+7/+14 ngày)")
-        _set_style_if_changed(
-            self.btn_grudge_puzzle,
-            "idle",
-            "QPushButton { background-color: rgba(88, 28, 135, 195); border: 1px solid rgba(192, 132, 252, 0.58); "
-            "border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 700; color: #f3e8ff; } "
-            "QPushButton:hover { background-color: rgba(126, 34, 206, 235); border-color: #e9d5ff; }",
-        )
+        _set_style_if_changed(self.btn_grudge_puzzle, "idle", btn_style_react)
         self.btn_grudge_puzzle.clicked.connect(self._on_open_grudge_puzzle)
-        vl_chat.addWidget(self.btn_grudge_puzzle)
+
+        shiro_react.addWidget(self.btn_react_pat, stretch=1)
+        shiro_react.addWidget(self.btn_react_tease, stretch=1)
+        shiro_react.addWidget(self.btn_react_draw, stretch=1)
+        shiro_react.addWidget(self.btn_grudge_puzzle, stretch=1)
+        vl_chat.addLayout(shiro_react)
 
         shiro_comp = QHBoxLayout()
         shiro_comp.setSpacing(6)
@@ -7290,21 +7481,21 @@ class LogDrawerWindow(QWidget):
         self.txt_shiro_chat.setFixedHeight(36)
         self.txt_shiro_chat.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.txt_shiro_chat.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
-        self.txt_shiro_chat.setPlaceholderText("Nhắn cho Shiro... (Enter gửi · Talk-Then-Move)")
+        self.txt_shiro_chat.setPlaceholderText("Message Shiro... (Enter to send)")
         self.txt_shiro_chat.setStyleSheet(
-            "QLineEdit { background-color: rgba(15, 23, 42, 240); border: 1px solid rgba(148, 163, 184, 0.38); "
-            "border-radius: 9px; padding: 0px 11px; color: #f8fafc; font-size: 12.5px; }"
-            "QLineEdit:focus { border: 1.5px solid #f472b6; }"
+            f"QLineEdit {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 9px; padding: 0px 12px; color: {_pal['textPrimary']}; font-size: 12.5px; }}"
+            f"QLineEdit:focus {{ border: 1px solid {_pal['accentIndigo']}; }}"
         )
         self.txt_shiro_chat.returnPressed.connect(self._emit_user_chat)
         self.txt_shiro_chat.installEventFilter(self)
-        self.btn_shiro_send = QPushButton("Gửi ➤")
+        self.btn_shiro_send = QPushButton("Gửi")
         self.btn_shiro_send.setFixedHeight(36)
         self.btn_shiro_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_shiro_send.setStyleSheet(
-            "QPushButton { background-color: #be185d; border: 1px solid #f472b6; border-radius: 9px; "
-            "padding: 0px 16px; font-size: 12px; font-weight: 800; color: #fff1f2; } "
-            "QPushButton:hover { background-color: #db2777; }"
+            f"QPushButton {{ background-color: {_pal['accentIndigo']}; border: 1px solid {_pal['accentIndigo']}; border-radius: 9px; "
+            "padding: 0px 18px; font-size: 12.5px; font-weight: 600; color: #ffffff; } "
+            "QPushButton:hover { background-color: #5457e5; }"
         )
         self.btn_shiro_send.clicked.connect(self._emit_user_chat)
         shiro_comp.addWidget(self.txt_shiro_chat, stretch=1)
@@ -7313,30 +7504,30 @@ class LogDrawerWindow(QWidget):
 
         self.brain_splitter.addWidget(left_scroll)
         self.brain_splitter.addWidget(right_widget)
-        self.brain_splitter.setStretchFactor(0, 1)
-        self.brain_splitter.setStretchFactor(1, 1)
-        self.brain_splitter.setSizes([int(_start_w * 0.50), int(_start_w * 0.46)])
+        self.brain_splitter.setStretchFactor(0, 5)
+        self.brain_splitter.setStretchFactor(1, 6)
+        self.brain_splitter.setSizes([380, 420])
         tab_mem_lay.addWidget(self.brain_splitter, stretch=1)
 
-        self.tabs.addTab(tab_live, "🪟 Overlay")
-        self.tabs.addTab(tab_pgn, "♟ Board / Spectator")
-        self.tabs.addTab(tab_gate, "🌐 Gate & API")
-        self.tabs.addTab(tab_mem, "🧠 Shiro Brain")
-        self.tabs.currentChanged.connect(lambda idx: self.refresh_memory_tab() if idx == 3 else None)
+        self.tabs.addTab(tab_live, "Overlay")
+        self.tabs.addTab(tab_pgn, "Board")
+        self.tabs.addTab(tab_gate, "Gate")
+        self.tabs.addTab(tab_mem, "Shiro")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         vbox.addWidget(self.tabs, stretch=1)
 
-        # Footer resize bar with QSizeGrip so the frameless panel can be dragged bigger/smaller
+        # Minimal transparent bottom resize grip
         footer = QHBoxLayout()
-        footer.setContentsMargins(4, 0, 0, 0)
+        footer.setContentsMargins(2, 0, 0, 0)
         footer.setSpacing(6)
-        lbl_grip_hint = QLabel("Kéo thanh tiêu đề để di chuyển · Kéo góc phải dưới để thay đổi kích thước")
-        lbl_grip_hint.setStyleSheet("color: rgba(148, 163, 184, 0.72); font-size: 10px; border: none; background: transparent;")
+        lbl_grip_hint = QLabel("Kéo thanh trên để di chuyển · Kéo góc phải dưới để chỉnh cỡ")
+        lbl_grip_hint.setStyleSheet("color: #52525b; font-size: 10px; border: none; background: transparent;")
         self._size_grip = QSizeGrip(self.container)
-        self._size_grip.setFixedSize(18, 18)
+        self._size_grip.setFixedSize(14, 14)
         self._size_grip.setToolTip("Kéo để thay đổi kích thước bảng điều khiển")
         self._size_grip.setStyleSheet(
-            "QSizeGrip { background: rgba(56, 189, 248, 0.25); border-top-left-radius: 6px; border-bottom-right-radius: 10px; }"
-            "QSizeGrip:hover { background: rgba(56, 189, 248, 0.55); }"
+            "QSizeGrip { background: rgba(99, 102, 241, 0.25); border-top-left-radius: 5px; border-bottom-right-radius: 10px; }"
+            "QSizeGrip:hover { background: rgba(99, 102, 241, 0.65); }"
         )
         footer.addWidget(lbl_grip_hint)
         footer.addStretch(1)
@@ -7348,6 +7539,7 @@ class LogDrawerWindow(QWidget):
         _init_cfg = load_config()
         self.set_ai_chat_enabled(bool(_init_cfg.get("ai_chat_enabled", True)))
         self.set_chat_language(str(_init_cfg.get("chat_language", "en") or "en"))
+        self._switch_rail_tab(3)
         self._render_shiro_chat()
         self.refresh_memory_tab()
 
@@ -7389,6 +7581,37 @@ class LogDrawerWindow(QWidget):
         self._drawer_drag_pos = None
         super().mouseReleaseEvent(e)
 
+    def _switch_rail_tab(self, idx: int):
+        if hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(int(idx))
+        self._on_tab_changed(int(idx))
+
+    def _on_tab_changed(self, idx: int):
+        titles = {
+            0: "Overlay & Log",
+            1: "Board / Spectator",
+            2: "Gate & API",
+            3: "Shiro · Chat & Brain",
+        }
+        if hasattr(self, "_log_bar"):
+            self._log_bar.setVisible(idx in (0, 1))
+        if hasattr(self, "lbl_panel_title"):
+            _set_text_if_changed(self.lbl_panel_title, titles.get(idx, "Shiro"))
+        for tab_i, btn in getattr(self, "_rail_buttons", {}).items():
+            active = (tab_i == idx)
+            _set_style_if_changed(
+                btn,
+                active,
+                "QPushButton { background-color: rgba(99, 102, 241, 0.18); border: 1px solid rgba(99, 102, 241, 0.42); "
+                "border-radius: 9px; color: #a5b4fc; font-size: 16px; padding: 0px; }"
+                if active
+                else "QPushButton { background: transparent; border: 1px solid transparent; "
+                     "border-radius: 9px; color: #71717a; font-size: 16px; padding: 0px; }"
+                     "QPushButton:hover { background: #18181b; color: #fafafa; }",
+            )
+        if idx == 3:
+            self.refresh_memory_tab()
+
     def _toggle_expand(self):
         scr = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
         ag = scr.availableGeometry() if scr is not None else QRect(0, 0, 1280, 900)
@@ -7397,20 +7620,22 @@ class LogDrawerWindow(QWidget):
             new_w = min(1080, max(self.minimumWidth(), ag.width() - 32))
             new_h = min(920, max(self.minimumHeight(), ag.height() - 32))
             self._drawer_expanded = True
-            self.btn_expand.setText("⤡ Thu gọn")
+            self.btn_expand.setText("⤡")
+            self.btn_expand.setToolTip("Thu gọn bảng điều khiển")
         else:
             new_w, new_h = self._drawer_normal_size
             new_w = max(self.minimumWidth(), min(ag.width() - 24, new_w))
             new_h = max(self.minimumHeight(), min(ag.height() - 24, new_h))
             self._drawer_expanded = False
-            self.btn_expand.setText("⤢ Mở rộng")
+            self.btn_expand.setText("⤢")
+            self.btn_expand.setToolTip("Mở rộng bảng điều khiển")
         self.resize(new_w, new_h)
         if scr is not None:
             nx = max(ag.left(), min(self.x(), ag.right() - new_w + 1))
             ny = max(ag.top(), min(self.y(), ag.bottom() - new_h + 1))
             self.move(nx, ny)
         if hasattr(self, "brain_splitter"):
-            self.brain_splitter.setSizes([int(new_w * 0.48), int(new_w * 0.48)])
+            self.brain_splitter.setSizes([int(new_w * 0.44), int(new_w * 0.48)])
         self._persist_drawer_size()
 
     def _persist_drawer_size(self):
@@ -7446,20 +7671,20 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "btn_ai_chat_tab"):
             return
         ai_on = bool(enabled)
-        _set_text_if_changed(self.btn_ai_chat_tab, "🖥 AI: ON" if ai_on else "🖥 AI: OFF")
+        _set_text_if_changed(self.btn_ai_chat_tab, "AI: ON" if ai_on else "AI: OFF")
         _set_style_if_changed(
             self.btn_ai_chat_tab,
             ai_on,
-            "QPushButton { background-color: rgba(14, 116, 144, 225); border: 1px solid #67e8f9; "
-            "border-radius: 8px; padding: 3px 11px; font-size: 11px; font-weight: 800; color: #ecfeff; }"
+            "QPushButton { background-color: rgba(99, 102, 241, 0.22); border: 1px solid #6366f1; "
+            "border-radius: 8px; padding: 3px 11px; font-size: 11.5px; font-weight: 600; color: #c7d2fe; }"
             if ai_on
-            else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                 "border-radius: 8px; padding: 3px 11px; font-size: 11px; font-weight: 700; color: #94a3b8; }",
+            else "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+                 "border-radius: 8px; padding: 3px 11px; font-size: 11.5px; font-weight: 500; color: #71717a; }",
         )
         if not ai_on:
-            self.set_shiro_status("💤 Offline", "muted")
+            self.set_shiro_status("Offline", "muted")
         else:
-            self.set_shiro_status("🖥 Sẵn sàng", "idle")
+            self.set_shiro_status("Sẵn sàng", "idle")
 
     def set_local_ai_status(self, info: dict):
         if not hasattr(self, "lbl_local_ai_status") or not isinstance(info, dict):
@@ -7473,33 +7698,33 @@ class LogDrawerWindow(QWidget):
         reason = str(info.get("reason") or "").strip()
         life_txt = "Tự bật/tắt cùng app" if managed else "Chạy ngoài (giữ khi thoát)"
         if provider == "offline":
-            txt = "🤖 Local AI: 💤 TẮT (mode=offline · dùng thoại Offline nội bộ)"
-            style = "background-color: rgba(30, 41, 59, 200); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px; padding: 9px 11px; color: #94a3b8; font-family: 'Consolas'; font-size: 11.5px;"
+            txt = "Local AI: TẮT (mode=offline · dùng thoại Offline nội bộ)"
+            style = "background-color: #121215; border: 1px solid #27272a; border-radius: 10px; padding: 11px 12px; color: #71717a; font-family: 'Consolas'; font-size: 11.5px;"
             key = "off_mode"
         elif state == "online":
             lat_txt = f"{float(latency):.1f}ms" if isinstance(latency, (int, float)) else "--"
             txt = (
-                f"🤖 Local AI (Ollama): ● ONLINE · {lat_txt}\n"
-                f"   Model: {model} | {url}\n"
-                f"   Vòng đời: {life_txt}"
+                f"Local AI (Ollama): ● ONLINE · {lat_txt}\n"
+                f"  Model: {model} | {url}\n"
+                f"  Vòng đời: {life_txt}"
             )
-            style = "background-color: rgba(6, 78, 59, 170); border: 1px solid rgba(52, 211, 153, 0.55); border-radius: 8px; padding: 9px 11px; color: #d1fae5; font-family: 'Consolas'; font-size: 11.5px;"
+            style = "background-color: #121215; border: 1px solid rgba(99, 102, 241, 0.45); border-radius: 10px; padding: 11px 12px; color: #e4e4e7; font-family: 'Consolas'; font-size: 11.5px;"
             key = "online"
         elif state == "starting":
             txt = (
-                f"🤖 Local AI (Ollama): ◌ Đang khởi động...\n"
-                f"   Model: {model} | {url}"
+                f"Local AI (Ollama): ◌ Đang khởi động...\n"
+                f"  Model: {model} | {url}"
             )
-            style = "background-color: rgba(120, 53, 15, 180); border: 1px solid rgba(251, 191, 36, 0.55); border-radius: 8px; padding: 9px 11px; color: #fef3c7; font-family: 'Consolas'; font-size: 11.5px;"
+            style = "background-color: #121215; border: 1px solid #3f3f46; border-radius: 10px; padding: 11px 12px; color: #d4d4d8; font-family: 'Consolas'; font-size: 11.5px;"
             key = "starting"
         else:
             rsn_s = f" ({reason})" if reason else ""
             txt = (
-                f"🤖 Local AI (Ollama): ○ OFFLINE{rsn_s}\n"
-                f"   Model: {model} | {url}\n"
-                f"   Đang dùng fallback thoại Offline"
+                f"Local AI (Ollama): ○ OFFLINE{rsn_s}\n"
+                f"  Model: {model} | {url}\n"
+                f"  Đang dùng fallback thoại Offline"
             )
-            style = "background-color: rgba(69, 10, 10, 170); border: 1px solid rgba(248, 113, 113, 0.45); border-radius: 8px; padding: 9px 11px; color: #fecaca; font-family: 'Consolas'; font-size: 11.5px;"
+            style = "background-color: #121215; border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 10px; padding: 11px 12px; color: #fca5a5; font-family: 'Consolas'; font-size: 11.5px;"
             key = "offline"
         _set_text_if_changed(self.lbl_local_ai_status, txt)
         _set_style_if_changed(self.lbl_local_ai_status, key, style)
@@ -7508,15 +7733,15 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "btn_chat_lang_tab"):
             return
         is_en = str(lang or "en").strip().lower() != "vi"
-        _set_text_if_changed(self.btn_chat_lang_tab, "🌐 EN" if is_en else "🌐 VI")
+        _set_text_if_changed(self.btn_chat_lang_tab, "EN" if is_en else "VI")
         _set_style_if_changed(
             self.btn_chat_lang_tab,
             is_en,
-            "QPushButton { background-color: rgba(131, 24, 67, 215); border: 1px solid #f472b6; "
-            "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 800; color: #fce7f3; }"
+            "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+            "border-radius: 8px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; color: #fafafa; }"
             if is_en
-            else "QPushButton { background-color: rgba(120, 53, 15, 215); border: 1px solid #fbbf24; "
-                 "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 800; color: #fef3c7; }",
+            else "QPushButton { background-color: rgba(99, 102, 241, 0.18); border: 1px solid #6366f1; "
+                 "border-radius: 8px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; color: #c7d2fe; }",
         )
         if hasattr(self, "txt_shiro_chat"):
             ph = (
@@ -7535,20 +7760,30 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "lbl_shiro_facet"):
             return
         fn = str(facet_name or "TRICKSTER").upper()
-        colors = {
-            "COLD_PRODIGY": ("rgba(15, 23, 42, 235)", "rgba(56, 189, 248, 0.55)", "#7dd3fc"),
-            "YANDERE_BERSERK": ("rgba(42, 18, 25, 235)", "rgba(244, 63, 94, 0.65)", "#fda4af"),
-            "SLEEPY_DEREDERE": ("rgba(30, 27, 46, 230)", "rgba(167, 139, 250, 0.5)", "#ddd6fe"),
-            "TRICKSTER": ("rgba(31, 26, 18, 225)", "rgba(245, 158, 11, 0.5)", "#fde68a"),
-        }
-        bg, bd, fg = colors.get(fn, colors["TRICKSTER"])
-        _set_text_if_changed(self.lbl_shiro_facet, str(badge_label or fn).strip())
+        pretty = {
+            "COLD_PRODIGY": "Cold Prodigy",
+            "YANDERE_BERSERK": "Yandere",
+            "SLEEPY_DEREDERE": "Sleepy",
+            "TRICKSTER": "Trickster",
+        }.get(fn, str(badge_label or fn).strip().title())
+        is_yan = (fn == "YANDERE_BERSERK")
+        fg = "#f87171" if is_yan else "#a1a1aa"
+        _set_text_if_changed(self.lbl_shiro_facet, f"· {pretty}")
         _set_style_if_changed(
             self.lbl_shiro_facet,
             fn,
-            f"background-color: {bg}; border: 1px solid {bd}; "
-            f"border-radius: 6px; padding: 3px 8px; color: {fg}; font-size: 10.5px; font-weight: 800;",
+            f"color: {fg}; font-size: 12px; font-weight: 500; border: none; background: transparent;",
         )
+        if hasattr(self, "lbl_shiro_hero_line"):
+            bar_col = "#ef4444" if is_yan else "#6366f1"
+            _set_style_if_changed(
+                self.lbl_shiro_hero_line,
+                fn,
+                f"background-color: #18181b; color: #fafafa; "
+                f"border: none; border-left: 2.5px solid {bar_col}; "
+                "border-top-right-radius: 8px; border-bottom-right-radius: 8px; "
+                "padding: 7px 10px; font-size: 12.5px;",
+            )
         if hasattr(self, "shiro_avatar"):
             self.shiro_avatar.set_facet(fn)
 
@@ -7564,15 +7799,15 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "btn_lichess_gate_tab"):
             return
         on = bool(enabled)
-        _set_text_if_changed(self.btn_lichess_gate_tab, "♞ Lichess Bot Gate: ON" if on else "♞ Lichess Bot Gate: OFF")
+        _set_text_if_changed(self.btn_lichess_gate_tab, "Lichess Bot Gate: ON" if on else "Lichess Bot Gate: OFF")
         _set_style_if_changed(
             self.btn_lichess_gate_tab,
             on,
-            "QPushButton { background-color: rgba(6, 78, 59, 230); border: 1px solid #34d399; "
-            "border-radius: 8px; padding: 3px 11px; font-size: 11px; font-weight: 800; color: #d1fae5; }"
+            "QPushButton { background-color: rgba(99, 102, 241, 0.22); border: 1px solid #6366f1; "
+            "border-radius: 8px; padding: 3px 11px; font-size: 11.5px; font-weight: 600; color: #e0e7ff; }"
             if on
-            else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                 "border-radius: 8px; padding: 3px 11px; font-size: 11px; font-weight: 700; color: #94a3b8; }",
+            else "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+                 "border-radius: 8px; padding: 3px 11px; font-size: 11.5px; font-weight: 500; color: #a1a1aa; }",
         )
         if game_url:
             self._active_lichess_game_url = str(game_url)
@@ -7655,15 +7890,15 @@ class LogDrawerWindow(QWidget):
         if not hasattr(self, "lbl_shiro_state"):
             return
         styles = {
-            "idle": "background-color: rgba(15,23,42,220); border: 1px solid rgba(103,232,249,0.35); color: #a5f3fc;",
-            "ok": "background-color: rgba(6,78,59,190); border: 1px solid rgba(52,211,153,0.55); color: #a7f3d0;",
-            "busy": "background-color: rgba(131,24,67,185); border: 1px solid rgba(244,114,182,0.6); color: #fce7f3;",
-            "warn": "background-color: rgba(120,53,15,210); border: 1px solid rgba(251,191,36,0.55); color: #fef3c7;",
-            "muted": "background-color: rgba(30,41,59,210); border: 1px solid rgba(148,163,184,0.3); color: #94a3b8;",
+            "idle": "background-color: #18181b; border: 1px solid #27272a; color: #d4d4d8;",
+            "ok": "background-color: #18181b; border: 1px solid rgba(99, 102, 241, 0.45); color: #c7d2fe;",
+            "busy": "background-color: rgba(99, 102, 241, 0.16); border: 1px solid #6366f1; color: #e0e7ff;",
+            "warn": "background-color: #18181b; border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5;",
+            "muted": "background-color: #18181b; border: 1px solid #27272a; color: #71717a;",
         }
         st = styles.get(tone, styles["idle"])
         _set_text_if_changed(self.lbl_shiro_state, str(label or ""))
-        _set_style_if_changed(self.lbl_shiro_state, tone, f"{st} border-radius: 8px; padding: 5px 10px; font-size: 11.5px; font-weight: 700;")
+        _set_style_if_changed(self.lbl_shiro_state, tone, f"{st} border-radius: 8px; padding: 5px 10px; font-size: 11.5px; font-weight: 500;")
 
     def add_shiro_message(self, role: str, text: str, meta: str = "", msg_id: str = ""):
         txt = str(text or "").strip()
@@ -7710,7 +7945,7 @@ class LogDrawerWindow(QWidget):
         if not due:
             if hasattr(self, "btn_grudge_puzzle"):
                 _set_text_if_changed(self.btn_grudge_puzzle, "⚔ Phục thù nước lỗi (0 bài đến hạn)")
-            self.append_shiro_message("assistant", "[wave]Chưa có nước blunder nào đến hạn phục thù đâu~[/wave] Đánh thêm vài ván đi nào ♡", meta="Grudge v5")
+            self.append_shiro_message("assistant", "Chưa có nước blunder nào đến hạn ôn lại đâu. Đánh thêm vài ván đi.", meta="Grudge v5")
             return
         p = due[0]
         motif = str(p.get("motif_tag", "HUNG_PIECE"))
@@ -7730,18 +7965,117 @@ class LogDrawerWindow(QWidget):
         self._shiro_msg_index = {}
         self._render_shiro_chat()
 
+    def _format_hero_html(self, chars: list) -> str:
+        out = []
+        for ch, eff in chars:
+            esc = html.escape(ch).replace("\n", "<br/>")
+            if eff == "shake":
+                out.append(f"<span style='color:#f87171; font-weight:700;'>{esc}</span>")
+            elif eff == "wave":
+                out.append(f"<span style='color:#c7d2fe; font-style:italic;'>{esc}</span>")
+            elif eff == "glitch":
+                out.append(f"<span style='color:#818cf8; font-weight:600;'>{esc}</span>")
+            elif eff == "whisper":
+                out.append(f"<span style='color:#a1a1aa; font-size:11px; font-style:italic;'>{esc}</span>")
+            elif eff == "accent":
+                out.append(f"<span style='color:#a5b4fc; font-weight:600;'>{esc}</span>")
+            else:
+                out.append(esc)
+        return "".join(out)
+
+    def play_hero_katana_line(self, raw_text: str, animate: bool = True):
+        """Animate Katana ZERO typewriter + [pause]/[fast]/[slow]/[shake]/[glitch]/[wave]/[whisper]/[accent] at 0% idle CPU."""
+        if not hasattr(self, "lbl_shiro_hero_line"):
+            return
+        raw = str(raw_text or "").strip()
+        if not raw or raw == getattr(self, "_hero_last_raw", ""):
+            return
+        self._hero_last_raw = raw
+        if _shiro_fp is not None and hasattr(_shiro_fp, "parse_dialogue_tags"):
+            segs = _shiro_fp.parse_dialogue_tags(raw)
+        else:
+            segs = [{"text": raw, "effect": "none", "speed": "normal"}]
+        tokens = []
+        for sg in segs:
+            eff = str(sg.get("effect", "none"))
+            spd = str(sg.get("speed", "normal"))
+            if eff == "pause":
+                tokens.append(("", "pause", "normal"))
+                continue
+            for ch in str(sg.get("text", "")):
+                tokens.append((ch, eff, spd))
+        if not tokens:
+            return
+        if not animate or not hasattr(self, "_hero_timer"):
+            if hasattr(self, "_hero_timer"):
+                self._hero_timer.stop()
+            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
+            self.lbl_shiro_hero_line.setText(self._format_hero_html([(c, e) for c, e, _ in tokens if e != "pause"]))
+            return
+        self._hero_tokens = tokens
+        self._hero_pos = 0
+        self._hero_shown = []
+        self._hero_glitch_step = False
+        self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
+        self._hero_timer.stop()
+        self._hero_timer.start(10)
+
+    def _tick_hero_katana(self):
+        if not hasattr(self, "lbl_shiro_hero_line"):
+            return
+        if self._hero_pos >= len(self._hero_tokens):
+            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
+            return
+        ch, eff, spd = self._hero_tokens[self._hero_pos]
+        if eff == "pause":
+            self._hero_pos += 1
+            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
+            self._hero_timer.start(220)
+            return
+        if eff == "glitch" and (not getattr(self, "_hero_glitch_step", False)) and ch.strip():
+            self._hero_glitch_step = True
+            g_ch = random.choice("#$%&*01")
+            preview = self._hero_shown + [(g_ch, "glitch")]
+            self.lbl_shiro_hero_line.setText(self._format_hero_html(preview))
+            self._hero_timer.start(24)
+            return
+        self._hero_glitch_step = False
+        self._hero_shown.append((ch, eff))
+        self._hero_pos += 1
+        self.lbl_shiro_hero_line.setText(self._format_hero_html(self._hero_shown))
+        if eff == "shake" and ch.strip():
+            dx = random.choice((-2, 2, -1, 1))
+            self.lbl_shiro_hero_line.setContentsMargins(max(0, dx), 0, max(0, -dx), 0)
+        else:
+            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
+        delay_ms = 14 if spd == "fast" else (52 if spd == "slow" else 26)
+        if ch in ".!?":
+            delay_ms = max(delay_ms, 95)
+        elif ch in ",;:":
+            delay_ms = max(delay_ms, 55)
+        self._hero_timer.start(delay_ms)
+
     def _render_shiro_chat(self):
         if not hasattr(self, "txt_shiro_log"):
             return
         if not self._shiro_messages:
             self.txt_shiro_log.setHtml(
-                "<div style='color:#94a3b8; font-size:11px; text-align:center; padding:18px 12px;'>"
-                "<div style='color:#f9a8d4; font-weight:800; font-size:13px; margin-bottom:6px;'>♡ Kurogane Shiro</div>"
-                "<div>Khung chat riêng biệt cho chế độ <b>Shiro von Muzio</b>.</div>"
-                "<div style='margin-top:6px; color:#64748b;'>Nhắn gì bên dưới hoặc bấm 3 nút tương tác trên thanh overlay nhé~</div>"
+                "<div style='color:#71717a; font-size:12px; text-align:center; padding:26px 14px;'>"
+                "Chưa có tin nhắn nào"
                 "</div>"
             )
             return
+        # Update hero speech bubble with Katana ZERO typewriter on finalized Shiro replies
+        for _m in reversed(self._shiro_messages):
+            if _m.get("role") != "user":
+                _is_streaming = (_m.get("meta") == "đang gõ...")
+                if _is_streaming:
+                    _clean_h = _shiro_fp.strip_dialogue_tags(_m["text"]) if (_shiro_fp is not None and hasattr(_shiro_fp, "strip_dialogue_tags")) else _m["text"]
+                    if hasattr(self, "lbl_shiro_hero_line") and _clean_h.strip():
+                        self.play_hero_katana_line(_m["text"], animate=False)
+                else:
+                    self.play_hero_katana_line(_m["text"], animate=True)
+                break
         parts = []
         for m in self._shiro_messages:
             if m["role"] != "user" and _shiro_fp is not None and hasattr(_shiro_fp, "parse_dialogue_tags"):
@@ -7753,11 +8087,15 @@ class LogDrawerWindow(QWidget):
                     if eff == "pause":
                         frag.append(" ")
                     elif eff == "shake":
-                        frag.append(f"<span style='color:#fb7185; font-weight:800;'>{txt_s}</span>")
+                        frag.append(f"<span style='color:#f87171; font-weight:700;'>{txt_s}</span>")
                     elif eff == "wave":
-                        frag.append(f"<span style='color:#f9a8d4; font-style:italic;'>{txt_s}</span>")
+                        frag.append(f"<span style='color:#c7d2fe; font-style:italic;'>{txt_s}</span>")
                     elif eff == "glitch":
-                        frag.append(f"<span style='color:#7dd3fc; font-weight:700;'>{txt_s}</span>")
+                        frag.append(f"<span style='color:#818cf8; font-weight:600;'>{txt_s}</span>")
+                    elif eff == "whisper":
+                        frag.append(f"<span style='color:#a1a1aa; font-style:italic;'>{txt_s}</span>")
+                    elif eff == "accent":
+                        frag.append(f"<span style='color:#a5b4fc; font-weight:600;'>{txt_s}</span>")
                     else:
                         frag.append(txt_s)
                 body_html = "".join(frag)
@@ -7770,18 +8108,18 @@ class LogDrawerWindow(QWidget):
                     "<table width='100%' cellspacing='0' cellpadding='0' style='margin:4px 0;'><tr>"
                     "<td width='20%'></td>"
                     "<td align='right'>"
-                    "<div style='background-color:#0f2942; border:1px solid #38bdf8; border-radius:9px; "
-                    f"padding:7px 11px; color:#f0f9ff; font-size:12.5px; text-align:left;'>{body_html}"
-                    f"<div style='color:#7dd3fc; font-size:10px; margin-top:3px; text-align:right;'>Anh · {meta_html}</div>"
+                    "<div style='background-color:#1e1b4b; border:1px solid #3730a3; border-radius:8px; "
+                    f"padding:7px 11px; color:#fafafa; font-size:12.5px; text-align:left;'>{body_html}"
+                    f"<div style='color:#a5b4fc; font-size:10px; margin-top:3px; text-align:right;'>Bạn · {meta_html}</div>"
                     "</div></td></tr></table>"
                 )
             else:
                 parts.append(
                     "<table width='100%' cellspacing='0' cellpadding='0' style='margin:4px 0;'><tr>"
                     "<td align='left'>"
-                    "<div style='background-color:#261326; border:1px solid #f472b6; border-radius:9px; "
-                    f"padding:7px 11px; color:#fdf2f8; font-size:12.5px; text-align:left;'>{body_html}"
-                    f"<div style='color:#f9a8d4; font-size:10px; margin-top:3px;'>Shiro · {meta_html}</div>"
+                    "<div style='background-color:#18181b; border:1px solid #27272a; border-left:2.5px solid #6366f1; border-radius:8px; "
+                    f"padding:7px 11px; color:#fafafa; font-size:12.5px; text-align:left;'>{body_html}"
+                    f"<div style='color:#71717a; font-size:10px; margin-top:3px;'>Shiro · {meta_html}</div>"
                     "</div></td>"
                     "<td width='14%'></td></tr></table>"
                 )
@@ -7887,27 +8225,27 @@ class LogDrawerWindow(QWidget):
             if hasattr(self, "lbl_neural_spike"):
                 ref_left = int(ro.get("yandere_refractory_left", 0) or 0)
                 if ro.get("yandere_spike"):
-                    self.lbl_neural_spike.setText("⚡ Bùng nổ Yandere")
-                    self.lbl_neural_spike.setStyleSheet("color: #fda4af; font-size: 10.5px; font-weight: 800; border: none; background: transparent;")
+                    self.lbl_neural_spike.setText("Yandere spike")
+                    self.lbl_neural_spike.setStyleSheet("color: #f87171; font-size: 10.5px; font-weight: 700; border: none; background: transparent;")
                 elif ref_left > 0:
-                    self.lbl_neural_spike.setText(f"💤 Kỳ trơ ({ref_left}n)")
-                    self.lbl_neural_spike.setStyleSheet("color: #fcd34d; font-size: 10.5px; font-weight: 800; border: none; background: transparent;")
+                    self.lbl_neural_spike.setText(f"Kỳ trơ ({ref_left}n)")
+                    self.lbl_neural_spike.setStyleSheet("color: #a1a1aa; font-size: 10.5px; font-weight: 600; border: none; background: transparent;")
                 else:
                     self.lbl_neural_spike.setText("Ổn định")
-                    self.lbl_neural_spike.setStyleSheet("color: #6ee7b7; font-size: 10.5px; font-weight: 700; border: none; background: transparent;")
+                    self.lbl_neural_spike.setStyleSheet("color: #a5b4fc; font-size: 10.5px; font-weight: 600; border: none; background: transparent;")
             n24 = list(ro.get("sensory") or [0.0] * 8)[:8] + list(ro.get("liquid") or [0.0] * 12)[:12] + list(ro.get("motor_u") or [0.0] * 4)[:4]
             if hasattr(self, "_neural_cells") and len(n24) >= 24:
                 for _i, _cell in enumerate(self._neural_cells):
                     val = float(n24[_i])
                     mag = max(0.0, min(1.0, abs(val)))
                     if _i < 8:
-                        col = f"rgba(56, 189, 248, {0.18 + mag * 0.72:.2f})"
+                        col = f"rgba(99, 102, 241, {0.14 + mag * 0.72:.2f})"
                     elif _i < 20:
-                        base_rgb = "236, 72, 153" if val >= 0 else "239, 68, 68"
-                        col = f"rgba({base_rgb}, {0.18 + mag * 0.75:.2f})"
+                        base_rgb = "129, 140, 248" if val >= 0 else "239, 68, 68"
+                        col = f"rgba({base_rgb}, {0.14 + mag * 0.74:.2f})"
                     else:
-                        col = f"rgba(251, 191, 36, {0.22 + mag * 0.78:.2f})"
-                    _cell.setStyleSheet(f"background: {col}; border-radius: 2px; border: 1px solid rgba(255,255,255,0.16);")
+                        col = f"rgba(244, 244, 245, {0.12 + mag * 0.68:.2f})"
+                    _cell.setStyleSheet(f"background: {col}; border-radius: 3px; border: 1px solid #27272a;")
         except Exception:
             pass
 
@@ -8182,12 +8520,12 @@ class GlassFrameWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
-        self.PAD = 6
-        self.HEADER_H = 78
-        self.FOOTER_H = 24
-        self.LEFT_BAR_W = 14
-        self.BORDER_W = 8
-        self.setMinimumSize(320, 320 + self.HEADER_H + self.FOOTER_H - 2 * self.BORDER_W)
+        self.PAD = 4
+        self.HEADER_H = 40
+        self.FOOTER_H = 8
+        self.LEFT_BAR_W = 10
+        self.BORDER_W = 0
+        self.setMinimumSize(320, 320 + self.HEADER_H + self.FOOTER_H)
 
         cfg = load_config()
         init_w = max(340, cfg.get("win_w", 560))
@@ -8200,101 +8538,135 @@ class GlassFrameWindow(QWidget):
         self.eval_score = 0.0
         self.screen_roi = {"left": 0, "top": 0, "width": 0, "height": 0}
 
+        _ui_spec = _load_shared_overlay_ui_spec()
+        _pal = _ui_spec["palette"]
         self.top_bar = QWidget(self)
         self.top_bar.setObjectName("TopBarContainer")
-        self.top_bar.setStyleSheet("""
-            QWidget#TopBarContainer {
-                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 rgba(11, 15, 25, 250), stop:0.55 rgba(17, 24, 39, 250), stop:1 rgba(23, 31, 52, 250));
-                border-top-left-radius: 13px;
-                border-top-right-radius: 13px;
-                border-top: 1px solid rgba(255, 255, 255, 0.14);
-                color: #f8fafc;
-                font-family: 'Segoe UI';
-            }
-            QPushButton {
-                background-color: rgba(30, 41, 59, 215);
-                border: 1px solid rgba(148, 163, 184, 0.28);
-                border-radius: 11px;
-                padding: 3px 10px;
-                font-weight: 700;
+        self.top_bar.setStyleSheet(f"""
+            QWidget#TopBarContainer {{
+                background-color: rgba(9, 9, 11, 228);
+                border: 1px solid {_pal['borderSubtle']};
+                border-radius: 10px;
+                color: {_pal['textPrimary']};
+                font-family: 'Segoe UI', 'Inter', sans-serif;
+            }}
+            QPushButton {{
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 7px;
+                padding: 2px 7px;
+                font-weight: 500;
                 font-size: 11px;
-                color: #f1f5f9;
-            }
-            QPushButton:hover {
-                background-color: rgba(51, 65, 85, 245);
-                border-color: rgba(56, 189, 248, 0.65);
-            }
-            QComboBox {
-                background-color: rgba(30, 41, 59, 230);
-                border: 1px solid rgba(99, 102, 241, 0.55);
-                border-radius: 11px;
-                padding: 2px 9px;
-                font-weight: 700;
-                font-size: 11px;
-                color: #e0e7ff;
-            }
-            QComboBox:hover {
-                background-color: rgba(43, 55, 79, 250);
-                border-color: #818cf8;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 16px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #0f172a;
-                color: #f8fafc;
-                selection-background-color: #4f46e5;
-                selection-color: #ffffff;
-                border: 1px solid #6366f1;
-                border-radius: 8px;
-                padding: 3px;
-                outline: 0;
-            }
+                color: #d4d4d8;
+            }}
+            QPushButton:hover {{
+                background-color: {_pal['bgPanel']};
+                border-color: {_pal['borderSubtle']};
+                color: {_pal['textPrimary']};
+            }}
         """)
         self._last_clock_str = "03:00"
-        vbox = QVBoxLayout(self.top_bar)
-        vbox.setContentsMargins(8, 6, 8, 5)
-        vbox.setSpacing(5)
+        bar_hbox = QHBoxLayout(self.top_bar)
+        bar_hbox.setContentsMargins(10, 4, 6, 4)
+        bar_hbox.setSpacing(6)
 
-        # TANG 1: Compact Pro Toolbar (1 hang duy nhat)
-        row1 = QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(5)
+        self._overlay_brand_dot = QLabel("●")
+        self._overlay_brand_dot.setStyleSheet(f"color: {_pal['accentIndigo']}; font-size: 10px; border: none; background: transparent;")
+        bar_hbox.addWidget(self._overlay_brand_dot)
 
-        self.btn_start = QPushButton("⚡ Sync")
-        self.btn_start.setFixedHeight(26)
+        self.lbl_eval_pill = QLabel("0.00 | 03:00")
+        self.lbl_eval_pill.setFixedHeight(26)
+        self.lbl_eval_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_eval_pill.setStyleSheet(
+            f"background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 6px; padding: 0px 8px; color: {_pal['textPrimary']}; font-family: Consolas; font-size: 11px; font-weight: 600;"
+        )
+        bar_hbox.addWidget(self.lbl_eval_pill)
+
+        self.lbl_status = QLabel("Sẵn sàng · bấm ⌖ rồi Sync")
+        self.lbl_status.setFixedHeight(26)
+        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_status.setStyleSheet(
+            f"background: transparent; border: none; padding: 0px 4px; color: {_pal['textMuted']}; font-size: 11px; font-weight: 500;"
+        )
+        bar_hbox.addWidget(self.lbl_status, stretch=1)
+
+        self.lbl_threat_pill = QLabel("")
+        self.lbl_threat_pill.setFixedHeight(24)
+        self.lbl_threat_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_threat_pill.setStyleSheet(
+            f"background-color: rgba(127, 29, 29, 230); border: 1px solid {_pal['accentDanger']}; "
+            "border-radius: 6px; padding: 0px 7px; color: #fef2f2; font-size: 10.5px; font-weight: 600;"
+        )
+        self.lbl_threat_pill.hide()
+        bar_hbox.addWidget(self.lbl_threat_pill)
+
+        self.btn_snap = QPushButton("⌖")
+        self.btn_snap.setFixedSize(26, 26)
+        self.btn_snap.setStyleSheet(
+            "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 7px; color: #d4d4d8; font-size: 14px; padding: 0px; }"
+            "QPushButton:hover { background-color: #18181b; border-color: #27272a; color: #fafafa; }"
+        )
+        self.btn_snap.setToolTip("Tự động bắt khung 8x8")
+        self.btn_snap.clicked.connect(self.request_autosnap.emit)
+
+        self.btn_open_shiro = QPushButton("Chat")
+        self.btn_open_shiro.setFixedHeight(26)
+        self.btn_open_shiro.setToolTip("Mở ô chat Shiro & thanh nút chế độ")
+        self.btn_open_shiro.clicked.connect(self._open_shiro_chat)
+
+        self.btn_log = QPushButton("◫")
+        self.btn_log.setFixedSize(26, 26)
+        self.btn_log.setStyleSheet(
+            "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 7px; color: #d4d4d8; font-size: 13px; padding: 0px; }"
+            "QPushButton:hover { background-color: #18181b; border-color: #27272a; color: #fafafa; }"
+        )
+        self.btn_log.setToolTip("Hiện / Ẩn bảng điều khiển & Chat Shiro")
+        self.btn_log.clicked.connect(self._toggle_log)
+
+        btn_close = QPushButton("×")
+        btn_close.setFixedSize(26, 26)
+        btn_close.setToolTip("Đóng công cụ")
+        btn_close.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 7px; color: #a1a1aa; font-size: 15px; padding: 0px; }"
+            "QPushButton:hover { background-color: rgba(239, 68, 68, 0.22); color: #fca5a5; }"
+        )
+        btn_close.clicked.connect(QApplication.quit)
+
+        for w_item in (self.btn_snap, self.btn_open_shiro, self.btn_log, btn_close):
+            w_item.setCursor(Qt.CursorShape.PointingHandCursor)
+            bar_hbox.addWidget(w_item)
+
+        # Merge ALL mode controls neatly into the top compact strip of the Shiro Chat panel
+        self.btn_start = QPushButton("Sync")
+        self.btn_start.setFixedHeight(28)
         self.btn_start.setToolTip("Bắt đầu ván mới / Đồng bộ bàn cờ (Alt+3)")
         self.btn_start.setStyleSheet(
-            "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #10b981); "
-            "border: 1px solid #34d399; color: #ffffff; border-radius: 10px; padding: 2px 9px; }"
-            "QPushButton:hover { background-color: #10b981; }"
+            f"QPushButton {{ background-color: {_pal['accentIndigo']}; border: 1px solid {_pal['accentIndigo']}; "
+            "color: #ffffff; border-radius: 7px; padding: 2px 11px; font-size: 11.5px; font-weight: 600; }}"
+            "QPushButton:hover { background-color: #5457e5; }"
         )
         self.btn_start.clicked.connect(self.request_start_or_sync.emit)
 
         self.cmb_elo = QComboBox()
-        self.cmb_elo.setFixedSize(144, 26)
+        self.cmb_elo.setFixedHeight(28)
+        self.cmb_elo.setMinimumWidth(128)
         self.cmb_elo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for ev in ELO_PRESETS:
             if ev == "PERSONAL":
-                self.cmb_elo.addItem("🧠 Shiro von Muzio")
+                self.cmb_elo.addItem("Shiro von Muzio")
             elif ev == "BOT":
-                self.cmb_elo.addItem("🤖 Engine SF19")
+                self.cmb_elo.addItem("Engine SF19")
             else:
-                self.cmb_elo.addItem(f"🧠 {ev}")
+                self.cmb_elo.addItem(str(ev))
         self.cmb_elo.setCurrentIndex(0)
         self.cmb_elo.currentIndexChanged.connect(self.request_select_elo.emit)
         self.cmb_elo.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.cmb_tc = QComboBox()
-        self.cmb_tc.setFixedSize(78, 26)
+        self.cmb_tc.setFixedSize(72, 28)
         self.cmb_tc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.cmb_tc.setStyleSheet(
-            "QComboBox { background-color: rgba(13, 74, 74, 185); border: 1px solid rgba(45, 212, 191, 0.5); color: #99f6e4; border-radius: 10px; padding: 1px 6px; font-weight: 700; font-size: 11px; }"
-            "QComboBox:hover { background-color: rgba(15, 95, 95, 220); }"
-            "QComboBox QAbstractItemView { background-color: #0f172a; color: #99f6e4; selection-background-color: #0d9488; }"
-        )
-        self.cmb_tc.addItems(["⏱ Auto", "⏱ 3p", "⏱ 10p", "⏱ 5p", "⏱ 1p"])
+        self.cmb_tc.addItems(["Auto", "3p", "10p", "5p", "1p"])
         self.cmb_tc.currentIndexChanged.connect(self.request_select_tc.emit)
         self.cmb_tc.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -8306,115 +8678,34 @@ class GlassFrameWindow(QWidget):
             except Exception:
                 pass
 
-        self.btn_autoplay = QPushButton("🤖 Auto")
-        self.btn_autoplay.setFixedHeight(26)
+        self.btn_autoplay = QPushButton("Auto")
+        self.btn_autoplay.setFixedHeight(28)
         self.btn_autoplay.setToolTip("Bật/Tắt tự động đi quân (Alt+1)")
         self.btn_autoplay.clicked.connect(self.request_toggle_autoplay.emit)
 
-        self.btn_snap = QPushButton("🎯")
-        self.btn_snap.setFixedSize(28, 26)
-        self.btn_snap.setToolTip("Tự động bắt khung 8x8")
-        self.btn_snap.setStyleSheet(
-            "QPushButton { background-color: rgba(15, 23, 42, 225); border: 1px solid rgba(56, 189, 248, 0.45); color: #bae6fd; border-radius: 10px; padding: 0px; }"
-            "QPushButton:hover { background-color: rgba(30, 58, 95, 240); border-color: #38bdf8; }"
-        )
-        self.btn_snap.clicked.connect(self.request_autosnap.emit)
-
-        self.btn_log = QPushButton("📊")
-        self.btn_log.setFixedSize(28, 26)
-        self.btn_log.setToolTip("Mở Panel 3 Tab (Live / PGN / Tự học)")
-        self.btn_log.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.3); color: #e2e8f0; border-radius: 10px; padding: 0px; }"
-            "QPushButton:hover { background-color: rgba(51, 65, 85, 240); }"
-        )
-        self.btn_log.clicked.connect(self._toggle_log)
-
-        btn_close = QPushButton("✕")
-        btn_close.setFixedSize(26, 26)
-        btn_close.setToolTip("Đóng công cụ")
-        btn_close.setStyleSheet(
-            "QPushButton { background-color: rgba(127, 29, 29, 190); border: 1px solid rgba(248, 113, 113, 0.45); color: #fecaca; border-radius: 13px; padding: 0px; font-size: 12px; }"
-            "QPushButton:hover { background-color: #dc2626; color: #ffffff; }"
-        )
-        btn_close.clicked.connect(QApplication.quit)
-
-        for w_item in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_snap, self.btn_log):
-            w_item.setCursor(Qt.CursorShape.PointingHandCursor)
-            row1.addWidget(w_item)
-        row1.addStretch(1)
-        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        row1.addWidget(btn_close)
-
-        # TANG 2: Dual HUD Chips (Trai: Chien thuat + PV | Phai: Canh bao De doa + Eval/Dong ho)
-        row2 = QHBoxLayout()
-        row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(5)
-
-        self.lbl_status = QLabel("✨ Bấm [🎯] → [⚡ Sync] để bắt đầu.")
-        self.lbl_status.setFixedHeight(34)
-        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.lbl_status.setStyleSheet(
-            "background-color: rgba(9, 14, 24, 205); border: 1px solid rgba(56, 189, 248, 0.24); "
-            "border-radius: 9px; padding: 2px 9px; color: #bae6fd; font-size: 11px; font-weight: 700;"
-        )
-        row2.addWidget(self.lbl_status, stretch=1)
-
-        self.lbl_threat_pill = QLabel("")
-        self.lbl_threat_pill.setFixedHeight(34)
-        self.lbl_threat_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_threat_pill.setStyleSheet(
-            "background-color: rgba(153, 27, 27, 235); border: 1px solid #f87171; "
-            "border-radius: 9px; padding: 0px 8px; color: #fef2f2; font-size: 11px; font-weight: 800;"
-        )
-        self.lbl_threat_pill.hide()
-        row2.addWidget(self.lbl_threat_pill)
-
-        self.lbl_eval_pill = QLabel("⚖️ 0.00 | 03:00")
-        self.lbl_eval_pill.setFixedHeight(32)
-        self.lbl_eval_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_eval_pill.setStyleSheet(
-            "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.3); "
-            "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;"
-        )
-        row2.addWidget(self.lbl_eval_pill)
-
-        # Nut mo nhanh khung chat rieng cua Shiro + chi bao Khoa An Toan 4 Lop ngay tren dong 2 (header sieu gon 78px)
-        self.btn_open_shiro = QPushButton("💬 Chat ●")
-        self.btn_open_shiro.setFixedHeight(32)
-        self.btn_open_shiro.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_shiro.setToolTip("Mở ô chat riêng & 3 nút tương tác Shiro trong Bảng điều khiển")
-        self.btn_open_shiro.setStyleSheet(
-            "QPushButton { background-color: rgba(131, 24, 67, 205); border: 1px solid #f472b6; "
-            "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; } "
-            "QPushButton:hover { background-color: rgba(190, 24, 93, 235); }"
-        )
-        self.btn_open_shiro.clicked.connect(self._open_shiro_chat)
-        row2.addWidget(self.btn_open_shiro)
-
-        self.btn_open_lichess_hdr = QPushButton("♞ Lichess")
-        self.btn_open_lichess_hdr.setFixedHeight(32)
+        self.btn_open_lichess_hdr = QPushButton("Lichess")
+        self.btn_open_lichess_hdr.setFixedHeight(28)
         self.btn_open_lichess_hdr.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_lichess_hdr.setToolTip("Mở nhanh bảng kết nối Lichess Bot Gate & Live Spectator Mirror")
-        self.btn_open_lichess_hdr.setStyleSheet(
-            "QPushButton { background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(52, 211, 153, 0.45); "
-            "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #a7f3d0; } "
-            "QPushButton:hover { background-color: rgba(6, 78, 59, 230); border-color: #34d399; }"
-        )
+        self.btn_open_lichess_hdr.setToolTip("Mở nhanh tab Lichess Bot Gate")
         self.btn_open_lichess_hdr.clicked.connect(self._open_lichess_gate)
-        row2.addWidget(self.btn_open_lichess_hdr)
 
-        self.lbl_safety_alert = QLabel("🛡️ ESC·F12")
-        self.lbl_safety_alert.setFixedHeight(32)
+        self.lbl_safety_alert = QLabel("ESC·F12")
+        self.lbl_safety_alert.setFixedHeight(26)
         self.lbl_safety_alert.setToolTip("Khóa An Toàn 4 Lớp: ESC / F12 / góc (0,0) / chuột lệch >25px")
         self.lbl_safety_alert.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_safety_alert.setStyleSheet(
-            "background-color: rgba(15, 23, 42, 210); border: 1px solid rgba(16, 185, 129, 0.35); "
-            "border-radius: 9px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;"
+            f"background-color: transparent; border: 1px solid {_pal['borderSubtle']}; "
+            f"border-radius: 6px; padding: 0px 7px; color: #71717a; font-size: 10px; font-weight: 500;"
         )
-        row2.addWidget(self.lbl_safety_alert)
 
-        vbox.addLayout(row1)
-        vbox.addLayout(row2)
+        # Mount mode controls cleanly inside LogDrawerWindow's top compact strip
+        if hasattr(self.log_drawer, "mode_strip_layout"):
+            _ms = self.log_drawer.mode_strip_layout
+            for _mw in (self.btn_start, self.cmb_elo, self.cmb_tc, self.btn_autoplay, self.btn_open_lichess_hdr):
+                _mw.setCursor(Qt.CursorShape.PointingHandCursor)
+                _ms.addWidget(_mw)
+            _ms.addStretch(1)
+            _ms.addWidget(self.lbl_safety_alert)
         self.canvas.show()
         self._sync_canvas_and_hole(update_mask=True)
 
@@ -8458,8 +8749,8 @@ class GlassFrameWindow(QWidget):
         if self.log_drawer.isVisible():
             self.log_drawer.hide()
             self.btn_log.setStyleSheet(
-                "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.3); color: #e2e8f0; border-radius: 11px; }"
-                "QPushButton:hover { background-color: rgba(51, 65, 85, 240); border-color: #94a3b8; }"
+                "QPushButton { background-color: transparent; border: 1px solid transparent; color: #a1a1aa; border-radius: 7px; padding: 0px; }"
+                "QPushButton:hover { background-color: #18181b; border-color: #27272a; color: #fafafa; }"
             )
         else:
             self._position_log_drawer()
@@ -8469,8 +8760,7 @@ class GlassFrameWindow(QWidget):
             self.log_drawer.raise_()
             self.log_drawer.activateWindow()
             self.btn_log.setStyleSheet(
-                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #0ea5e9); "
-                "border: 1px solid #7dd3fc; color: #ffffff; border-radius: 11px; }"
+                "QPushButton { background-color: rgba(99, 102, 241, 0.22); border: 1px solid #6366f1; color: #c7d2fe; border-radius: 7px; padding: 0px; }"
             )
 
     def toggle_lock_mode(self):
@@ -8635,24 +8925,24 @@ class GlassFrameWindow(QWidget):
                 _set_style_if_changed(
                     self.lbl_eval_pill,
                     "pos",
-                    "background-color: rgba(6, 78, 59, 225); border: 1px solid #10b981; "
-                    "border-radius: 9px; padding: 0px 8px; color: #6ee7b7; font-size: 11px; font-weight: 800;",
+                    "background-color: #18181b; border: 1px solid rgba(99, 102, 241, 0.5); "
+                    "border-radius: 6px; padding: 0px 8px; color: #e0e7ff; font-family: Consolas; font-size: 11px; font-weight: 600;",
                 )
             elif my_persp <= -0.45:
                 _set_style_if_changed(
                     self.lbl_eval_pill,
                     "neg",
-                    "background-color: rgba(127, 29, 29, 225); border: 1px solid #f43f5e; "
-                    "border-radius: 9px; padding: 0px 8px; color: #fda4af; font-size: 11px; font-weight: 800;",
+                    "background-color: #18181b; border: 1px solid rgba(239, 68, 68, 0.5); "
+                    "border-radius: 6px; padding: 0px 8px; color: #fca5a5; font-family: Consolas; font-size: 11px; font-weight: 600;",
                 )
             else:
                 _set_style_if_changed(
                     self.lbl_eval_pill,
                     "eq",
-                    "background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(148, 163, 184, 0.35); "
-                    "border-radius: 9px; padding: 0px 8px; color: #e2e8f0; font-size: 11px; font-weight: 800;",
+                    "background-color: #18181b; border: 1px solid #27272a; "
+                    "border-radius: 6px; padding: 0px 8px; color: #fafafa; font-family: Consolas; font-size: 11px; font-weight: 600;",
                 )
-            _set_text_if_changed(self.lbl_eval_pill, f"⚖️ {self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
+            _set_text_if_changed(self.lbl_eval_pill, f"{self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
         for k in ("is_my_turn", "best_move", "best_label", "best_sym", "best_color", "opp_last_move", "opp_sym", "opp_color", "alt_move", "alt_label", "ponder_move", "vision_state", "show_grid"):
             if k in data:
                 setattr(self.canvas, k, data[k])
@@ -8666,42 +8956,49 @@ class GlassFrameWindow(QWidget):
         if "safety_alert" in data and hasattr(self, "lbl_safety_alert"):
             sa = str(data["safety_alert"] or "").strip()
             if sa:
-                _set_text_if_changed(self.lbl_safety_alert, f"⚠️ {sa}")
+                _set_text_if_changed(self.lbl_safety_alert, f"! {sa}")
                 _set_style_if_changed(
                     self.lbl_safety_alert,
                     "warn",
-                    "background-color: rgba(146, 64, 14, 235); border: 1px solid #fbbf24; "
-                    "border-radius: 8px; padding: 0px 7px; color: #fef3c7; font-size: 10px; font-weight: 800;",
+                    "background-color: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.5); "
+                    "border-radius: 6px; padding: 0px 7px; color: #fca5a5; font-size: 10px; font-weight: 600;",
                 )
             else:
-                _set_text_if_changed(self.lbl_safety_alert, "🛡️ ESC·F12·(0,0)")
+                _set_text_if_changed(self.lbl_safety_alert, "ESC·F12")
                 _set_style_if_changed(
                     self.lbl_safety_alert,
                     "ok",
-                    "background-color: rgba(15, 23, 42, 210); border: 1px solid rgba(16, 185, 129, 0.35); "
-                    "border-radius: 8px; padding: 0px 7px; color: #6ee7b7; font-size: 10px; font-weight: 700;",
+                    "background-color: transparent; border: 1px solid #27272a; "
+                    "border-radius: 6px; padding: 0px 7px; color: #71717a; font-size: 10px; font-weight: 500;",
                 )
         if "ai_chat_enabled" in data:
             ai_on = bool(data["ai_chat_enabled"])
             if hasattr(self.log_drawer, "set_ai_chat_enabled"):
                 self.log_drawer.set_ai_chat_enabled(ai_on)
             if hasattr(self, "btn_open_shiro"):
-                _set_text_if_changed(self.btn_open_shiro, "💬 Chat ●" if ai_on else "💬 Chat")
+                _set_text_if_changed(self.btn_open_shiro, "Chat ●" if ai_on else "Chat")
                 _set_style_if_changed(
                     self.btn_open_shiro,
                     ai_on,
-                    "QPushButton { background-color: rgba(131, 24, 67, 205); border: 1px solid #f472b6; "
-                    "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #fce7f3; } "
-                    "QPushButton:hover { background-color: rgba(190, 24, 93, 235); }"
+                    "QPushButton { background-color: rgba(99, 102, 241, 0.18); border: 1px solid rgba(99, 102, 241, 0.45); "
+                    "border-radius: 7px; padding: 0px 9px; font-size: 11px; font-weight: 600; color: #c7d2fe; } "
+                    "QPushButton:hover { background-color: rgba(99, 102, 241, 0.3); }"
                     if ai_on
-                    else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.35); "
-                         "border-radius: 8px; padding: 0px 8px; font-size: 10px; font-weight: 700; color: #94a3b8; }",
+                    else "QPushButton { background-color: transparent; border: 1px solid transparent; "
+                         "border-radius: 7px; padding: 0px 9px; font-size: 11px; font-weight: 500; color: #71717a; }",
                 )
         if "chat_language" in data and hasattr(self.log_drawer, "set_chat_language"):
             self.log_drawer.set_chat_language(str(data["chat_language"] or "en"))
         if "shiro_facet" in data and hasattr(self.log_drawer, "set_shiro_facet"):
             bl_f, fn_f = data["shiro_facet"]
             self.log_drawer.set_shiro_facet(bl_f, fn_f)
+            if hasattr(self, "_overlay_brand_dot"):
+                _is_y = str(fn_f or "").upper() == "YANDERE_BERSERK"
+                _set_style_if_changed(
+                    self._overlay_brand_dot,
+                    _is_y,
+                    f"color: {'#ef4444' if _is_y else '#6366f1'}; font-size: 10px; border: none; background: transparent;",
+                )
         if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
             lg = data["lichess_gate_state"]
             if isinstance(lg, dict):
@@ -8713,20 +9010,20 @@ class GlassFrameWindow(QWidget):
                     str(lg.get("game_url", "")),
                 )
                 if hasattr(self, "btn_open_lichess_hdr"):
-                    _set_text_if_changed(self.btn_open_lichess_hdr, "♞ Lichess ●" if _lg_on else "♞ Lichess")
+                    _set_text_if_changed(self.btn_open_lichess_hdr, "Lichess ●" if _lg_on else "Lichess")
                     _set_style_if_changed(
                         self.btn_open_lichess_hdr,
                         _lg_on,
-                        "QPushButton { background-color: rgba(6, 78, 59, 235); border: 1px solid #34d399; "
-                        "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #d1fae5; }"
+                        "QPushButton { background-color: rgba(99, 102, 241, 0.22); border: 1px solid #6366f1; "
+                        "border-radius: 7px; padding: 2px 9px; font-size: 11.5px; font-weight: 600; color: #e0e7ff; }"
                         if _lg_on
-                        else "QPushButton { background-color: rgba(30, 41, 59, 220); border: 1px solid rgba(52, 211, 153, 0.45); "
-                             "border-radius: 9px; padding: 0px 8px; font-size: 10px; font-weight: 800; color: #a7f3d0; } "
-                             "QPushButton:hover { background-color: rgba(6, 78, 59, 230); border-color: #34d399; }",
+                        else "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+                             "border-radius: 7px; padding: 2px 9px; font-size: 11.5px; font-weight: 500; color: #a1a1aa; } "
+                             "QPushButton:hover { color: #fafafa; border-color: #3f3f46; }",
                     )
                 if "auto_matchmaking" in lg and hasattr(self.log_drawer, "btn_lichess_auto_match"):
                     mm_on = bool(lg.get("auto_matchmaking", False))
-                    _set_text_if_changed(self.log_drawer.btn_lichess_auto_match, "🎯 Auto-Match: ON" if mm_on else "🎯 Auto-Match: OFF")
+                    _set_text_if_changed(self.log_drawer.btn_lichess_auto_match, "Auto-Match: ON" if mm_on else "Auto-Match: OFF")
         if "lichess_mirror" in data and hasattr(self.log_drawer, "update_lichess_spectator"):
             if isinstance(data["lichess_mirror"], dict):
                 self.log_drawer.update_lichess_spectator(data["lichess_mirror"])
@@ -8747,17 +9044,21 @@ class GlassFrameWindow(QWidget):
                     sm.get("id", ""),
                 )
         if "bark_text" in data and str(data["bark_text"] or "").strip():
-            self.lbl_status.setText(f"💬 \"{str(data['bark_text']).strip()}\"")
+            _bt = str(data["bark_text"]).strip()
+            _clean_bt = _shiro_fp.strip_dialogue_tags(_bt) if (_shiro_fp is not None and hasattr(_shiro_fp, "strip_dialogue_tags")) else _bt
+            self.lbl_status.setText(_clean_bt.strip() or _bt)
+            if hasattr(self.log_drawer, "play_hero_katana_line"):
+                self.log_drawer.play_hero_katana_line(_bt, animate=True)
         if "auto_play" in data:
             on = bool(data["auto_play"])
-            _set_text_if_changed(self.btn_autoplay, "🔥 Auto" if on else "🤖 Auto")
+            _set_text_if_changed(self.btn_autoplay, "Auto ●" if on else "Auto")
             _set_style_if_changed(
                 self.btn_autoplay,
                 on,
-                "QPushButton { background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7c3aed, stop:1 #6d28d9); "
-                "border: 1px solid #c4b5fd; color: #ffffff; border-radius: 10px; padding: 2px 9px; }" if on
-                else "QPushButton { background-color: rgba(30, 41, 59, 215); border: 1px solid rgba(148, 163, 184, 0.28); "
-                     "border-radius: 10px; padding: 2px 9px; color: #f1f5f9; }",
+                "QPushButton { background-color: rgba(99, 102, 241, 0.25); "
+                "border: 1px solid #6366f1; color: #e0e7ff; border-radius: 7px; padding: 2px 10px; font-size: 11.5px; font-weight: 600; }" if on
+                else "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+                     "border-radius: 7px; padding: 2px 10px; font-size: 11.5px; font-weight: 500; color: #a1a1aa; }",
             )
         if "set_pgn" in data:
             self.log_drawer.current_pgn = data["set_pgn"]
@@ -8781,58 +9082,36 @@ class GlassFrameWindow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         br = self.get_board_local_rect()
 
-        # 1. Ve khung Glassmorphism ben trai, ben phai va Footer
-        p.setBrush(QColor(11, 15, 25, 245))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawRect(0, self.HEADER_H, self.LEFT_BAR_W, self.height() - self.HEADER_H)
-        p.drawRect(self.width() - self.BORDER_W, self.HEADER_H, self.BORDER_W, self.height() - self.HEADER_H)
-        p.drawRoundedRect(QRectF(0, self.height() - self.FOOTER_H - 6, self.width(), self.FOOTER_H + 6), 12.0, 12.0)
-
-        # 2. Ve Thanh Evaluation Bar (Doc suon ben trai ban co)
-        eb_x = 3.5
+        # Overlay mode: EVERYTHING around the board is invisible except the 1 slim top bar
+        # and a razor-thin translucent Eval Bar along the left edge (matching the web screenshot).
+        eb_x = 2.0
         eb_y = float(br.top())
-        eb_w = 7.0
+        eb_w = 5.0
         eb_h = float(br.height())
         eb_rect = QRectF(eb_x, eb_y, eb_w, eb_h)
-        p.setPen(QPen(QColor(148, 163, 184, 80), 1.0))
-        p.setBrush(QColor(30, 41, 59, 245))
-        p.drawRoundedRect(eb_rect, 3.5, 3.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(24, 24, 27, 210))
+        p.drawRoundedRect(eb_rect, 2.5, 2.5)
 
-        # Tinh ty le % cua Trang (Sigmoid tu eval_score)
         w_ratio = 1.0 / (1.0 + math.exp(-0.38 * max(-12.0, min(12.0, self.eval_score))))
         bot_ratio = (1.0 - w_ratio) if self.flipped else w_ratio
         bot_h = max(4.0, min(eb_h - 4.0, eb_h * bot_ratio))
-        bot_rect = QRectF(eb_x + 0.5, eb_y + eb_h - bot_h, eb_w - 1.0, bot_h)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(56, 189, 248, 230) if self.flipped else QColor(248, 250, 252, 240))
-        p.drawRoundedRect(bot_rect, 3.0, 3.0)
+        bot_rect = QRectF(eb_x, eb_y + eb_h - bot_h, eb_w, bot_h)
+        p.setBrush(QColor(161, 161, 170, 225) if self.flipped else QColor(244, 244, 245, 235))
+        p.drawRoundedRect(bot_rect, 2.5, 2.5)
 
-        # Vach 0.0 chinh giua Eval Bar
         mid_y = eb_y + eb_h * 0.5
-        p.setPen(QPen(QColor(16, 185, 129, 210), 1.5))
+        p.setPen(QPen(QColor(99, 102, 241, 200), 1.2))
         p.drawLine(QPointF(eb_x, mid_y), QPointF(eb_x + eb_w, mid_y))
 
-        # 3. Vien bo quanh ban co (Xanh Ngoc khi mo, Vang Ho Phach khi Khoa khung)
-        border_col = QColor(245, 158, 11, 225) if self.locked else QColor(16, 185, 129, 205)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(border_col, 1.8))
-        p.drawRoundedRect(QRectF(br).adjusted(-1.5, -1.5, 1.5, 1.5), 4.0, 4.0)
-
-        # 4. Thanh Footer & 3 vach cheo Resize Grip tinh te (Thay cho cuc mau cam cu)
-        p.setPen(QColor(251, 191, 36) if self.locked else QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
-        p.drawText(
-            14, self.height() - 8,
-            "🔒 ĐÃ KHÓA KHUNG XUYÊN CHUỘT (Alt+2 để mở)" if self.locked
-            else "⌨️ `: Ẩn/Hiện • Alt+1: Auto • Alt+2: Khóa • Alt+3: Sync • Alt+4: Mũi tên"
-        )
-
-        grip_pen = QPen(QColor(56, 189, 248, 180) if not self.locked else QColor(245, 158, 11, 180), 1.6)
-        grip_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(grip_pen)
-        gx, gy = self.width() - 6, self.height() - 6
-        for offset in (4, 8, 12):
-            p.drawLine(gx - offset, gy, gx, gy - offset)
+        # Subtle corner resize tick only when unlocked
+        if not self.locked:
+            grip_pen = QPen(QColor(161, 161, 170, 120), 1.4)
+            grip_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(grip_pen)
+            gx, gy = self.width() - 3, self.height() - 3
+            for offset in (3, 6):
+                p.drawLine(gx - offset, gy, gx, gy - offset)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
@@ -9406,10 +9685,14 @@ class AssistantController:
         plan_status_now = "NONE"
         neural_ro = None
 
+        _t_engine_start = time.monotonic()
         try:
             # Run Stockfish + Maia3-79M analyzer pipeline (real method: analyzer.analyze)
             _w_ms = ctx.get("wtime_ms")
             _b_ms = ctx.get("btime_ms")
+            _is_untimed = ctx.get("secs_left") is None or (secs_left <= 0.0 and not (_w_ms or _b_ms))
+            if _is_untimed:
+                secs_left = 180.0
             _tot_s = max(secs_left, float(_w_ms or _b_ms or 180000) / 1000.0) if (_w_ms or _b_ms) else 180.0
             res = self.analyzer.analyze(
                 board,
@@ -9496,8 +9779,37 @@ class AssistantController:
             except Exception:
                 move_badge = ""
 
-            if not is_first_move and secs_left >= 25.0:
-                planned_wait = 0.85
+            _elapsed_engine_ms = max(0.0, (time.monotonic() - _t_engine_start) * 1000.0)
+            _inc_ms_raw = ctx.get("increment_ms")
+            _inc_ms = 2000.0 if _inc_ms_raw is None else max(0.0, float(_inc_ms_raw))
+            _rem_ms = max(0.0, secs_left * 1000.0)
+            _ply_now = len(board.move_stack)
+            _phase_now = "opening" if _ply_now <= 14 else ("middlegame" if _ply_now <= 38 else "endgame")
+            _clk_fn = getattr(hl, "compute_human_think_clock_v46", None)
+            if _clk_fn is None:
+                import human_logic as _hl_mod
+                _clk_fn = getattr(_hl_mod, "compute_human_think_clock_v46", None)
+            if _clk_fn is not None:
+                _mv_chk = chess.Move.from_uci(best_uci)
+                _last_mv = board.move_stack[-1] if board.move_stack else None
+                _is_recap = bool(_last_mv is not None and board.is_capture(_mv_chk) and _mv_chk.to_square == _last_mv.to_square)
+                _clk_res = _clk_fn(
+                    fen=board.fen(),
+                    ply=_ply_now,
+                    remaining_ms=_rem_ms,
+                    increment_ms=_inc_ms,
+                    legal_move_count=board.legal_moves.count(),
+                    in_gambit_book=(_ply_now <= 10),
+                    is_obvious_recapture=_is_recap,
+                    top1_prob=0.85 if _is_recap else 0.45,
+                    phase=_phase_now,
+                    facet=facet_now,
+                    tilt=float(getattr(getattr(hl, "soul", None), "tilt", 0.0)),
+                    fatigue=float(getattr(getattr(hl, "soul", None), "fatigue", 0.0)),
+                )
+                planned_wait = max(0.0, (float(_clk_res.get("think_time_ms", 2500)) - _elapsed_engine_ms) / 1000.0)
+            elif not is_first_move and secs_left >= 25.0:
+                planned_wait = max(0.0, (2800.0 - _elapsed_engine_ms) / 1000.0)
             if secs_left >= 20.0 and _shiro_nim is not None and getattr(hl, "soul", None) is not None:
                 comment = _shiro_nim.build_offline_shiro_reply(
                     is_move_context=True,
@@ -9724,6 +10036,12 @@ class AssistantController:
                 ADAPTIVE_MEM.mark_memory_recalled(_mid, game_key=_cur_gk)
         except Exception:
             bond_memory_line = ""
+        _comm_tier = "CASUAL_PRO"
+        if str(event_flag or "").strip() == "SWEET_TRAP" or abs(float(eval_drop or 0.0)) >= 3.0 or str(facet or "").upper() == "YANDERE_BERSERK":
+            _comm_tier = "OVERDRIVE_HYPE"
+        elif abs(float(eval_drop or 0.0)) >= 1.2 or bool(player_trigger_tag) or memory_tier != "NONE" or plan_status in ("DISRUPTED", "OPPORTUNITY_OVERRIDE"):
+            _comm_tier = "SPICY_REACT"
+        _angle_now = _shiro_nim.pick_next_dialogue_angle(lang=lang_now) if hasattr(_shiro_nim, "pick_next_dialogue_angle") else ""
         payload = _shiro_nim.build_shiro_payload(
             tilt=soul.tilt,
             confidence=soul.confidence,
@@ -9751,7 +10069,10 @@ class AssistantController:
             recent_history=list(getattr(self, "_shiro_chat_history", ())),
             chat_language=lang_now,
             stream=True,
-            temperature=dyn_temp,
+            temperature=max(dyn_temp, 0.86),
+            style_angle=_angle_now,
+            commentary_tier=_comm_tier,
+            use_few_shot_v47=True,
         )
         if self.shiro_quota is not None:
             self.shiro_quota.record()
@@ -9779,6 +10100,22 @@ class AssistantController:
         reply_txt = str(res.get("text") or offline_fallback).strip()
         used_llm = bool(res.get("used_llm"))
         elapsed = float(res.get("elapsed_sec", 0.0) or 0.0)
+        # Anti-repeat guard: swap near-duplicate local LLM phrasing with a fresh v4.7 bank line
+        if used_llm and hasattr(_shiro_nim, "is_near_duplicate_reply") and _shiro_nim.is_near_duplicate_reply(reply_txt, getattr(self, "_shiro_chat_history", ())):
+            _alt_fb = str(offline_fallback or "").strip()
+            if _alt_fb and (not _shiro_nim.is_near_duplicate_reply(_alt_fb, getattr(self, "_shiro_chat_history", ()))):
+                self.log("AI-CHAT", f"Anti-repeat swap (local repeated): '{reply_txt[:42]}' -> fresh line")
+                reply_txt = _alt_fb
+            else:
+                try:
+                    _cd_mod = getattr(_shiro_nim, "_shiro_cd", None)
+                    if _cd_mod is not None and hasattr(_cd_mod, "pick_bank_line"):
+                        _fresh = _cd_mod.pick_bank_line(lang=lang_now, tier=_comm_tier, facet=facet)
+                        if _fresh:
+                            self.log("AI-CHAT", f"Anti-repeat swap (bank): '{reply_txt[:42]}' -> fresh line")
+                            reply_txt = str(_fresh)
+                except Exception:
+                    pass
         # Safety net: neu mode EN ma model van lo tra tieng Viet -> fallback sang cau tieng Anh chuan
         if lang_now == "en" and used_llm and _shiro_nim.contains_vietnamese_text(reply_txt):
             self.log("AI-CHAT", f"Filtered Vietnamese drift in EN mode -> using EN fallback")
@@ -10814,11 +11151,49 @@ class AssistantController:
                     model_urg = float(getattr(self.analyzer, "last_mouse_urgency", 1.15))
                     base_urg = 1.62 if (s_left < 18.0 or w_s <= 0.48) else (1.32 if (w_s <= 0.95 or s_left < 45.0) else 1.08)
                     urgency = _clamp(max(model_urg, base_urg), 0.92, 1.82)
-                    # Motor-Budget Subtraction (Pre-Emptive Launch): tru thoi gian bay chuot vao Cognitive Delay de KHONG cong don!
+                    # Motor-Budget Subtraction using HumanThinkClock v4.6 (fixes ~0.7s collapse on desktop overlay)
                     roi_est = self.frame.get_board_screen_roi()
                     est_motor_s = HumanAutoPlayer.estimate_move_motor_sec(bm, roi_est, self.flipped, urgency=urgency)
-                    _floor_rem = random.uniform(0.03, 0.09) if (is_fast_reflex or s_left < 15.0 or is_bullet_1p_mode) else random.uniform(0.18, 0.34)
-                    rem = max(_floor_rem, w_s - el_s * random.uniform(0.82, 0.94) - est_motor_s * 0.88)
+                    _target_s = w_s
+                    _clk_reason = "legacy"
+                    try:
+                        _hl_inst = getattr(self.analyzer, "human_logic", None)
+                        _clk_fn = getattr(_hl_inst, "compute_human_think_clock_v46", None) if _hl_inst is not None else None
+                        if _clk_fn is None:
+                            import human_logic as _hl_mod
+                            _clk_fn = getattr(_hl_mod, "compute_human_think_clock_v46", None)
+                        if _clk_fn is not None and (not is_bullet_1p_mode):
+                            _ply_d = len(b_an.move_stack)
+                            _last_mv_d = b_an.move_stack[-1] if b_an.move_stack else None
+                            _is_recap_d = bool(_last_mv_d is not None and b_an.is_capture(bm) and bm.to_square == _last_mv_d.to_square)
+                            _ph_d = "opening" if _ply_d <= 14 else ("middlegame" if _ply_d <= 38 else "endgame")
+                            _facet_d = str(getattr(self, "_last_shiro_facet", "TRICKSTER") or "TRICKSTER")
+                            _inc_d = 2000.0 if getattr(self, "match_total_secs", 180.0) >= 120.0 else 0.0
+                            _clk_res = _clk_fn(
+                                fen=b_an.fen(),
+                                ply=_ply_d,
+                                remaining_ms=max(0.0, s_left * 1000.0),
+                                increment_ms=_inc_d,
+                                legal_move_count=b_an.legal_moves.count(),
+                                in_gambit_book=(_ply_d <= 10),
+                                is_obvious_recapture=_is_recap_d,
+                                top1_prob=0.85 if _is_recap_d else 0.45,
+                                phase=_ph_d,
+                                facet=_facet_d,
+                                tilt=float(getattr(getattr(_hl_inst, "soul", None), "tilt", 0.0)),
+                                fatigue=float(getattr(getattr(_hl_inst, "soul", None), "fatigue", 0.0)),
+                            )
+                            _target_s = float(_clk_res.get("think_time_ms", int(w_s * 1000))) / 1000.0
+                            _clk_reason = str(_clk_res.get("reason", "log_normal"))
+                    except Exception:
+                        _target_s = w_s
+                    if is_fast_reflex or s_left < 15.0 or is_bullet_1p_mode:
+                        _floor_rem = random.uniform(0.08, 0.22) if (s_left < 15.0 or is_bullet_1p_mode) else random.uniform(0.45, 0.85)
+                    else:
+                        _floor_rem = random.uniform(0.95, 1.45)
+                    rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
+                    if not is_bullet_1p_mode:
+                        self.log("CLOCK", f"HumanThinkClock v4.6: target={_target_s:.2f}s, engine={el_s:.2f}s, wait={rem:.2f}s ({_clk_reason})")
 
                     # Bullet 1p Resolution (1-Move Safe): khop nuoc du doan trong RAM (HIT + tu can bang)
                     # CHI dung nuoc du doan neu trung khop voi `bm` da qua Stockfish/Shield hoac nam trong Top-K an toan cua SF!
@@ -10873,10 +11248,13 @@ class AssistantController:
                         fast_rfx=is_fast_reflex, dbl_tk=is_dbl_now, alt_hm=alt_hover_now,
                         c_style=cursor_style_now, t_bad=tempted_bad_now,
                     ):
-                        # [ARM v4.1] Tilted / Recapture Flick: toc do cao & gon
-                        if c_style in ("tilted_flick", "recapture_snap"):
-                            rw = min(rw, 0.50)
-                            urg = max(urg, 1.55)
+                        # [ARM v4.1] Recapture Snap nhanh; Tilted Flick chi tang toc vua phai khi con nhieu gio
+                        if c_style == "recapture_snap":
+                            rw = min(rw, 0.78)
+                            urg = max(urg, 1.48)
+                        elif c_style == "tilted_flick":
+                            rw = min(rw, 1.85) if float(getattr(self, "virtual_secs_left", 180.0) or 180.0) >= 35.0 else min(rw, 0.65)
+                            urg = max(urg, 1.38)
                         t_start = time.perf_counter()
                         t_mono_start = time.monotonic()
                         # [TALK-THEN-MOVE] Buoc 2: Chot cung nuoc `m` xong -> stream suy nghi Qwen4 (max 3.5s) -> moi ha quan
@@ -11131,19 +11509,22 @@ class AssistantController:
                                     rw, stream_elapsed_s, min_natural_s=_shiro_nim.MIN_NATURAL_TIME_SEC
                                 )
                                 t_start = time.perf_counter()
-                                if secs_left_now < 20.0:
-                                    rw = 0.0
+                                # Respect HumanThinkClock v4.6 target instead of crushing every move to <= 2.2s
+                                if secs_left_now < 15.0:
+                                    rw = min(rem_after_stream, 0.75)
                                 elif secs_left_now < 45.0:
-                                    rw = min(rem_after_stream, 0.55)
-                                elif secs_left_now < 90.0:
-                                    rw = min(rem_after_stream, 1.25)
-                                else:
                                     rw = min(rem_after_stream, 2.2)
+                                elif secs_left_now < 90.0:
+                                    rw = min(rem_after_stream, 5.5)
+                                else:
+                                    rw = min(rem_after_stream, 14.0)
                         te = t_start + rw
                         did_hover = False
                         did_alt_fidget = False
                         did_dbl_hover = False
                         did_mem_dt = False
+                        did_sketch_arrow = False
+                        sketch_at = t_start + rw * random.uniform(0.28, 0.50)
                         alt_at = t_start + rw * random.uniform(0.22, 0.44)
                         dbl_at = t_start + rw * random.uniform(0.42, 0.62)
                         hover_at = t_start + rw * random.uniform(0.55, 0.80)
@@ -11151,6 +11532,40 @@ class AssistantController:
                             if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
                                 return
                             now_t = time.perf_counter()
+                            # [ARROWS] Sketch 1-2 Chess.com/Lichess intent arrows via safe right-drag when clock >= 45s
+                            if (
+                                (not did_sketch_arrow)
+                                and (not fast_rfx)
+                                and rw >= 1.65
+                                and now_t >= sketch_at
+                                and (not is_left_mouse_down())
+                                and (not bool(getattr(self, "lichess_gate_enabled", False)))
+                                and bool(load_config().get("sketch_arrows_enabled", True))
+                                and float(getattr(self, "virtual_secs_left", 180.0) or 180.0) >= 45.0
+                                and _phantom_bridge is not None
+                                and hasattr(_phantom_bridge, "sketch_intent_arrows")
+                                and self.browser_detector.is_chess_context_active()
+                            ):
+                                did_sketch_arrow = True
+                                _arr_pairs = [(m.uci()[:2], m.uci()[2:4])]
+                                if alt_hm is not None and hasattr(alt_hm, "uci") and alt_hm.uci() != m.uci():
+                                    _arr_pairs.append((alt_hm.uci()[:2], alt_hm.uci()[2:4]))
+                                _prev_am = getattr(self, "auto_moving", False)
+                                self.auto_moving = True
+                                try:
+                                    _ok_a, _rsn_a, _tag_a = _phantom_bridge.sketch_intent_arrows(
+                                        HumanAutoPlayer,
+                                        _arr_pairs,
+                                        self.frame.get_board_screen_roi(),
+                                        self.flipped,
+                                        secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                        lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
+                                        abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                        on_safety_trip=self._trip_safety_lock,
+                                    )
+                                    self.log("ARROWS", f"Right-click intent arrows: ok={_ok_a} ({_rsn_a}) {_tag_a}")
+                                finally:
+                                    self.auto_moving = _prev_am
                             # [ARM v4.1] Memory Double-Take: re ve nuoc xau cu & khang 0.7..1.1s
                             if c_style == "memory_double_take" and t_bad and (not did_mem_dt) and now_t >= (t_start + min(0.25, rw * 0.35)) and (not is_left_mouse_down()):
                                 did_mem_dt = True

@@ -160,18 +160,19 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   const displayCols = orientation === 'w' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
 
   return (
-    <div className="flex items-stretch gap-2.5 w-full max-w-[630px] select-none">
-      {/* Vertical Live Evaluation Bar */}
+    <div className="flex items-stretch gap-3 w-full max-w-[720px] select-none">
+      {/* Sleek 12px Live Evaluation Bar (SHARED_OVERLAY_UI_SPEC) */}
       <div
-        className="w-6 sm:w-7 rounded-lg overflow-hidden bg-[#1D222D] border border-[#EDEAE4]/12 flex flex-col justify-between relative shrink-0"
+        className="w-3 rounded-full overflow-hidden bg-[#18181b] border border-[#27272a] flex flex-col justify-between relative shrink-0"
         aria-label={`Đánh giá thế cờ ${evalLabel}`}
+        title={`Eval: ${evalLabel}`}
       >
         {/* Top fill */}
         <div
           className="w-full transition-all duration-300 ease-out"
           style={{
             height: `${100 - bottomPct}%`,
-            backgroundColor: orientation === 'w' ? '#1E232E' : '#EFECE4',
+            backgroundColor: orientation === 'w' ? '#18181b' : '#e4e4e7',
           }}
         />
         {/* Bottom fill */}
@@ -179,32 +180,18 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
           className="w-full transition-all duration-300 ease-out"
           style={{
             height: `${bottomPct}%`,
-            backgroundColor: orientation === 'w' ? '#EFECE4' : '#1E232E',
+            backgroundColor: orientation === 'w' ? '#e4e4e7' : '#18181b',
           }}
         />
         {/* Center zero hairline */}
-        <div className="absolute left-0 right-0 top-1/2 h-[1.5px] bg-[#C89B54]/80 pointer-events-none" />
-        {/* Numeric eval readout */}
-        <span
-          className={`absolute left-0 right-0 text-center text-[9px] font-mono-num font-bold leading-none pointer-events-none ${
-            bottomPct >= 50
-              ? orientation === 'w'
-                ? 'bottom-1.5 text-[#14171F]'
-                : 'bottom-1.5 text-[#EFECE4]'
-              : orientation === 'w'
-                ? 'top-1.5 text-[#EFECE4]'
-                : 'top-1.5 text-[#14171F]'
-          }`}
-        >
-          {evalLabel}
-        </span>
+        <div className="absolute left-0 right-0 top-1/2 h-[1px] bg-[#6366f1]/70 pointer-events-none" />
       </div>
 
       {/* 8x8 Interactive Chessboard */}
       <div
         data-testid="chess-board"
         onContextMenu={(e) => e.preventDefault()}
-        className="relative flex-1 aspect-square rounded-xl overflow-hidden border border-[#EDEAE4]/14 shadow-[0_18px_50px_rgba(0,0,0,0.55)] bg-[#131720]"
+        className="relative flex-1 aspect-square rounded-xl overflow-hidden border border-[#27272a] shadow-[0_12px_40px_rgba(0,0,0,0.5)] bg-[#121215]"
       >
         <div className="w-full h-full grid grid-cols-8 grid-rows-8">
           {displayRows.map((rIdx, visualRow) =>
@@ -219,11 +206,11 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
               const isHanging = hangingSet.has(sq);
               const hasBadge = lastMoveBadge && lastMoveBadge.square === sq;
 
-              let bgColor = isLight ? '#E8E0CC' : '#647868';
+              let bgColor = isLight ? '#e8e4da' : '#6f7c8a';
               if (isSelected) {
-                bgColor = isLight ? '#E7C873' : '#B8953E';
+                bgColor = isLight ? '#c7d2fe' : '#6366f1';
               } else if (isLast) {
-                bgColor = isLight ? '#DFD396' : '#8C9658';
+                bgColor = isLight ? '#dde1ee' : '#8592ad';
               }
 
               const ariaLabel = cell

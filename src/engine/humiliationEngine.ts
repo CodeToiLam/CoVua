@@ -395,7 +395,7 @@ export function scoreHumiliationMove(params: {
       disrespectLabel = motif.labelVi;
     } else if (motif.type === 'SACRIFICE' && hasSoundSac) {
       cruelty += 0.75 * intensityScale;
-      disrespectLabel = 'Thí quân hủy diệt';
+      disrespectLabel = 'Thí quân mở đường';
     }
   }
 

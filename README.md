@@ -4,10 +4,11 @@
 Shiro là ứng dụng cờ vua kết hợp giao diện Web (React, Vite, Express) và công cụ Desktop (Python, PyQt6). Hệ thống sử dụng chung các hằng số, bộ sinh số giả ngẫu nhiên, thuật toán phân tích thế cờ và máy trạng thái Avatar giữa Python và TypeScript, được kiểm định tự động qua `scripts/verify_parity.mjs`.
 
 ## 2. Tính năng chính
-- **HumanThinkClock v4.6**: Tính thời gian nghĩ theo phân phối Log-Normal bằng PRNG tất định (`hash_seed_uint32` FNV-1a + `mulberry32` + `Box-Muller`), hỗ trợ Snap-Move (`250ms–650ms`), Critical Deep Tank (`2.2x–3.5x`), chế độ Time-Scramble (`< 15000ms`, trần `<= min(900, remaining_ms * 0.08)`), biến thiên theo 4 mặt nạ tâm lý (`YANDERE_BERSERK`, `TRICKSTER`, `COLD_PRODIGY`, `SLEEPY_DEREDERE`), chốt nước đầu `< 1800ms` và quỹ an toàn `1500ms`.
+- **HumanThinkClock v4.6**: Tính thời gian nghĩ theo phân phối Log-Normal bằng PRNG tất định (`hash_seed_uint32` FNV-1a + `mulberry32` + `Box-Muller`), mặc định đồng hồ `180s + 2s` khi không bấm giờ, `Snap-Move` chặt (`450ms–950ms` chỉ khi 1 nước hợp lệ hoặc ăn lại quân rõ ràng), khai cuộc tự nhiên (`0.9s–1.7s` nước 1, `1.2s–3.2s` book), trung cuộc trung vị `2.5s–6.5s`, Critical Deep Tank `7.0s–14.0s`, Time-Scramble (`< 15000ms`), và thực thi chờ đủ thời gian thực tế (`wait_ms = max(0, target - elapsed_engine_ms)`).
 - **Weakness & Grudge Puzzles v5**: Phân loại 6 nhãn điểm yếu chiến thuật không dùng LLM (`HUNG_PIECE`, `MISSED_FORK_OR_PIN`, `BACK_RANK_WEAKNESS`, `GREEDY_PAWN_GRAB`, `KING_SAFETY_COLLAPSE`, `TIME_SCRAMBLE_BLUNDER`) khi người chơi sụt `>= 180cp` từ thế cờ `[-250, +400] cp`; lưu SQLite `memory.db` (WAL, tự migrate lên `user_version = 5`, LRU 120), ôn tập theo chu kỳ Ebbinghaus (`1 -> 3 -> 7 -> 14 ngày`), ưu tiên khai thác điểm yếu và truyền `weakness_motif_tag` / `best_fix_move` vào prompt LLM.
-- **Avatar Shiro Dual-Mode (Web & PyQt6)**: Máy trạng thái `ShiroAvatarDirector` điều phối 14 clip `.webp` nền trong suốt tại `public/assets/shiro_clips/` (`4 IDLE_LOOP`, `4 TALK_LOOP` giữ hình `220ms`, `6 ONE_SHOT_REACTION`) kèm renderer Anime tách lớp fallback (nhịp thở, tóc mái trễ pha, chớp mắt `3.2s–5.5s` trong `120ms`, 3 khẩu hình `closed/half/open`, hiệu ứng `[shake]`, `[wave]`, `[glitch]`). Trên PyQt6 dùng `QMovie(CacheMode.CacheAll)` và `QPixmap` cache để giảm tải CPU.
-- **Overlay, Mũi tên ý định & Hội thoại Katana ZERO**: Khung thoại kiểu Katana ZERO có gõ chữ theo nhịp, `sfx_blip`, tab chat trong Overlay, và vẽ mũi tên ý định bằng chuột phải / gợi ý thế cờ (`shiroIntentArrows`).
+- **Avatar Shiro Dual-Mode (Web & PyQt6)**: Máy trạng thái `ShiroAvatarDirector` ưu tiên 14 clip `.webp` nền trong suốt tại `public/assets/shiro_clips/` và fallback về 12 chân dung SVG DiceBear Lorelei dùng chung tại `public/assets/shiro_portraits/` (kèm tùy chọn tải ảnh/clip riêng). Trên PyQt6 dùng `QMovie(CacheMode.CacheAll)` và `QSvgRenderer`/`QPixmap` cache để đạt 0% CPU idle.
+- **Giao diện Dark Zinc 3 vùng & Overlay 1:1**: Thanh Icon Rail `52px` bên trái, bàn cờ rộng kèm Eval Bar mảnh `12px`, panel phải `360px` gọn gàng theo `shared_overlay_ui_spec.json` (`#09090b`, `#121215`, `#18181b`, `#27272a`, nhấn `#6366f1`, `#ef4444` khi `YANDERE_BERSERK`), đồng bộ giữa `DesktopOverlayLivePreview` trên Web và Fluent Dark Zinc PyQt6 trên Windows.
+- **Hội thoại Katana ZERO mượt & Shiro Natural Commentary v4.7**: Mặc định tiếng Anh (`chatLang = 'en'`), kho thoại sạch một nguồn duy nhất `shared_shiro_dialogue_bank_v47.json` (`DIALOGUE_SCHEMA_VERSION = 4.7.0`), `ShiroCommentaryDirector` có Silence Budget `3–5 ply`, 3 tầng cảm xúc (`CASUAL_PRO`, `SPICY_REACT`, `OVERDRIVE_HYPE` tối đa `2`/ván), 6 ví dụ few-shot cho AI cục bộ (`qwen3.5:4b`), hiệu ứng tinh tế theo từng từ/ký tự và bộ lọc `sanitizeLocalAiDialogue` an toàn khi stream.
 - **Lichess Bot Gate & Hybrid LLM**: Tích hợp Lichess Bot API (`shiro_lichess_gate.py`, hỗ trợ `--uci`, giữ 4 chốt chống AFK và lọc sạch tag Katana trên chat công khai); kết nối ưu tiên Ollama cục bộ, failover sang NVIDIA NIM hoặc chế độ Offline.
 - **Tương thích cấu hình cũ**: Giữ nguyên các khóa `personal_elo`, `personal_style_mode`, `ELO_PRESETS = ["PERSONAL", "BOT"]`, `chess_overlay_config.json`, `memory.db`.
 
@@ -67,23 +68,28 @@ Shiro là ứng dụng cờ vua kết hợp giao diện Web (React, Vite, Expres
 ├── metadata.json                # Siêu dữ liệu ứng dụng ("Shiro")
 ├── package.json                 # Phụ thuộc và script npm
 ├── server.ts                    # Máy chủ Express tích hợp Vite middleware
+├── shared_overlay_ui_spec.json  # Thông số giao diện Dark Zinc & Overlay dùng chung Web <-> PyQt6
+├── shared_shiro_dialogue_bank_v47.json # Kho thoại sạch v4.7 dùng chung Web <-> Python
 ├── shiro_avatar_director.py     # Máy trạng thái Avatar 14 clip WebP (pure stdlib)
+├── shiro_commentary_director.py # Điều phối thoại tự nhiên v4.7 (Silence Budget & 3 tiers)
 ├── shiro_facets_plan.py         # Facets, Short-Horizon Plan, SQLite v4/v5 & Grudge Puzzles
 ├── shiro_lichess_gate.py        # Cổng Lichess Bot API (ND-JSON, UCI, 4 chốt AFK)
 ├── shiro_neural_core.py         # Vi mạch thần kinh lai 24 nơ-ron (LTC + LIF + Oja)
 ├── shiro_nim_client.py          # Cổng Ollama / NVIDIA NIM failover & offline
 ├── public/
-│   └── assets/shiro_clips/      # Nơi đặt 14 clip .webp trong suốt (có README.txt)
+│   ├── assets/shiro_clips/      # Nơi đặt 14 clip .webp trong suốt (có README.txt)
+│   └── assets/shiro_portraits/  # 12 chân dung SVG DiceBear Lorelei dùng chung Web & PyQt6
 ├── scripts/
+│   ├── generate_shiro_portraits.mjs # Sinh 12 SVG DiceBear Lorelei nhất quán
 │   └── verify_parity.mjs        # Kiểm định hằng số, số học & AST Python <-> TS
 ├── src/
-│   ├── App.tsx                  # Thành phần gốc Web (4 khu vực Board/Overlay/Gate/Brain)
-│   ├── index.css                # Tailwind v4 & hiệu ứng Katana ZERO / Avatar
+│   ├── App.tsx                  # Thành phần gốc Web (bố cục Dark Zinc 3 vùng + Icon Rail)
+│   ├── index.css                # Tailwind v4 Dark Zinc & hiệu ứng Katana ZERO tinh tế
 │   ├── components/
-│   │   ├── board/               # Bàn cờ, ShiroCoachBubble, ShiroLayeredAvatar, HumiliationPanel
-│   │   ├── modals/              # GameModals (Grudge Puzzle), LocalExportModal
-│   │   └── tabs/                # CommandHubDock, GlassOverlayWorkspace, GateApiPanel, BrainSuitePanel
-│   ├── engine/                  # Các module TypeScript đồng bộ 1-1 với Python + *.test.ts
+│   │   ├── board/               # ChessBoardView, GameSidebar, ShiroCoachBubble, ShiroLayeredAvatar, HumiliationPanel
+│   │   ├── modals/              # GameModals (Grudge Puzzle), LocalExportModal, SettingsDrawer
+│   │   └── tabs/                # CommandHubDock, DesktopOverlayLivePreview, GlassOverlayWorkspace, GateApiPanel, BrainSuitePanel
+│   ├── engine/                  # Các module TypeScript đồng bộ 1-1 với Python + overlayUiSpec.ts + *.test.ts
 │   └── utils/soundFx.ts         # Hiệu ứng âm thanh Web Audio & voice blip
 └── tests/                       # Bộ unit test Python (unittest)
 ```

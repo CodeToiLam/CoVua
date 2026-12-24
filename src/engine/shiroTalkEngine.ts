@@ -7,6 +7,12 @@ import {
   pickFacetOfflineEn,
   sanitizeFacetText,
 } from './shiroFacetsPlan';
+import {
+  buildV47SystemPrompt,
+  normalizeCommentaryFacet,
+  SHIRO_DIALOGUE_BANK_V47,
+  type CommentaryTier,
+} from './shiroCommentaryDirector';
 
 export const DEFAULT_NIM_MODELS = [
   'nvidia/nemotron-3.5-lightning-30b-a3b',
@@ -292,6 +298,8 @@ export interface ShiroChatContext {
   llmProvider?: 'local' | 'offline';
   idleChatter?: boolean;
   arrowTag?: string;
+  commentaryTier?: CommentaryTier;
+  useFewShotV47?: boolean;
 }
 
 export interface ShiroNimPayload {
@@ -308,24 +316,20 @@ export interface ShiroNimPayload {
 }
 
 export const SHIRO_SYSTEM_PROMPT =
-  "Bạn là Kurogane Shiro, một cô em gái streamer cờ vua Anime dễ thương ngọt ngào nhưng đánh Gambit rất tàn bạo kiểu Yandere nhẹ. " +
-  "Luôn xưng 'em' và gọi người xem/đối thủ là 'anh'. " +
-  "Bạn vừa CHỐT CỨNG nước đi trong đầu (tuyệt đối không đổi nước cờ, không gợi ý nước khác, không đọc mã tọa độ khô khan như máy). " +
-  "QUY TẮC SỰ THẬT (Caïssa-Lite): Nếu có dòng [SỰ THẬT BÀN CỜ], CHỈ bình luận dựa trên sự thật đó và nhắc >=1 chi tiết cụ thể; TUYỆT ĐỐI KHÔNG tự bịa đòn chiếu, ăn quân, ghim hay bắt đôi nếu ghi 'không'. " +
-  "Nếu nhận [KÝ ỨC MỜ NHẠT], hãy lẩm bẩm bối rối nhớ mang máng từng bị đau ở thế này và chèn nhẹ [HESITATE] ở chỗ ngập ngừng. " +
-  "Nếu nhận sự kiện SWEET_TRAP, hãy hào hứng kiểu streamer bắt thóp tâm lý khi anh đi nước trông rất tự nhiên nhưng lại dính bẫy tụt thế. " +
-  "Phong cách nói chuyện kiểu STREAMER đang livestream đánh cờ: tự lẩm bẩm suy nghĩ, bắt nhịp theo câu trước và thế cờ, đổi mở câu, cấm lặp 'Hmph'/'Oh?'/'Predictable' và tránh [RECENT_LINES_DO_NOT_REPEAT], " +
-  "nói đúng 1-2 câu ngắn (tối đa 25-40 từ tiếng Việt tự nhiên), chêm nhẹ cảm xúc (~, ♡, ☆, hihi, ư~, ㅠㅠ). " +
-  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI (ưu tiên câu kể, nhận xét, cảm thán tự nhiên; KHÔNG hỏi liên tục). " +
-  "CHỈ xuất văn bản thuần túy để stream chữ mượt mà; KHÔNG dùng JSON, KHÔNG markdown, KHÔNG <think>.";
+  "Bạn là Shiro, người chơi cờ vua nói chuyện đời thường kiểu tuyển thủ / STREAMER Việt Nam (v4.7). " +
+  "Đã chốt cứng nước đi (không đổi nước, không đọc mã tọa độ máy). " +
+  "CHỈ trả về ĐÚNG 1 CÂU NGẮN (6–18 từ), khẩu ngữ cờ vua tự nhiên (khó thở, kẹt Tượng, cấu trúc Tốt nát, đổi Hậu cho nhẹ đầu, cù nhầy). " +
+  "CẤM văn phong dịch thuật/tiểu thuyết/trung nhị ('kẻ phàm trần', 'định mệnh', 'hủy diệt', 'sức mạnh tối thượng', 'senpai', 'hihi~'). " +
+  "Nếu có [SỰ THẬT BÀN CỜ], CHỈ bám sát sự thật đó, TUYỆT ĐỐI KHÔNG tự bịa tọa độ/chiếu/ăn quân. " +
+  "Tầng CASUAL_PRO cấm dùng [shake]/[glitch]; chỉ OVERDRIVE_HYPE mới được dùng [shake]/[glitch]. " +
+  "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. Chỉ xuất văn bản thuần, không JSON/markdown/<think>.";
 
 export const SHIRO_SYSTEM_PROMPT_EN =
-  "Kurogane Shiro, English Chess VTuber (cute, sharp). " +
-  "100% English (even to Vietnamese). Move locked, no UCI. " +
-  "Slang: juicer, hanging, hope chess, tempo, dead lost. " +
-  "Ban 'Great move!' & Hmph/Oh?/Predictable. " +
-  "[FACT]=truth(cite 1+); [IF-PLAN]=hypothetical. " +
-  "1-2 lines(<30w), plain text, no JSON/<think>.";
+  "Shiro, natural chess STREAMER (v4.7). Move locked, no UCI. " +
+  "1 short sentence (6-18w), casual chess talk (cramped bishop, weak squares, pawn structure, tempo). " +
+  "Ban cringe/anime tropes (mortal, destiny, senpai, hihi~). " +
+  "[FACT]=truth (never invent squares); [IF-PLAN]=hypothetical. " +
+  "Only OVERDRIVE_HYPE uses [shake]/[glitch]. Plain text, no JSON/<think>.";
 
 const PIECE_VI: Record<string, string> = {
   P: 'Tốt',
@@ -1027,11 +1031,20 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
       const fix = ctx.bestFixMove?.trim().slice(0, 12);
       parts.push(`[WEAK:${wm}${fix ? `|FIX:${fix}` : ''}]`);
     }
+    if (ctx.commentaryTier) {
+      parts.push(`[TIER:${ctx.commentaryTier}|FACET:${normalizeCommentaryFacet(facetU)}]`);
+    }
     const recentEnLines = extractRecentAssistantLines(ctx.recentHistory, 4, 42, true);
     if (recentEnLines.length > 0) {
       parts.push(`[RECENT_LINES_DO_NOT_REPEAT]:${recentEnLines.map((ln) => `"${ln}"`).join('|')}`);
     }
-    sysPrompt = SHIRO_SYSTEM_PROMPT_EN;
+    sysPrompt = ctx.useFewShotV47
+      ? buildV47SystemPrompt({
+          lang: 'en',
+          tier: ctx.commentaryTier || 'CASUAL_PRO',
+          facet: normalizeCommentaryFacet(facetU),
+        })
+      : SHIRO_SYSTEM_PROMPT_EN;
   } else {
     const facetU = (ctx.facet || 'TRICKSTER').toUpperCase();
     parts = [
@@ -1087,12 +1100,21 @@ export function buildShiroNimPayload(ctx: ShiroChatContext): ShiroNimPayload {
       const fix = ctx.bestFixMove?.trim().slice(0, 12);
       parts.push(`[ĐIỂM YẾU:${wm}]${fix ? ` (nước sửa: ${fix})` : ''}`);
     }
+    if (ctx.commentaryTier) {
+      parts.push(`[TẦNG:${ctx.commentaryTier}|MẶT_NẠ:${normalizeCommentaryFacet(facetU)}]`);
+    }
     const recentViLines = extractRecentAssistantLines(ctx.recentHistory, 4, 44, false);
     if (recentViLines.length > 0) {
       parts.push(`[RECENT_LINES_DO_NOT_REPEAT]: ${recentViLines.map((ln) => `"${ln}"`).join('|')}`);
     }
-    parts.push('Nói 1-2 câu thuần văn bản kiểu streamer tự lẩm bẩm suy nghĩ, không JSON, hạn chế hỏi lại, tối đa 25-40 từ tiếng Việt tự nhiên.');
-    sysPrompt = SHIRO_SYSTEM_PROMPT;
+    parts.push('Chỉ trả về đúng 1 câu ngắn 6–18 từ tiếng Việt cờ vua đời thường, không JSON.');
+    sysPrompt = ctx.useFewShotV47
+      ? buildV47SystemPrompt({
+          lang: 'vi',
+          tier: ctx.commentaryTier || 'CASUAL_PRO',
+          facet: normalizeCommentaryFacet(facetU),
+        })
+      : SHIRO_SYSTEM_PROMPT;
   }
 
   const historyMsgs: Array<{ role: 'user' | 'assistant'; content: string }> = (ctx.recentHistory || [])
@@ -1194,57 +1216,21 @@ export function parseSseDeltaChunk(rawLine: string): ParsedSseEvent {
 }
 
 export const OFFLINE_SHIRO_BANK_EN: Record<string, string[]> = {
-  gambit_offer: [
-    "Take the pawn, senpai~ I promise it's totally safe ♡",
-    "Free material? Go ahead, take a bite~ Shiro won't bite back... probably ☆",
-    "Ooh, a shiny gambit snack just for you! Totally not a trap~ ♡",
-  ],
-  sweet_trap: [
-    "Ooh, everyone plays that move... right into Shiro's trap~ ☆",
-    "Called it! That looked super natural, and you walked right into the candy trap ♡",
-    "Hihi, humans love that move—and my eval bar just threw a party~",
-  ],
-  queen_trade_hate: [
-    "Hey! No queen trades allowed, that's boring~ keep the chaos alive ㅠㅠ",
-    "Trying to trade queens already? Boo~ let's fight properly, senpai!",
-  ],
-  bot_blunder: [
-    "Wait, wait—misclick!! That doesn't count ㅠㅠ",
-    "E-eh?! Pretend you didn't see that one, my finger slipped~",
-  ],
-  memory_recall: [
-    "Nope! I remember this trap crystal clear~ not falling for it twice ☆",
-    "Nice try, senpai~ Shiro memorized that exact line after last time ♡",
-  ],
+  gambit_offer: SHIRO_DIALOGUE_BANK_V47.chat.en.gambit,
+  sweet_trap: SHIRO_DIALOGUE_BANK_V47.tiers.SPICY_REACT.en.TRICKSTER.sweet_trap,
+  queen_trade_hate: SHIRO_DIALOGUE_BANK_V47.chat.en.queen_trade,
+  bot_blunder: SHIRO_DIALOGUE_BANK_V47.tiers.SPICY_REACT.en.SLEEPY_DEREDERE.bot_slip,
+  memory_recall: SHIRO_DIALOGUE_BANK_V47.tiers.SPICY_REACT.en.COLD_PRODIGY.weakness_repeat,
   memory_fading: [
-    `Wait, this looks oddly familiar... ${HESITATE_MARKER} I kinda forgot the sneaky line after this ㅠㅠ`,
-    `Hmm, déjà vu hit me hard ${HESITATE_MARKER} let me double-check so I don't get bonked again~`,
+    `Wait, this position looks familiar... ${HESITATE_MARKER} let me re-check the exact move order.`,
+    `Feels like deja vu ${HESITATE_MARKER} double-checking so I do not slip.`,
   ],
-  yandere_tilt: [
-    "Oh, you woke up the scary Shiro~ kiss your king goodbye ♡🔪",
-    "Heh... no more playing nice. I'm hunting your king all game now~",
-  ],
-  refractory_tired: [
-    "Phew... tiny brain cooldown after that spike~ give me a sec, senpai ㅠㅠ",
-    "Okay, breathing in, breathing out... even a gambit girl needs a breather~",
-  ],
-  pat: [
-    "E-eh, headpats mid-game? Don't make Shiro blush—I'm still taking your king ♡",
-    "Hihi, flattery won't save you from a gambit... maybe just a little ☆",
-  ],
-  tease: [
-    "Keep laughing, senpai~ I'm quietly setting up the nastiest trap on the board ☆",
-    "Bold trash talk for someone sitting inside my gambit prep~ ♡",
-  ],
-  draw: [
-    "A draw? Nope, no mercy while the king hunt is this spicy~ ♡",
-    "Heh, asking for peace already? My brain says we're just getting started~",
-  ],
-  generic: [
-    "Gotcha, heard you loud and clear~ watch me handle this line cleanly ☆",
-    "Ooh this game is getting spicy—just sit back and enjoy the Shiro show~ ♡",
-    "Hmm~ found the move that feels best. Locking it in now!",
-  ],
+  yandere_tilt: SHIRO_DIALOGUE_BANK_V47.chat.en.yandere_tilt,
+  refractory_tired: SHIRO_DIALOGUE_BANK_V47.tiers.CASUAL_PRO.en.SLEEPY_DEREDERE.quiet,
+  pat: SHIRO_DIALOGUE_BANK_V47.chat.en.pat,
+  tease: SHIRO_DIALOGUE_BANK_V47.chat.en.tease,
+  draw: SHIRO_DIALOGUE_BANK_V47.chat.en.draw,
+  generic: SHIRO_DIALOGUE_BANK_V47.chat.en.generic,
 };
 
 export type OfflineShiroEventKey = keyof typeof OFFLINE_SHIRO_BANK_EN;
@@ -1625,17 +1611,17 @@ export function buildOfflineShiroReply(params: {
         : pickFacetOfflineEn(facetNow, 'sweet_trap', params.rng);
     }
     if (params.milestoneTag && /exploit|bắt bài/i.test(params.milestoneTag)) {
-      return sanitizeFacetText('Ooh, I read your habits now~ straight into my trap again ☆', facetNow);
+      return sanitizeFacetText('Read that habit from a mile away, right into the line.', facetNow);
     }
     if (params.milestoneTag && /pout|dỗi/i.test(params.milestoneTag)) {
-      return sanitizeFacetText('You memorized that gambit already? Switching flavors~ ♡', facetNow);
+      return sanitizeFacetText('You know that gambit already, switching to a side line.', facetNow);
     }
     if (params.milestoneTag && /muscle|phản xạ/i.test(params.milestoneTag)) {
-      return sanitizeFacetText('Pure reflex now~ my hand snapped that move in before blinking ☆', facetNow);
+      return sanitizeFacetText('Pure muscle memory there, played it on reflex.', facetNow);
     }
     if (params.memoryTier === 'CLEAR_MEMORY') {
       const motif = params.memoryMotifLabel ? ` (${params.memoryMotifLabel})` : '';
-      return sanitizeFacetText(`Nope! I remember this trap${motif} crystal clear~ not falling for it twice ☆`, facetNow);
+      return sanitizeFacetText(`Remembered that trap${motif} clearly, stepping right around it.`, facetNow);
     }
     if (params.memoryTier === 'FADING_MEMORY') return pickEn('memory_fading');
     if (params.isGambitSac) {
@@ -1658,7 +1644,7 @@ export function buildOfflineShiroReply(params: {
       return formatDynamicOfflineLine({ ...params, isEn: true, facet: facetNow });
     }
     if (params.bondMemoryLine?.includes('Rival-Dere') && !msg && params.confidence >= 5.0) {
-      return sanitizeFacetText("Okay, you earned my respect, rival~ let's make this one spicy ☆", facetNow);
+      return sanitizeFacetText("Fair play, you've earned a serious game today.", facetNow);
     }
     if (params.confidence >= 8.0) {
       return sanitizeFacetText('Clean position. Keeping the tempo rolling.', facetNow);
@@ -1666,43 +1652,36 @@ export function buildOfflineShiroReply(params: {
     return pickFacetOfflineEn(facetNow, 'generic', params.rng);
   }
 
-  // Vietnamese backup bank + conversational Q&A + dynamic templates
+  // Vietnamese backup bank (sourced cleanly from shared_shiro_dialogue_bank_v47.json)
   if (params.eventKey === 'queen_trade_hate') {
-    return 'Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ';
+    return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.queen_trade);
   }
   if (params.eventKey === 'bot_blunder') {
-    return 'Ối, em trượt tay thôi!! Nước đó không tính đâu ㅠㅠ';
+    return pickFrom(SHIRO_DIALOGUE_BANK_V47.tiers.SPICY_REACT.vi.SLEEPY_DEREDERE.bot_slip);
   }
   if (params.eventKey === 'refractory_tired') {
-    return 'Phù... em hơi mỏi não chút rồi, chờ em lấy lại nhịp nhé ㅠㅠ';
+    return pickFrom(SHIRO_DIALOGUE_BANK_V47.tiers.CASUAL_PRO.vi.SLEEPY_DEREDERE.quiet);
   }
 
   if (msg) {
     if (/khen|giỏi|gioi|ngoan|đáng yêu|dang yeu|xinh|thương|thuong|dễ thương|de thuong|cute|smart|good|nice/.test(msg)) {
-      return pickFrom([
-        'Ư~ anh khen làm em ngại quá đi ♡ ...nhưng em vẫn không nhường Vua cho anh đâu hihi~',
-        'Hihi anh xoa đầu thế này là em dễ chủ quan lắm đó nha ☆',
-      ]);
+      return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.pat);
     }
     if (/gà|ga |yếu|yeu|gà mờ|chậm|cham|ngốc|ngoc|non|dở|do |thua|hihi|haha|noob|ez/.test(msg)) {
-      if (params.tilt >= 6.5) {
-        return 'Thôi xong, anh chọc trúng công tắc khô máu của em rồi~ chuẩn bị đỡ đòn nhé 🔪♡';
-      }
-      return pickFrom([
-        'Hứ, anh cứ cười đi~ em đang lặng lẽ dồn quân rình Vua anh đó 😈',
-        'Ư~ đừng coi thường em nha, bàn cờ này em gài bẫy Gambit hết rồi hihi ☆',
-      ]);
+      return params.tilt >= 6.5
+        ? pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.yandere_tilt)
+        : pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.tease);
     }
     if (/hòa|hoa|tha|xin|năn nỉ|nan ni|chịu|chiu|draw|mercy/.test(msg)) {
       return params.fatigue >= 6.5
-        ? 'Ư~ nay em hơi mệt rồi... để em cân nhắc tha cho anh một xíu nha ㅠㅠ'
-        : 'Đừng mơ xin hòa nha anh ơi~ đang vào mạch công Vua cực mượt luôn ♡';
+        ? 'Hôm nay hơi mỏi đầu, chắc cân nhắc nhận hòa được.'
+        : pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.draw);
     }
     if (/gambit|khai cuộc|khai cuoc|muzio|stafford|budapest|morra|king/.test(msg)) {
-      return 'Em trung thành đúng bộ 4 thế tủ Gambit thôi~ thí một xíu mà bắt được Vua mới sướng chứ hihi ♡';
+      return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.gambit);
     }
     if (/đổi hậu|doi hau|queen/.test(msg)) {
-      return 'Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ';
+      return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.queen_trade);
     }
 
     // Natural everyday & chess Q&A in Vietnamese (chess questions checked before greetings)
@@ -1755,75 +1734,72 @@ export function buildOfflineShiroReply(params: {
       ]);
     }
     if (/cảm ơn|cam on|cám ơn|thank|thanks|ty\b|tks/.test(msg)) {
-      return 'Không có gì đâu nè~ anh cứ đánh tự tin đi, em luôn theo sát bàn cờ cùng anh mà ♡';
+      return 'Không có gì đâu, cứ tập trung tính kỹ nước tiếp theo thôi.';
     }
     if (/tạm biệt|tam biet|bye|goodbye|ngủ|ngu ngon|hẹn gặp|hen gap/.test(msg)) {
-      return 'Ván này vui lắm! Anh nghỉ ngơi đi nha, lúc nào rảnh quay lại tái đấu với em nhé.';
+      return 'Ván này vui lắm! Nghỉ ngơi đi, rảnh quay lại tái đấu nhé.';
     }
     if (/chán|chan|buồn|buon|kể chuyện|ke chuyen|đùa|joke|vui/.test(msg)) {
       return pickFrom([
-        'Sao quân Mã chẳng bao giờ đi thẳng nhỉ? Vì nó thích đi đường vòng cho bí ẩn đó hihi~',
-        'Anh thấy chán thì thử thí một con Tốt mở cột xem, bàn cờ nóng lên ngay lập tức luôn!',
+        'Thử đẩy một con Tốt mở cánh xem, bàn cờ nóng lên ngay đấy.',
+        'Muốn vui thì đánh nhanh một ván gambit coi ai tỉnh táo hơn.',
       ]);
     }
     if (/\?|sao|gì|không|đâu|nào|ai |thế|khi nào|như nào|gi |ko\b|k\b/.test(msg)) {
       const hintSuffix = params.topMoveSan
-        ? ` Hiện ${evalStandingVi}, anh có thể xem thử nước ${params.topMoveSan}.`
+        ? ` Hiện ${evalStandingVi}, có thể ngó thử nước ${params.topMoveSan}.`
         : ` Hiện ${evalStandingVi}.`;
-      return `Em nghe anh hỏi rồi nè! Anh có thể hỏi thẳng kiểu: "nên đi gì", "ai đang thắng", "có quân nào treo không" hoặc "sao em đi nước đó".${hintSuffix}`;
+      return `Hỏi thẳng kiểu "nên đi gì", "ai đang hơn", "có quân nào treo không" hoặc "sao đi nước đó" là gọn nhất.${hintSuffix}`;
     }
 
     const genericBank = [
-      `Ừm em hiểu ý anh rồi nè~ hiện ${evalStandingVi}, cứ tự tin đi nước tiếp theo nha!`,
-      'Em đang nghe anh nói nè! Nếu muốn gợi ý nước đi hay phân tích thế cờ thì anh cứ hỏi thẳng nhé ☆',
-      `Hihi em nghe rõ rồi~${params.topMoveSan ? ` tiện thể anh liếc thử nước ${params.topMoveSan} xem sao.` : ' anh đi tiếp đi để em phản đòn nha!'}`,
+      `Hiểu ý rồi, hiện ${evalStandingVi}, cứ tự tin triển khai nước tiếp theo.`,
+      'Đang nghe đây. Cần gợi ý nước đi hay xem thế cờ thì hỏi thẳng nhé.',
+      `Nghe rõ rồi.${params.topMoveSan ? ` Tiện tay liếc thử nước ${params.topMoveSan} xem sao.` : ' Đi tiếp để mình giữ nhịp ván cờ.'}`,
     ];
     return pickFrom(genericBank);
   }
 
   if (params.eventFlag === 'SWEET_TRAP' || params.eventKey === 'sweet_trap') {
     if (hasDynCtx) return formatDynamicOfflineLine({ ...params, isEn: false, facet: facetNow });
-    const trapBank = [
-      'Hihi bắt thóp được anh rồi nha~ nước đó trông tự nhiên thật mà dính đúng bẫy ngọt của em luôn ☆',
-      'Ôi trời ơi, người thật hay sập đúng cú này lắm đó~ em đọc vị tâm lý anh chuẩn không nè ♡',
-    ];
+    const trapBank = SHIRO_DIALOGUE_BANK_V47.tiers.SPICY_REACT.vi[normalizeCommentaryFacet(facetNow)].sweet_trap;
     return trapBank[Math.floor(r * trapBank.length) % trapBank.length];
   }
   if (params.milestoneTag && params.milestoneTag.includes('Bắt bài')) {
-    return 'Hihi em bắt bài được thói quen của anh rồi nha~ lại dính đúng đòn quen thuộc luôn ☆';
+    return 'Nhận ra thói quen quen tay rồi, rẽ nhánh đón đầu đúng điểm.';
   }
   if (params.milestoneTag && params.milestoneTag.includes('Dỗi bài')) {
-    return 'Hứ, bài kia anh thuộc rồi chứ gì~ nay em rẽ nhánh đổi vị xíu thôi ♡';
+    return 'Thuộc bài kia rồi hả, vậy nay đổi nhánh lạ hơn chút.';
   }
   if (params.milestoneTag && params.milestoneTag.includes('Phản xạ')) {
-    return 'Bẫy này em thuộc nằm lòng rồi~ tay tự lướt né gọn luôn hihi ☆';
+    return 'Quen thế này quá rồi, tay tự đi theo phản xạ luôn.';
   }
   if (params.memoryTier === 'CLEAR_MEMORY' || params.eventKey === 'memory_recall') {
     const motif = params.memoryMotifLabel ? ` (${params.memoryMotifLabel})` : '';
-    return `Hứ, em nhớ rất rõ bẫy cũ này${motif} rồi nha~ không sập lần hai đâu, em né gọn luôn hihi ♡`;
+    return `Nhớ rõ kiểu bẫy${motif} này rồi, không sập lần hai đâu.`;
   }
   if (params.memoryTier === 'FADING_MEMORY') {
-    return `Ủa thế này quen quen mà quên mất nhánh sau rồi ${HESITATE_MARKER} để em dò lại xíu cho chắc nha ㅠㅠ`;
+    return `Thế này quen quen mà quên nhánh sau rồi ${HESITATE_MARKER} để tính lại cho chắc.`;
   }
   if (params.isGambitSac || params.eventKey === 'gambit_offer') {
     if (hasDynCtx) {
       return formatDynamicOfflineLine({ ...params, isEn: false, gambitName: params.gambitName || 'Gambit', facet: facetNow });
     }
-    return 'Nhìn thấy đường mở cột rồi~ em tặng anh thêm quân này luôn cho máu ♡';
+    return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.gambit);
   }
   if (params.neuralTagVi && params.neuralTagVi.includes('Bùng nổ')) {
-    return 'Hihi tim em đập mạnh rồi~ nước này em dồn hết khí thế vào săn Vua anh nha ♡🔪';
+    return 'Thế cờ nóng rồi, dồn hết lực vào cánh Vua thôi.';
   }
   if (params.tilt >= 7.0 || params.eventKey === 'yandere_tilt') {
-    return 'Hứ, nay em không hiền nữa đâu... Vua anh tới số rồi đó~ 🔪';
+    return pickFrom(SHIRO_DIALOGUE_BANK_V47.chat.vi.yandere_tilt);
   }
   if (params.isMoveContext || hasDynCtx) {
     return formatDynamicOfflineLine({ ...params, isEn: false, facet: facetNow });
   }
   if (params.confidence >= 8.0) {
-    return 'Thế này dễ ợt à~ em đi vèo phát luôn nha hihi ☆';
+    return 'Thế cờ thoáng lắm, cứ giữ nhịp đều là đẹp.';
   }
-  return 'Em đang ngọt ngào rình mồi nè~ ván này cứ để em dẫn nhịp ☆';
+  return pickFrom(SHIRO_DIALOGUE_BANK_V47.tiers.CASUAL_PRO.vi[normalizeCommentaryFacet(facetNow)].quiet);
 }
 
 export interface StreamShiroThoughtResult {

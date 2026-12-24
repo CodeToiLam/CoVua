@@ -53,6 +53,29 @@ describe('Katana ZERO Dialogue Tags & Stripper', () => {
     assert.ok(intr.includes('[shake]'));
     assert.ok(intr.includes('[pause]'));
   });
+
+  it('sanitizes partial streaming brackets and unknown local-AI tags without leaking markup', () => {
+    const streamMid = parseDialogueTags('Hold on [sha', true);
+    assert.equal(streamMid.map((s) => s.text).join(''), 'Hold on ');
+
+    const hallucinated = stripDialogueTags('[smirk]Nice blunder [color=#f00]there[/color] [wave]buddy~[/wave]');
+    assert.equal(hallucinated, 'Nice blunder there buddy~');
+
+    const runaway = parseDialogueTags('[shake]This is way too long to violently shake every single letter across the whole box.[/shake]');
+    assert.ok(runaway[0].effect === 'shake' && runaway[0].text.length <= 36);
+    assert.ok(runaway.length >= 2 && runaway[1].effect === 'none');
+  });
+
+  it('supports [fast], [slow], [whisper], [accent] and punctuation pacing', () => {
+    const fastChars = buildTypewriterTimeline('[fast]run[/fast][slow]Wait, now.[/slow]', 20, 220);
+    assert.ok(fastChars[0].delayMs < 20);
+    assert.ok(fastChars.some((c) => c.delayMs >= 35));
+    assert.ok(fastChars.some((c) => c.ch === ',' && c.delayMs >= 80));
+
+    const tone = parseDialogueTags('[whisper]psst[/whisper] [accent]mate[/accent]');
+    assert.equal(tone[0].effect, 'whisper');
+    assert.equal(tone[2].effect, 'accent');
+  });
 });
 
 describe('Signature Gambits Bond Memory (LRU 80) & Interrupt Penalty', () => {

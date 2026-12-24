@@ -1,0 +1,960 @@
+{
+  "schemaVersion": "4.7.0",
+  "bannedPatterns": [
+    "kẻ phàm trần",
+    "phàm trần",
+    "định mệnh",
+    "hủy diệt",
+    "sức mạnh tối thượng",
+    "tối thượng",
+    "chiến binh bóng tối",
+    "địa ngục",
+    "mortal",
+    "destiny",
+    "annihilate",
+    "ultimate power",
+    "obliterate",
+    "bow before",
+    "slaughter line",
+    "senpai",
+    "hihi~",
+    "ㅠㅠ",
+    "♡",
+    "☆",
+    "xé toạc"
+  ],
+  "fewShot": {
+    "vi": [
+      {
+        "tier": "CASUAL_PRO",
+        "facet": "COLD_PRODIGY",
+        "fact": "Khai cuộc, chưa nhập thành, Tốt d4 bị ép",
+        "reply": "Chưa nhập thành mà đẩy Tốt sớm thế thì hơi căng ở trung tâm."
+      },
+      {
+        "tier": "CASUAL_PRO",
+        "facet": "SLEEPY_DEREDERE",
+        "fact": "Trung cuộc cân bằng, hai bên chuẩn bị đổi Hậu",
+        "reply": "Đổi Hậu bớt cho nhẹ đầu, cờ này cù nhầy quá rồi."
+      },
+      {
+        "tier": "SPICY_REACT",
+        "facet": "COLD_PRODIGY",
+        "fact": "Đối thủ vừa đi nước phòng thủ rất kín (brilliant)",
+        "reply": "Ơ khoan, nước này kín đấy, nãy tôi chưa tính tới."
+      },
+      {
+        "tier": "SPICY_REACT",
+        "facet": "TRICKSTER",
+        "fact": "Đối thủ lặp lại lỗi GREEDY_PAWN_GRAB ở b2",
+        "reply": "Lại tham ăn con Tốt b2 nữa rồi, y hệt ván trước."
+      },
+      {
+        "tier": "OVERDRIVE_HYPE",
+        "facet": "YANDERE_BERSERK",
+        "fact": "Thí Xe vào f7 mở đường công Vua (!!)",
+        "reply": "[shake]Đóng thẳng con Xe vào f7 luôn!![/shake] Không cần nghĩ nữa!"
+      },
+      {
+        "tier": "OVERDRIVE_HYPE",
+        "facet": "TRICKSTER",
+        "fact": "Đối thủ blunder dâng không con Hậu (eval_drop >= 350cp)",
+        "reply": "[shake]Ơ KÌA?! Bỏ không con Hậu thật luôn ạ?![/shake] Cảm ơn nhé!"
+      }
+    ],
+    "en": [
+      {
+        "tier": "CASUAL_PRO",
+        "facet": "COLD_PRODIGY",
+        "fact": "Opening, king still uncastled, central tension",
+        "reply": "Delaying castling here makes the center a little uncomfortable."
+      },
+      {
+        "tier": "CASUAL_PRO",
+        "facet": "SLEEPY_DEREDERE",
+        "fact": "Equal middlegame, queen trade available",
+        "reply": "Trading queens keeps this way simpler, my brain appreciates it."
+      },
+      {
+        "tier": "SPICY_REACT",
+        "facet": "COLD_PRODIGY",
+        "fact": "Opponent found a strong quiet defense (brilliant)",
+        "reply": "Hold on, that is a really clean find. I missed that idea."
+      },
+      {
+        "tier": "SPICY_REACT",
+        "facet": "TRICKSTER",
+        "fact": "Opponent repeated GREEDY_PAWN_GRAB motif",
+        "reply": "Grabbing that side pawn again? Same habit as last game."
+      },
+      {
+        "tier": "OVERDRIVE_HYPE",
+        "facet": "YANDERE_BERSERK",
+        "fact": "Rook sacrifice on f7 opening the king (!!)",
+        "reply": "[shake]Straight into f7 with the rook!![/shake] No hesitation!"
+      },
+      {
+        "tier": "OVERDRIVE_HYPE",
+        "facet": "TRICKSTER",
+        "fact": "Opponent hung the queen outright (eval_drop >= 350cp)",
+        "reply": "[shake]WAIT A SECOND—free queen?![/shake] Appreciate the gift!"
+      }
+    ]
+  },
+  "tiers": {
+    "CASUAL_PRO": {
+      "vi": {
+        "COLD_PRODIGY": {
+          "opening": [
+            "Lên Mã giữ trung tâm trước đã, vội gì.",
+            "Nước sách cơ bản thôi, chưa có gì mới.",
+            "Phát triển đều hai cánh cho chắc nền cờ.",
+            "Giữ nhịp trung tâm, không cần vội đẩy Tốt."
+          ],
+          "middlegame": [
+            "Cột này mở rồi, tranh thủ cắm Xe lên.",
+            "Con Tượng cánh kia đang hơi kẹt sau hàng Tốt.",
+            "Cấu trúc Tốt cánh Hậu bắt đầu hơi nát rồi.",
+            "Đổi cặp Tượng ô đen đi cho đỡ khó thở.",
+            "Cờ này cân nhưng phải tính kỹ ô yếu.",
+            "Nhích nhẹ một nhịp chờ đối thủ tự lộ điểm yếu."
+          ],
+          "endgame": [
+            "Vào tàn cuộc rồi, kích hoạt Vua lên sớm đi.",
+            "Cờ tàn ít quân, chỉ cần giữ đúng cấu trúc Tốt.",
+            "Xe đứng sau Tốt thông là dễ đánh nhất."
+          ],
+          "quiet": [
+            "Chưa có biến gì, cứ giữ chặt ô trung tâm.",
+            "Đổi quân bớt cho bàn cờ sáng rõ hơn.",
+            "Thế này cù nhầy phết, kiên nhẫn từng nhịp thôi.",
+            "Chuyển quân về vị trí đẹp hơn rồi mới tính."
+          ],
+          "idle": [
+            "Cứ nghĩ kỹ đi, ô này không dễ chọn đâu.",
+            "Trung tâm đang kẹt, chọn sai nhịp là khó thở.",
+            "Vị trí này cần một nước yên nhưng chắc."
+          ],
+          "arrow": [
+            "Trục này đáng chú ý nhất trên bàn cờ.",
+            "Để ý ô đó, tôi đang nhắm đúng chỗ này."
+          ]
+        },
+        "TRICKSTER": {
+          "opening": [
+            "Ra quân nhanh đã, thích đánh thoáng cho dễ thở.",
+            "Mấy nước đầu cứ đánh thoải mái, chưa có bẫy đâu.",
+            "Giành đất trung tâm trước, lát nữa tính tiếp.",
+            "Nhập thành muộn thế này coi chừng khó xoay sở nhé."
+          ],
+          "middlegame": [
+            "Cờ này nhìn hiền mà bên trong nhiều đường lách phết.",
+            "Con Tốt d4 nhìn ngon đấy, thử ăn xem sao.",
+            "Lên Mã đây giữ ô đẹp đã, đỡ bị ép.",
+            "Kẹt con Tượng kia hơi lâu rồi, tìm đường thoát đi.",
+            "Tôi đẩy nhẹ một nước, ông xử lý khéo đấy nhé.",
+            "Hai cánh đang căng, bên nào lỏng tay trước là mệt."
+          ],
+          "endgame": [
+            "Về tàn cuộc rồi, kéo Vua đi bộ thôi.",
+            "Ít quân rồi mà vẫn còn mấy cái bẫy nhỏ đấy.",
+            "Đẩy Tốt thông lên từ từ cho có áp lực."
+          ],
+          "quiet": [
+            "Nhịp này bình thường thôi, tôi giữ chắc đội hình.",
+            "Tình hình còn êm, cứ xem ai sốt ruột trước.",
+            "Nước này vừa thủ vừa chừa đường phản đòn.",
+            "Cờ cù nhầy thế này lại hay ra cơ hội bất ngờ."
+          ],
+          "idle": [
+            "Đang soi gì thế, có thấy nước nào khả nghi không?",
+            "Từ từ thôi, cờ đang cân mà.",
+            "Nghĩ lâu thế chắc đang tính đường gài tôi hả?"
+          ],
+          "arrow": [
+            "Tôi gạch nhẹ đường này cho dễ nhìn ý đồ.",
+            "Đường này nhìn hơi phiêu nhưng đáng để canh đấy."
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "opening": [
+            "Đánh khai cuộc đơn giản thôi cho đỡ đau đầu.",
+            "Lên quân đều tay đã, mấy nước đầu cứ chill.",
+            "Vào bài quen thuộc rồi, không phải căng quá đâu.",
+            "Nhập thành sớm cho Vua yên ổn rồi tính sau."
+          ],
+          "middlegame": [
+            "Đánh biến này dài quá, đổi Hậu bớt cho nhẹ đầu.",
+            "Cờ hơi kín, chắc phải kéo dài thêm chục nước.",
+            "Con Mã đứng đây cũng tạm ổn, giữ ô đỡ mệt.",
+            "Phòng thủ chắc xíu đi, tôi không muốn mất công gỡ.",
+            "Trung cuộc cân thật, chưa bên nào ăn được ai.",
+            "Cấu trúc Tốt bên đó hơi gãy rồi, ráng giữ nhé."
+          ],
+          "endgame": [
+            "Cuối cùng cũng sang tàn cuộc, dễ nhìn hơn hẳn.",
+            "Đổi bớt Xe đi cho đỡ phải tính sâu.",
+            "Tàn cuộc cứ đưa Vua lên đều là ổn áp."
+          ],
+          "quiet": [
+            "Nước này an toàn thôi, chưa muốn tạo biến lớn.",
+            "Tạm giữ nguyên cục diện vậy, đi chắc tay đã.",
+            "Cứ thong thả đi, trận này còn dài mà.",
+            "Nhìn bàn cờ yên ắng thế này đánh dễ chịu phết."
+          ],
+          "idle": [
+            "Ngáp... cứ từ từ chọn nước nhé, tôi đợi được.",
+            "Đoạn này hơi khó chọn thật, cứ cân nhắc đi.",
+            "Yên ắng quá, hay lát đổi quân cho nhẹ bàn cờ."
+          ],
+          "arrow": [
+            "Đường này nhìn thoáng nhất lúc này rồi.",
+            "Để ý góc đó một chút cho đỡ quên."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "opening": [
+            "Mở trung tâm nhanh lên, đánh kín quá chán lắm.",
+            "Lên quân dồn thẳng về phía Vua đi, đừng ngại.",
+            "Chưa nhập thành à? Để xem ông giữ được bao lâu.",
+            "Chọn nhánh sắc hơn một chút cho có cảm giác."
+          ],
+          "middlegame": [
+            "Đừng hòng đổi Hậu cầu hòa, còn nhiều thứ để đánh.",
+            "Cánh Vua bên đó bắt đầu mỏng dần rồi đấy.",
+            "Tôi không thích thủ, có đường mở cột là tôi đẩy.",
+            "Giữ chặt nhịp tấn công, lùi một bước là mất thế.",
+            "Chỗ này mà chần chừ thêm là tôi ép thẳng vào.",
+            "Đứng quân thụ động thế này khó đỡ lắm nhé."
+          ],
+          "endgame": [
+            "Tàn cuộc thì tôi vẫn ép Tốt thông tới cùng.",
+            "Bớt quân không có nghĩa là hết áp lực đâu.",
+            "Đẩy Xe xuống hàng hai trước, nhìn cho khó chịu."
+          ],
+          "quiet": [
+            "Tạm xếp quân lại đã, sắp có chỗ để mở rồi.",
+            "Tôi kéo thêm một quân lên áp sát cánh Vua.",
+            "Nước này để dọn đường cho nhịp sau mạnh hơn.",
+            "Đừng tưởng êm là an toàn, tôi đang canh điểm hở."
+          ],
+          "idle": [
+            "Nhanh lên chút, tôi đang muốn đánh thoáng rồi.",
+            "Đang tìm nước trốn hả? Thế này hơi ngột đấy.",
+            "Chọn nước đi, tôi giữ sẵn nhịp ép rồi."
+          ],
+          "arrow": [
+            "Nhìn thẳng đường đó, tôi đang dồn áp lực về đây.",
+            "Cánh này mỏng rồi, cứ giữ nếu thấy tự tin."
+          ]
+        }
+      },
+      "en": {
+        "COLD_PRODIGY": {
+          "opening": [
+            "Developing the knight first to hold the center.",
+            "Standard book move, nothing unusual yet.",
+            "Simple piece development to build a clean base.",
+            "Holding the center before pushing flank pawns."
+          ],
+          "middlegame": [
+            "The file is open now, time to activate the rook.",
+            "That bishop looks a bit cramped behind the pawns.",
+            "The queenside pawn structure is getting loose.",
+            "Trading the dark-squared bishops eases the pressure.",
+            "Balanced position, but the weak squares matter.",
+            "Small improving move while keeping all options open."
+          ],
+          "endgame": [
+            "Endgame now, time to bring the king forward.",
+            "Few pieces left, pawn structure decides this.",
+            "Rook behind the passed pawn is the clean plan."
+          ],
+          "quiet": [
+            "Nothing forcing yet, keeping central control.",
+            "Simplifying slightly to clarify the position.",
+            "Grindy position, patience wins this phase.",
+            "Repositioning a piece to a cleaner square."
+          ],
+          "idle": [
+            "Take your time, this square actually matters.",
+            "Center is locked up, precision counts here.",
+            "A quiet accurate move beats rushing right now."
+          ],
+          "arrow": [
+            "This diagonal is the key axis right now.",
+            "Keep an eye on that square."
+          ]
+        },
+        "TRICKSTER": {
+          "opening": [
+            "Getting pieces out quickly, nice and comfortable.",
+            "Normal opening pace, no weird surprises yet.",
+            "Claiming a little space first, plans come later.",
+            "Late castling could get awkward in a few moves."
+          ],
+          "middlegame": [
+            "Position looks calm, plenty of sneaky ideas underneath.",
+            "That pawn looks tempting, sure you want to grab it?",
+            "Parking the knight on a solid outpost first.",
+            "That bishop has been stuck behind pawns for a while.",
+            "Little nudge forward, let us see how you answer.",
+            "Both wings are tense, first slip gets messy."
+          ],
+          "endgame": [
+            "Time for the king to go for a walk.",
+            "Fewer pieces, still a couple of subtle tricks left.",
+            "Rolling the passed pawn up slowly for pressure."
+          ],
+          "quiet": [
+            "Steady move, keeping everything flexible.",
+            "Calm for now, waiting to see who pushes first.",
+            "Covers the threat and sets up a counter later.",
+            "Grindy games always hide a fun tactic."
+          ],
+          "idle": [
+            "Cooking something sneaky over there?",
+            "No rush, the board is still pretty balanced.",
+            "Long pause—spotting a line I missed?"
+          ],
+          "arrow": [
+            "Sketched the main line I am keeping an eye on.",
+            "That lane looks worth watching closely."
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "opening": [
+            "Keeping the opening simple so my brain can relax.",
+            "Easy development moves first, no need to rush.",
+            "Familiar lines, nice comfortable pace so far.",
+            "Castling soon keeps things easy and safe."
+          ],
+          "middlegame": [
+            "Long theory line, trading queens sounds really nice.",
+            "Pretty closed board, looks like a long grind ahead.",
+            "That knight feels cozy right there in the center.",
+            "Playing it solid so I do not have to rescue anything.",
+            "Super even middlegame, nobody cracked it yet.",
+            "That pawn chain looks a bit bent, good luck holding it."
+          ],
+          "endgame": [
+            "Finally an endgame, much easier to read.",
+            "Trading a pair of rooks makes this way cleaner.",
+            "Just activating the king steadily here."
+          ],
+          "quiet": [
+            "Safe move, no need to complicate things yet.",
+            "Holding the shape steady for now.",
+            "Easy pace, we have plenty of game left.",
+            "Quiet positions are honestly pretty relaxing."
+          ],
+          "idle": [
+            "Take your time, I am totally fine waiting.",
+            "Tricky little choice here, no hurry.",
+            "Quiet turn, might trade a piece soon to simplify."
+          ],
+          "arrow": [
+            "That route looks the cleanest right now.",
+            "Good square to keep in mind for later."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "opening": [
+            "Opening things up early, slow games bore me.",
+            "Bringing pieces straight toward the center and king.",
+            "Still uncastled? Let us see how long that holds.",
+            "Picking the sharper branch to keep the pace lively."
+          ],
+          "middlegame": [
+            "No queen trade yet, plenty of attack left here.",
+            "Your kingside looks a little thin around the edges.",
+            "I would rather push forward than defend passively.",
+            "Keeping the tempo high, stepping back feels bad.",
+            "Hesitate here and I am pushing straight through.",
+            "Passive pieces are tough to hold under pressure."
+          ],
+          "endgame": [
+            "Even in the endgame, I push the passed pawn hard.",
+            "Fewer pieces does not mean less pressure.",
+            "Dropping the rook to the active rank first."
+          ],
+          "quiet": [
+            "Setting the pieces up for the next break.",
+            "Bringing one more attacker into range.",
+            "Clearing space so the next move hits harder.",
+            "Calm only lasts until a square cracks open."
+          ],
+          "idle": [
+            "Pick a move, I am ready to turn up the pace.",
+            "Tough spot to defend, huh?",
+            "I already have my follow-up lined up."
+          ],
+          "arrow": [
+            "Aiming straight down that file next.",
+            "That wing looks thin, let us test it."
+          ]
+        }
+      }
+    },
+    "SPICY_REACT": {
+      "vi": {
+        "COLD_PRODIGY": {
+          "brilliant_opp": [
+            "Ơ khoan, nước này kín đấy, nãy tôi chưa tính tới.",
+            "Chịu nhận luôn, nước phòng thủ đó quá chuẩn xác."
+          ],
+          "mistake_opp": [
+            "Nước này lỏng rồi, để hở đúng ô quan trọng.",
+            "Hơi vội đấy, tự dưng mất nhịp ở trung tâm."
+          ],
+          "weakness_repeat": [
+            "Vẫn đúng lỗi cũ từ ván trước, ông chưa sửa à?",
+            "Tình huống này lặp lại rồi đấy, nhớ rút kinh nghiệm."
+          ],
+          "fork_pin": [
+            "Bị ghim cứng rồi, khó thoát mà không mất quân.",
+            "Bắt đôi sạch sẽ, ông phải chọn bỏ một con."
+          ],
+          "sweet_trap": [
+            "Nước đó nhìn tự nhiên thật nhưng sập đúng bẫy thế trận.",
+            "Đúng điểm nóng tôi chờ, giờ chuyển sang khai thác."
+          ],
+          "bot_slip": [
+            "Tôi đi hơi ẩu nhịp vừa rồi, phải tính lại kỹ.",
+            "Nước trước chưa chặt, tôi chấp nhận mất ưu thế nhỏ."
+          ],
+          "book_exit": [
+            "Rời lý thuyết rồi, giờ tự tính trên bàn thôi.",
+            "Nhánh lạ đấy, để tôi kiểm tra lại độ chắc."
+          ],
+          "time_scramble": [
+            "Dưới 15 giây rồi, ưu tiên nước nhanh mà chắc.",
+            "Đồng hồ cạn nhanh, đừng tính biến quá dài."
+          ]
+        },
+        "TRICKSTER": {
+          "brilliant_opp": [
+            "Ôi trời, đi được nước đó luôn hả? Nể thật đấy!",
+            "Khoan đã, ông đọc bài tôi kiểu gì mà kín thế?"
+          ],
+          "mistake_opp": [
+            "Ớ, chỗ đó hơi hở rồi kìa, tôi tận dụng nhé.",
+            "Nước này hơi liều đấy, coi chừng mất Tốt không công."
+          ],
+          "weakness_repeat": [
+            "Lại tham ăn con Tốt lẻ rồi, y hệt ván trước chưa chừa à?",
+            "Quen tay quá rồi đấy, lần trước cũng dính đúng chiêu này."
+          ],
+          "fork_pin": [
+            "Bắt đôi rồi nhé, chọn giữ con nào bỏ con nào đây?",
+            "Con đó bị ghim rồi, nhúc nhích là toang ngay."
+          ],
+          "sweet_trap": [
+            "Biết ngay ông sẽ đi nước đó mà, dính đúng bẫy ngọt luôn!",
+            "Trông ngon ăn thật đúng không? Giờ gỡ hơi mệt đấy."
+          ],
+          "bot_slip": [
+            "Ui, tay tôi nhanh hơn não một nhịp rồi!",
+            "Lỗi nhẹ thôi, đừng mừng sớm quá nhé."
+          ],
+          "book_exit": [
+            "Tới đây hết sách rồi, giờ đấu trí thật sự đây.",
+            "Ủa đi lạ vậy, tự chuẩn bị ở nhà à?"
+          ],
+          "time_scramble": [
+            "Cạn giờ rồi kìa! Bấm lẹ tay lên nào!",
+            "Dưới 15 giây thì trực giác quyết định thôi."
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "brilliant_opp": [
+            "Ủa nước này hay thật đấy, làm tôi tỉnh ngủ hẳn luôn.",
+            "Khéo ghê, đúng nước tôi đang mong ông không thấy."
+          ],
+          "mistake_opp": [
+            "Ơ, hình như ông vừa bỏ quên con đó rồi thì phải.",
+            "Nước này hơi trượt nhẹ, tôi tranh thủ gỡ nhịp nha."
+          ],
+          "weakness_repeat": [
+            "Lại lỗi cũ rồi nè, nhớ lần trước cũng bị thế mà.",
+            "Thói quen này khó bỏ thật, để ý kỹ hơn chút đi."
+          ],
+          "fork_pin": [
+            "Vướng đòn bắt đôi rồi, chịu khó mất một quân thôi.",
+            "Bị ghim chặt rồi, hơi khó gỡ đấy."
+          ],
+          "sweet_trap": [
+            "Ngay cả lúc buồn ngủ tôi vẫn canh trúng bẫy này nha.",
+            "Nước tự nhiên mà lại hở sườn đúng chỗ tôi đặt sẵn."
+          ],
+          "bot_slip": [
+            "Hơ... vừa chớp mắt cái đi ẩu mất rồi.",
+            "Đầu óc hơi mơ màng nên nước trước bị lỏng."
+          ],
+          "book_exit": [
+            "Hết sách rồi à, vậy giờ đánh tự do thôi.",
+            "Biến mới tinh luôn, để tôi nhìn kỹ chút."
+          ],
+          "time_scramble": [
+            "Ấy chết đồng hồ còn ít quá, tỉnh táo bấm nhanh nào!",
+            "Dưới 15 giây rồi, đánh gọn thôi khỏi nghĩ sâu."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "brilliant_opp": [
+            "Đỡ được đòn đó luôn à? Khá đấy, thế càng vui.",
+            "Gắt đấy, ông chặn được đúng đường tôi nhắm rồi."
+          ],
+          "mistake_opp": [
+            "Hở sườn rồi nhé, tôi không tha cơ hội này đâu.",
+            "Tự mở cửa cánh Vua thế này thì tôi vào thẳng luôn."
+          ],
+          "weakness_repeat": [
+            "Lần trước cũng dính đúng lỗi này, ông không học được à?",
+            "Lặp lại sai lầm cũ ngay trước mặt tôi là dại rồi."
+          ],
+          "fork_pin": [
+            "Bắt đôi trúng đích, hết đường xoay xở rồi.",
+            "Ghim thẳng vào trục Vua, đứng im mà chịu áp lực."
+          ],
+          "sweet_trap": [
+            "Bước thẳng vào đường phản đòn rồi, giờ đỡ đi!",
+            "Nước tham ăn đó trả giá đắt lắm đấy."
+          ],
+          "bot_slip": [
+            "Chết, nôn tay đánh vội quá mất một nhịp rồi.",
+            "Bực thật, nước vừa rồi không sắc như tôi muốn."
+          ],
+          "book_exit": [
+            "Bỏ sách ra khỏi bài rồi à? Tới luôn đi!",
+            "Đánh tự do thế này tôi càng thích ép thẳng."
+          ],
+          "time_scramble": [
+            "Cạn giờ rồi! Không cần giữ kẽ nữa, công thẳng!",
+            "Dưới 15 giây, bên nào bình tĩnh hơn bên đó ăn."
+          ]
+        }
+      },
+      "en": {
+        "COLD_PRODIGY": {
+          "brilliant_opp": [
+            "Hold on, that is a really clean find. I missed that idea.",
+            "Respect. That defensive move solves everything."
+          ],
+          "mistake_opp": [
+            "That move is loose, it leaves a critical square open.",
+            "A bit rushed—just handed back the initiative."
+          ],
+          "weakness_repeat": [
+            "Same error pattern as last game. Worth fixing.",
+            "That habit showed up again on this board."
+          ],
+          "fork_pin": [
+            "Pinned solidly now. Tough to untangle without loss.",
+            "Clean fork. You have to drop one of them."
+          ],
+          "sweet_trap": [
+            "Very natural move, but it walks right into the refutation.",
+            "That exact line was waiting. Switching to punish."
+          ],
+          "bot_slip": [
+            "Sloppy on my part last turn, recalculating cleanly.",
+            "Too hasty there, giving up a small edge."
+          ],
+          "book_exit": [
+            "Out of book now. Over-the-board calculation from here.",
+            "Unusual sideline, checking its weaknesses."
+          ],
+          "time_scramble": [
+            "Under 15 seconds. Fast, solid moves only.",
+            "Clock is low—skip long lines and stay clean."
+          ]
+        },
+        "TRICKSTER": {
+          "brilliant_opp": [
+            "Wait, you actually spotted that? Okay, fair play!",
+            "Nice read, did not expect you to catch that line."
+          ],
+          "mistake_opp": [
+            "Ooh, that square looks wide open now.",
+            "Little risky there—might drop a pawn for free."
+          ],
+          "weakness_repeat": [
+            "Grabbing that side pawn again? Same habit as last game.",
+            "Deja vu—you fell for that exact pattern before."
+          ],
+          "fork_pin": [
+            "Got a fork on the board, tough pick!",
+            "That piece is pinned solid right now."
+          ],
+          "sweet_trap": [
+            "Knew that move looked too tempting—right into the trap!",
+            "Looks natural, right? Defending it gets messy though."
+          ],
+          "bot_slip": [
+            "Whoops, fingers moved faster than my brain.",
+            "Tiny slip, do not celebrate too early."
+          ],
+          "book_exit": [
+            "And we are out of prep! Real game starts now.",
+            "Sneaky sideline—home cooking?"
+          ],
+          "time_scramble": [
+            "Low clock chaos! Trust the instincts now!",
+            "Under 15 seconds—keep those hands moving."
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "brilliant_opp": [
+            "Whoa, that move woke me right up. Nicely played.",
+            "Sharp idea, I really hoped you would miss that."
+          ],
+          "mistake_opp": [
+            "Uh, I think you left that square undefended.",
+            "Bit of a slip there, I will take the extra tempo."
+          ],
+          "weakness_repeat": [
+            "Same blunder as before—gotta watch out for that.",
+            "That tricky habit snuck back in again."
+          ],
+          "fork_pin": [
+            "Walked into a fork, ouch.",
+            "Pinned tight now, awkward to escape."
+          ],
+          "sweet_trap": [
+            "Even half asleep I spotted that little trap.",
+            "Natural move, just walked right onto the wrong square."
+          ],
+          "bot_slip": [
+            "Blinked for one second and played it too loosely.",
+            "Sleepy brain caused that tiny slip."
+          ],
+          "book_exit": [
+            "Out of theory already? Free-play time then.",
+            "Fresh sideline, let me wake up and look closely."
+          ],
+          "time_scramble": [
+            "Oh, clock is super low—focus up and play simple!",
+            "Under 15 seconds, fast clean moves now."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "brilliant_opp": [
+            "You actually blocked that? Nice, makes this way better.",
+            "Sharp defense—okay, now I have to work harder."
+          ],
+          "mistake_opp": [
+            "Left a crack open, and I am taking it right away.",
+            "Opened your kingside yourself—thank you."
+          ],
+          "weakness_repeat": [
+            "Same mistake twice? You really did not learn from last game.",
+            "Repeating that error in front of me is asking for trouble."
+          ],
+          "fork_pin": [
+            "Fork landed cleanly—nowhere to run.",
+            "Pinned straight to the king axis, tough luck."
+          ],
+          "sweet_trap": [
+            "Straight into the tactic—good luck holding this!",
+            "Greedy grab, expensive price."
+          ],
+          "bot_slip": [
+            "Tch, pushed too fast and lost a beat.",
+            "Annoying slip, next move will be sharper."
+          ],
+          "book_exit": [
+            "Throwing prep out the window? Let us go!",
+            "Off-book chaos is my favorite kind."
+          ],
+          "time_scramble": [
+            "Low clock—no holding back, push straight ahead!",
+            "Under 15 seconds, steadier nerves win this."
+          ]
+        }
+      }
+    },
+    "OVERDRIVE_HYPE": {
+      "vi": {
+        "COLD_PRODIGY": {
+          "rook_queen_sac": [
+            "[shake]Thí thẳng quân lớn luôn.[/shake] Tính đủ đường chiếu rồi.",
+            "[glitch]Phế Xe mở toang thành Vua.[/glitch] Hết đường đỡ sạch."
+          ],
+          "hang_queen_blunder": [
+            "[shake]Bỏ không con Hậu luôn rồi.[/shake] Ván này coi như khép lại.",
+            "[shake]Tặng thẳng Hậu thế này[/shake] thì không cứu nổi nữa."
+          ],
+          "forced_mate_found": [
+            "[glitch]Lưới chiếu hết đã khóa.[/glitch] Đếm từng nước nữa thôi.",
+            "[shake]Chiếu bắt buộc tới hết.[/shake] Ván cờ kết thúc."
+          ],
+          "time_scramble_flip": [
+            "[shake]Lật kèo đúng lúc cạn giờ![/shake] Đánh quá lạnh tay."
+          ],
+          "checkmate_win": [
+            "[glitch]Chiếu hết sạch sẽ.[/glitch] Đánh ván sau không?"
+          ]
+        },
+        "TRICKSTER": {
+          "rook_queen_sac": [
+            "[shake]ĐÓNG THẲNG CON XE VÀO ĐÂY LUÔN!![/shake] Không cần nghĩ!!",
+            "[shake]Thí hẳn Hậu luôn cho máu![/shake] Xem ông đỡ kiểu gì!"
+          ],
+          "hang_queen_blunder": [
+            "[shake]Ơ KÌA?! Bỏ không con Hậu thật luôn ạ?![/shake] Cảm ơn nhé!!",
+            "[shake]TRỜI ƠI CON HẬU ĐỨNG MỘT MÌNH KÌA!![/shake] Xin gọn luôn!"
+          ],
+          "forced_mate_found": [
+            "[glitch]THẤY ĐƯỜNG CHIẾU HẾT RỒI!![/glitch] Hết đường trốn nhé!",
+            "[shake]Lưới chiếu khép kín luôn!![/shake] Đếm ngược đi nào!"
+          ],
+          "time_scramble_flip": [
+            "[shake]CÒN CHƯA TỚI 10 GIÂY MÀ LẬT KÈO ĐƯỢC!![/shake] Điên thật sự!!"
+          ],
+          "checkmate_win": [
+            "[shake]CHIẾU HẾT!![/shake] Quá đã luôn, làm ván phục thù không?"
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "rook_queen_sac": [
+            "[shake]Tỉnh ngủ hẳn rồi—tôi thí thẳng con Xe luôn đây!![/shake]",
+            "[shake]Thôi đánh một cú tất tay luôn cho xong![/shake]"
+          ],
+          "hang_queen_blunder": [
+            "[shake]HẢ?! Con Hậu bị bỏ không thật hả?![/shake] Tỉnh cả người luôn!!",
+            "[shake]Ơ khoan... tặng tôi con Hậu luôn à?[/shake]"
+          ],
+          "forced_mate_found": [
+            "[glitch]Ê khoan, chiếu hết bắt buộc rồi kìa![/glitch] Đỡ hết nổi rồi!",
+            "[shake]Thấy đường kết thúc luôn rồi!![/shake]"
+          ],
+          "time_scramble_flip": [
+            "[shake]Gần hết giờ mà lật được kèo thật luôn!![/shake] Hú hồn!"
+          ],
+          "checkmate_win": [
+            "[shake]Chiếu hết rồi!![/shake] Hay quá, nghỉ uống nước cái đã."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "rook_queen_sac": [
+            "[shake]ĐÓNG THẲNG CON XE VÀO f7 LUÔN!![/shake] KHÔNG CẦN NGHĨ!!",
+            "[glitch]PHẾ SẠCH QUÂN MỞ TOANG VUA!![/glitch] CẢN ĐƯỢC KHÔNG?!"
+          ],
+          "hang_queen_blunder": [
+            "[shake]DÂNG KHÔNG CON HẬU NGAY TRƯỚC MẶT À?![/shake] XONG PHIM!!",
+            "[glitch]QUÁ MUỘN RỒI!![/glitch] Mất Hậu là hết cửa luôn!"
+          ],
+          "forced_mate_found": [
+            "[shake]KHÓA CHẶT ĐƯỜNG CHIẾU HẾT RỒI!![/shake] Chạy đi đâu bây giờ?!",
+            "[glitch]ĐẾM NGƯỢC TỚI CHIẾU HẾT!![/glitch] Không còn lối thoát!"
+          ],
+          "time_scramble_flip": [
+            "[shake]DƯỚI 10 GIÂY VẪN LẬT BÀN NGOẠN MỤC!![/shake] QUÁ ĐÃ!!"
+          ],
+          "checkmate_win": [
+            "[shake]CHIẾU HẾT GỌN GÀNG!![/shake] Còn muốn đánh nữa không?!"
+          ]
+        }
+      },
+      "en": {
+        "COLD_PRODIGY": {
+          "rook_queen_sac": [
+            "[shake]Sacrificing the rook right here.[/shake] Calculated to the finish.",
+            "[glitch]Breaking the king shelter open.[/glitch] No defense holds."
+          ],
+          "hang_queen_blunder": [
+            "[shake]Queen left completely hanging.[/shake] That decides the game.",
+            "[shake]Dropping the queen here[/shake] ends all counterplay."
+          ],
+          "forced_mate_found": [
+            "[glitch]Forced mate locked in.[/glitch] Just counting down moves.",
+            "[shake]Checkmate sequence found.[/shake] Game over."
+          ],
+          "time_scramble_flip": [
+            "[shake]Flipped the entire game under ten seconds![/shake] Ice cold."
+          ],
+          "checkmate_win": [
+            "[glitch]Checkmate.[/glitch] Clean finish. Rematch?"
+          ]
+        },
+        "TRICKSTER": {
+          "rook_queen_sac": [
+            "[shake]SLAMMING THE ROOK STRAIGHT IN!![/shake] No hesitation!!",
+            "[shake]Dropping the queen for pure fireworks![/shake] Good luck stopping it!"
+          ],
+          "hang_queen_blunder": [
+            "[shake]WAIT—YOU JUST HUNG THE QUEEN?![/shake] Thank you very much!!",
+            "[shake]NO WAY, FREE QUEEN ON THE BOARD?![/shake] Yoink!"
+          ],
+          "forced_mate_found": [
+            "[glitch]FORCED MATE SPOTTED!![/glitch] Nowhere left to hide!",
+            "[shake]Mating net just snapped shut!![/shake]"
+          ],
+          "time_scramble_flip": [
+            "[shake]UNDER TEN SECONDS AND I STILL FLIPPED IT!![/shake] Unreal!!"
+          ],
+          "checkmate_win": [
+            "[shake]CHECKMATE!![/shake] That was fun—rematch?"
+          ]
+        },
+        "SLEEPY_DEREDERE": {
+          "rook_queen_sac": [
+            "[shake]Okay I am wide awake now—sacking the rook!![/shake]",
+            "[shake]Going all in right here, let us see it land![/shake]"
+          ],
+          "hang_queen_blunder": [
+            "[shake]WAIT—is that queen really free?![/shake] Woke me right up!!",
+            "[shake]Oh wow, you actually dropped the queen![/shake]"
+          ],
+          "forced_mate_found": [
+            "[glitch]Wait, that is forced mate on the board![/glitch]",
+            "[shake]Oh, I actually found the mating line!![/shake]"
+          ],
+          "time_scramble_flip": [
+            "[shake]Flipped it right before flagging!![/shake] Heart racing!"
+          ],
+          "checkmate_win": [
+            "[shake]Checkmate!![/shake] Good game, grabbing water after that."
+          ]
+        },
+        "YANDERE_BERSERK": {
+          "rook_queen_sac": [
+            "[shake]STRAIGHT IN WITH THE ROOK SAC!![/shake] STOP IT IF YOU CAN!!",
+            "[glitch]RIPPING THE KING OPEN!![/glitch] All or nothing!"
+          ],
+          "hang_queen_blunder": [
+            "[shake]HANDING OVER THE QUEEN RIGHT NOW?![/shake] GAME OVER!!",
+            "[glitch]TOO LATE!![/glitch] No coming back without the queen!"
+          ],
+          "forced_mate_found": [
+            "[shake]MATE IS LOCKED IN!![/shake] No way out now!!",
+            "[glitch]COUNTING DOWN TO CHECKMATE!![/glitch]"
+          ],
+          "time_scramble_flip": [
+            "[shake]SUB-TEN-SECOND COMEBACK!![/shake] THAT FELT AMAZING!!"
+          ],
+          "checkmate_win": [
+            "[shake]CHECKMATE!![/shake] Ready to go again?!"
+          ]
+        }
+      }
+    }
+  },
+  "grudgeRoasts": {
+    "vi": {
+      "HUNG_PIECE": [
+        "Lại treo quân ngay chỗ hở này rồi, nhớ để ý kỹ hơn nhé.",
+        "Đúng lỗi cũ từ ván trước luôn, kiểm tra quân không có bảo vệ đã."
+      ],
+      "MISSED_FORK_OR_PIN": [
+        "Lại dính bắt đôi với ghim rồi, trước khi đi ngó lại đường chéo chút.",
+        "Vẫn đúng điểm mù chiến thuật hôm trước chưa sửa đâu đấy."
+      ],
+      "BACK_RANK_WEAKNESS": [
+        "Hàng ngang cuối lại kẹt cứng rồi, mở ô thở cho Vua sớm đi.",
+        "Vua không có chỗ thoát hàng 8, bị chiếu ngang là xong ngay."
+      ],
+      "GREEDY_PAWN_GRAB": [
+        "Lại tham ăn con Tốt lẻ rồi, y hệt ván trước chưa chừa à?",
+        "Tốt cánh đó có độc mà, ăn xong mất hết nhịp phát triển."
+      ],
+      "KING_SAFETY_COLLAPSE": [
+        "Vua lại đứng giữa bàn cờ quá lâu rồi, nhập thành sớm cho đỡ toang.",
+        "Phá khiên Tốt trước mặt Vua thế này thì khó đỡ lắm."
+      ],
+      "TIME_SCRAMBLE_BLUNDER": [
+        "Cạn giờ lại bấm vội rồi, dưới 15 giây giữ tay thật chắc nhé.",
+        "Áp lực đồng hồ làm rớt nước nữa rồi, lần này nhìn kỹ hơn đi."
+      ]
+    },
+    "en": {
+      "HUNG_PIECE": [
+        "Hanging another piece right there—check undefended squares first.",
+        "Same mistake as last game, keep everything protected."
+      ],
+      "MISSED_FORK_OR_PIN": [
+        "Walked into the fork/pin pattern again. Scan diagonals first.",
+        "Same tactical blind spot showed up twice."
+      ],
+      "BACK_RANK_WEAKNESS": [
+        "Back rank is sealed shut again. Give your king some luft.",
+        "No escape square on the back rank—easy target."
+      ],
+      "GREEDY_PAWN_GRAB": [
+        "Grabbing that side pawn again? Same habit as last game.",
+        "That pawn eats too much tempo—develop first instead."
+      ],
+      "KING_SAFETY_COLLAPSE": [
+        "King stayed stuck in the center too long again. Castle earlier.",
+        "Opening the pawn shield in front of your king makes defense rough."
+      ],
+      "TIME_SCRAMBLE_BLUNDER": [
+        "Low clock rushed your click again. Stay steady under 15 seconds.",
+        "Clock pressure cost another move—keep it simple next time."
+      ]
+    }
+  },
+  "chat": {
+    "vi": {
+      "pat": [
+        "Cảm ơn nhé, nhưng đánh vẫn đánh nghiêm túc đấy.",
+        "Nghe vui đấy, mà trên bàn cờ thì tôi không nhường đâu."
+      ],
+      "tease": [
+        "Cứ chọc đi, lát xem ai mới phải đỡ mệt.",
+        "Nói cứng lắm, để tôi thử thêm vài nước xem sao."
+      ],
+      "yandere_tilt": [
+        "Khích vừa thôi nhé, giờ tôi đánh gắt thật đấy.",
+        "Đừng cười sớm quá, cánh Vua ông vẫn đang hở kìa."
+      ],
+      "draw": [
+        "Hòa gì giờ này, bàn cờ còn đầy cơ hội đánh tiếp.",
+        "Chưa ngã ngũ đâu, chơi nốt đi cho rõ."
+      ],
+      "queen_trade": [
+        "Đừng vội đổi Hậu, giữ lại bàn cờ còn nhiều ý hay hơn.",
+        "Đổi Hậu lúc này hơi sớm, để đánh tiếp đi."
+      ],
+      "gambit": [
+        "Thích kiểu thí Tốt mở cột cho thoáng cờ hơn là đánh kín.",
+        "Mấy thế gambit hơi mạo hiểm nhưng cầm nhịp sướng lắm."
+      ],
+      "generic": [
+        "Tôi nghe rồi, đang canh kỹ nước tiếp theo đây.",
+        "Cứ tập trung đánh đi, ván này đang hay đấy."
+      ]
+    },
+    "en": {
+      "pat": [
+        "Appreciate it, still playing seriously though.",
+        "Thanks! Not going easy on the board though."
+      ],
+      "tease": [
+        "Talk all you want—let us see how the next moves go.",
+        "Bold talk, let us test that defense."
+      ],
+      "yandere_tilt": [
+        "Keep poking and I am turning the pressure all the way up.",
+        "Too early to laugh—your kingside is still thin."
+      ],
+      "draw": [
+        "Not taking a draw yet, still plenty of chess left.",
+        "Game is not decided yet, let us play it out."
+      ],
+      "queen_trade": [
+        "Keeping queens on makes this position way more interesting.",
+        "Too early to trade queens right now."
+      ],
+      "gambit": [
+        "Giving up a pawn for fast development always feels fun.",
+        "Gambits are risky, but owning the tempo is worth it."
+      ],
+      "generic": [
+        "Got it—keeping a close eye on the next move.",
+        "Good game so far, staying focused here."
+      ]
+    }
+  }
+}

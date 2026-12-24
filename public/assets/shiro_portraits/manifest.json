@@ -1,0 +1,26 @@
+{
+  "generator": "@dicebear/lorelei",
+  "seed": "kurogane-shiro-v1",
+  "portraits": {
+    "trickster": {
+      "idle": "/assets/shiro_portraits/trickster_idle.svg",
+      "talk": "/assets/shiro_portraits/trickster_talk.svg",
+      "blink": "/assets/shiro_portraits/trickster_blink.svg"
+    },
+    "cold_prodigy": {
+      "idle": "/assets/shiro_portraits/cold_prodigy_idle.svg",
+      "talk": "/assets/shiro_portraits/cold_prodigy_talk.svg",
+      "blink": "/assets/shiro_portraits/cold_prodigy_blink.svg"
+    },
+    "yandere_berserk": {
+      "idle": "/assets/shiro_portraits/yandere_berserk_idle.svg",
+      "talk": "/assets/shiro_portraits/yandere_berserk_talk.svg",
+      "blink": "/assets/shiro_portraits/yandere_berserk_blink.svg"
+    },
+    "sleepy_deredere": {
+      "idle": "/assets/shiro_portraits/sleepy_deredere_idle.svg",
+      "talk": "/assets/shiro_portraits/sleepy_deredere_talk.svg",
+      "blink": "/assets/shiro_portraits/sleepy_deredere_blink.svg"
+    }
+  }
+}

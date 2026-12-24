@@ -36,6 +36,11 @@ try:
 except Exception:
     _shiro_fp = None
 
+try:
+    import shiro_commentary_director as _shiro_cd  # type: ignore
+except Exception:
+    _shiro_cd = None
+
 _NIM_LOGGER = logging.getLogger("shiro_nim_client")
 
 NVIDIA_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
@@ -118,26 +123,21 @@ _FILE_VI = {
 }
 
 SHIRO_SYSTEM_PROMPT = (
-    "Bạn là Kurogane Shiro, streamer cờ vua Anime dễ thương nhưng đánh Gambit cực gắt. "
-    "Xưng 'em', gọi 'anh'. Đã CHỐT CỨNG nước đi (không đổi nước, không đọc mã tọa độ robot). "
-    "Nếu có [SỰ THẬT BÀN CỜ], CHỈ nói đúng sự thật đó và nhắc ít nhất 1 chi tiết cụ thể (quân/ô/ăn/chiếu/kế hoạch); "
-    "không bịa chiếu/ăn/ghim/bắt đôi nếu ghi 'không'. "
-    "[KÝ ỨC MỜ NHẠT]: lẩm bẩm nhớ mang máng + chèn [HESITATE]. "
-    "SWEET_TRAP: hào hứng bắt thóp khi anh đi nước tự nhiên mà sụp thế. "
-    "Giọng STREAMER tự lẩm bẩm 1-2 câu ngắn (20-38 từ tiếng Việt). "
-    "Có thể gắn tối đa 1-2 tag cảm xúc [shake]...[/shake], [wave]...[/wave], [glitch]...[/glitch], [pause]. "
-    "[CHỐNG LẶP]: Đổi cấu trúc mở câu; cấm lặp 'Hmph', 'Oh?', 'Predictable', 'hihi~', 'nha ♡', 'anh ơi' và tránh ý trong [RECENT_LINES_DO_NOT_REPEAT]. "
-    "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. CHỈ xuất văn bản thuần, KHÔNG dùng JSON/markdown/<think>."
+    "Bạn là Shiro, người chơi cờ vua nói chuyện đời thường kiểu tuyển thủ / STREAMER Việt Nam (v4.7). "
+    "Đã chốt cứng nước đi (không đổi nước, không đọc mã tọa độ máy). "
+    "CHỈ trả về ĐÚNG 1 CÂU NGẮN (6–18 từ), khẩu ngữ cờ vua tự nhiên (khó thở, kẹt Tượng, cấu trúc Tốt nát, đổi Hậu cho nhẹ đầu, cù nhầy). "
+    "CẤM văn phong dịch thuật/tiểu thuyết/trung nhị ('kẻ phàm trần', 'định mệnh', 'hủy diệt', 'sức mạnh tối thượng', 'senpai', 'hihi~'). "
+    "Nếu có [SỰ THẬT BÀN CỜ], CHỈ bám sát sự thật đó, TUYỆT ĐỐI KHÔNG tự bịa tọa độ/chiếu/ăn quân. "
+    "Tầng CASUAL_PRO cấm dùng [shake]/[glitch]; chỉ OVERDRIVE_HYPE mới được dùng [shake]/[glitch]. "
+    "HẠN CHẾ TỐI ĐA ĐẶT CÂU HỎI. Chỉ xuất văn bản thuần, không JSON/markdown/<think>."
 )
 
 SHIRO_SYSTEM_PROMPT_EN = (
-    "Kurogane Shiro, English Chess VTuber (cute, sharp). "
-    "100% English (even to Vietnamese). Move locked, no UCI. "
-    "Slang: juicer, hanging, hope chess, tempo, dead lost. "
-    "Ban 'Great move!' & Hmph/Oh?/Predictable. "
-    "[FACT]=truth(cite 1+); [IF-PLAN]=hypothetical. "
-    "Optional 1 tag: [shake], [wave], [glitch], [pause]. "
-    "1-2 lines(<30w), plain text, no JSON/<think>."
+    "Shiro, natural chess STREAMER (v4.7). Move locked, no UCI. "
+    "1 short sentence (6-18w), casual chess talk (cramped bishop, weak squares, pawn structure, tempo). "
+    "Ban cringe/anime tropes (mortal, destiny, senpai, hihi~). "
+    "[FACT]=truth (never invent squares); [IF-PLAN]=hypothetical. "
+    "Only OVERDRIVE_HYPE uses [shake]/[glitch]. Plain text, no JSON/<think>."
 )
 
 
@@ -841,58 +841,24 @@ def describe_move_natural(
     )
 
 
+_V47_BANK = _shiro_cd.SHIRO_DIALOGUE_BANK_V47 if _shiro_cd is not None else None
+
 OFFLINE_FALLBACK_EN: dict[str, list[str]] = {
-    "gambit_offer": [
-        "Take the pawn, senpai~ I promise it's totally safe ♡",
-        "Free material? Go ahead, take a bite~ Shiro won't bite back... probably ☆",
-        "Ooh, a shiny gambit snack just for you! Totally not a trap~ ♡",
-    ],
-    "sweet_trap": [
-        "Ooh, everyone plays that move... right into Shiro's trap~ ☆",
-        "Called it! That looked super natural, and you walked right into the candy trap ♡",
-        "Hihi, humans love that move—and my eval bar just threw a party~",
-    ],
-    "queen_trade_hate": [
-        "Hey! No queen trades allowed, that's boring~ keep the chaos alive ㅠㅠ",
-        "Trying to trade queens already? Boo~ let's fight properly, senpai!",
-    ],
-    "bot_blunder": [
-        "Wait, wait—misclick!! That doesn't count ㅠㅠ",
-        "E-eh?! Pretend you didn't see that one, my finger slipped~",
-    ],
-    "memory_recall": [
-        "Nope! I remember this trap crystal clear~ not falling for it twice ☆",
-        "Nice try, senpai~ Shiro memorized that exact line after last time ♡",
-    ],
+    "gambit_offer": list(_V47_BANK["chat"]["en"]["gambit"]) if _V47_BANK else ["Giving up a pawn for fast development."],
+    "sweet_trap": list(_V47_BANK["tiers"]["SPICY_REACT"]["en"]["TRICKSTER"]["sweet_trap"]) if _V47_BANK else ["Natural move, right into the tactic."],
+    "queen_trade_hate": list(_V47_BANK["chat"]["en"]["queen_trade"]) if _V47_BANK else ["Too early to trade queens right now."],
+    "bot_blunder": list(_V47_BANK["tiers"]["SPICY_REACT"]["en"]["SLEEPY_DEREDERE"]["bot_slip"]) if _V47_BANK else ["Blinked and played loosely last turn."],
+    "memory_recall": list(_V47_BANK["tiers"]["SPICY_REACT"]["en"]["COLD_PRODIGY"]["weakness_repeat"]) if _V47_BANK else ["Same pattern as last game."],
     "memory_fading": [
-        f"Wait, this looks oddly familiar... {HESITATE_MARKER} I kinda forgot the sneaky line after this ㅠㅠ",
-        f"Hmm, déjà vu hit me hard {HESITATE_MARKER} let me double-check so I don't get bonked again~",
+        f"Wait, this position looks familiar... {HESITATE_MARKER} let me re-check the move order.",
+        f"Feels like deja vu {HESITATE_MARKER} double-checking so I do not slip.",
     ],
-    "yandere_tilt": [
-        "Oh, you woke up the scary Shiro~ kiss your king goodbye ♡🔪",
-        "Heh... no more playing nice. I'm hunting your king all game now~",
-    ],
-    "refractory_tired": [
-        "Phew... tiny brain cooldown after that spike~ give me a sec, senpai ㅠㅠ",
-        "Okay, breathing in, breathing out... even a gambit girl needs a breather~",
-    ],
-    "pat": [
-        "E-eh, headpats mid-game? Don't make Shiro blush—I'm still taking your king ♡",
-        "Hihi, flattery won't save you from a gambit... maybe just a little ☆",
-    ],
-    "tease": [
-        "Keep laughing, senpai~ I'm quietly setting up the nastiest trap on the board ☆",
-        "Bold trash talk for someone sitting inside my gambit prep~ ♡",
-    ],
-    "draw": [
-        "A draw? Nope, no mercy while the king hunt is this spicy~ ♡",
-        "Heh, asking for peace already? My brain says we're just getting started~",
-    ],
-    "generic": [
-        "Gotcha, heard you loud and clear~ watch me handle this line cleanly ☆",
-        "Ooh this game is getting spicy—just sit back and enjoy the Shiro show~ ♡",
-        "Hmm~ found the move that feels best. Locking it in now!",
-    ],
+    "yandere_tilt": list(_V47_BANK["chat"]["en"]["yandere_tilt"]) if _V47_BANK else ["Turning the pressure up now."],
+    "refractory_tired": list(_V47_BANK["tiers"]["CASUAL_PRO"]["en"]["SLEEPY_DEREDERE"]["quiet"]) if _V47_BANK else ["Safe move, keeping the shape steady."],
+    "pat": list(_V47_BANK["chat"]["en"]["pat"]) if _V47_BANK else ["Thanks, still playing seriously though."],
+    "tease": list(_V47_BANK["chat"]["en"]["tease"]) if _V47_BANK else ["Bold talk, let us see how the next moves go."],
+    "draw": list(_V47_BANK["chat"]["en"]["draw"]) if _V47_BANK else ["Not taking a draw yet."],
+    "generic": list(_V47_BANK["chat"]["en"]["generic"]) if _V47_BANK else ["Got it, keeping an eye on the next move."],
 }
 
 
@@ -1127,49 +1093,55 @@ def build_offline_shiro_reply(
         return _finish_en(arr[int(r * len(arr)) % len(arr)])
 
     if not is_en:
-        # Vietnamese backup bank + dynamic templates
+        # Vietnamese natural commentary v4.7 (single source of truth from shared JSON)
+        def _vi_chat(bucket: str, fallback: str) -> str:
+            if _V47_BANK:
+                arr = _V47_BANK["chat"]["vi"].get(bucket, _V47_BANK["chat"]["vi"]["generic"])
+                return arr[int(r * len(arr)) % len(arr)]
+            return fallback
+
         if msg:
             if any(k in msg for k in ("khen", "giỏi", "gioi", "ngoan", "đáng yêu", "dang yeu", "xinh", "thương", "thuong")):
-                return "Ư~ anh khen làm em ngại quá đi ♡ ...nhưng em vẫn không nhường Vua cho anh đâu hihi~"
+                return _vi_chat("pat", "Cảm ơn nhé, nhưng đánh vẫn đánh nghiêm túc đấy.")
             if any(k in msg for k in ("gà", "ga ", "yếu", "yeu", "chậm", "cham", "ngốc", "ngoc", "non", "thua", "haha")):
                 if tilt >= 6.5:
-                    return "Thôi xong, anh chọc trúng công tắc khô máu của em rồi~ chuẩn bị đỡ đòn nhé 🔪♡"
-                return "Hứ, anh cứ cười đi~ em đang lặng lẽ dồn quân rình Vua anh đó 😈"
+                    return _vi_chat("yandere_tilt", "Khích vừa thôi nhé, giờ tôi đánh gắt thật đấy.")
+                return _vi_chat("tease", "Cứ chọc đi, lát xem ai mới phải đỡ mệt.")
             if any(k in msg for k in ("hòa", "hoa", "tha", "xin", "chịu", "chiu")):
-                return "Đừng mơ xin hòa nha anh ơi~ đang vào mạch công Vua cực mượt luôn ♡"
-            return "Ừm em nghe hết rồi nè~ cứ xem em xử lý nước này cho gọn tay nha ☆"
+                return _vi_chat("draw", "Hòa gì giờ này, bàn cờ còn đầy cơ hội đánh tiếp.")
+            return _vi_chat("generic", "Tôi nghe rồi, đang canh kỹ nước tiếp theo đây.")
         if event_flag == "SWEET_TRAP" or event_key == "sweet_trap":
             if has_dyn_ctx:
                 return _format_dynamic_offline_line(
                     is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
                     eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
                 )
-            return "Hihi bắt thóp được anh rồi nha~ nước đó trông tự nhiên thật mà dính đúng bẫy ngọt của em luôn ☆"
+            return _V47_BANK["tiers"]["SPICY_REACT"]["vi"]["TRICKSTER"]["sweet_trap"][0] if _V47_BANK else "Nước đó tự nhiên nhưng dính bẫy thế trận."
         if event_key == "queen_trade_hate":
-            return "Đừng gạ đổi Hậu nữa mà~ để em công Vua cho sướng chứ ㅠㅠ"
+            return _vi_chat("queen_trade", "Đừng vội đổi Hậu, giữ lại bàn cờ còn nhiều ý hay hơn.")
         if event_key == "bot_blunder":
-            return "Ối, em trượt tay thôi!! Nước đó không tính đâu ㅠㅠ"
+            return _V47_BANK["tiers"]["SPICY_REACT"]["vi"]["SLEEPY_DEREDERE"]["bot_slip"][0] if _V47_BANK else "Nước trước đi hơi ẩu mất một nhịp."
         if memory_tier == "CLEAR_MEMORY" or event_key == "memory_recall":
-            return "Hứ, em nhớ rất rõ bẫy cũ này rồi nha~ không sập lần hai đâu hihi ♡"
+            return _V47_BANK["tiers"]["SPICY_REACT"]["vi"]["COLD_PRODIGY"]["weakness_repeat"][0] if _V47_BANK else "Vẫn đúng lỗi cũ từ ván trước."
         if memory_tier == "FADING_MEMORY":
-            return f"Ủa thế này quen quen mà quên mất nhánh sau rồi {HESITATE_MARKER} để em dò lại xíu nha ㅠㅠ"
+            return f"Thế này quen quen nhưng quên mất nhánh sau {HESITATE_MARKER} để tôi soi lại chút."
         if is_gambit_sac or event_key == "gambit_offer":
             if has_dyn_ctx:
                 return _format_dynamic_offline_line(
                     is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name or "Gambit",
                     eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
                 )
-            return "Nhìn thấy đường mở cột rồi~ em tặng anh thêm quân này luôn cho máu ♡"
+            return _vi_chat("gambit", "Thích kiểu thí Tốt mở cột cho thoáng cờ.")
         if tilt >= 7.0 or event_key == "yandere_tilt":
-            return "Hứ, nay em không hiền nữa đâu... Vua anh tới số rồi đó~ 🔪"
+            return _vi_chat("yandere_tilt", "Khích vừa thôi nhé, giờ tôi đánh gắt thật đấy.")
         if event_key == "refractory_tired" or fatigue >= 7.0:
-            return "Phù... em hơi mỏi não chút rồi, chờ em lấy lại nhịp nhé ㅠㅠ"
+            return _V47_BANK["tiers"]["CASUAL_PRO"]["vi"]["SLEEPY_DEREDERE"]["quiet"][0] if _V47_BANK else "Tạm giữ nguyên cục diện, đi chắc tay đã."
         if is_move_context or has_dyn_ctx:
             return _format_dynamic_offline_line(
                 is_en=False, board_fact=board_fact, if_line=if_line, gambit_name=gambit_name,
                 eval_text=eval_text, eval_swing=eval_swing, move_desc=move_desc, facet_u=facet_u, rng=rng,
             )
-        return "Em đang ngọt ngào rình mồi nè~ ☆"
+        return _vi_chat("generic", "Cứ tập trung đánh đi, ván này đang hay đấy.")
 
     # English VTuber default bank (facet-aware + dynamic ShuffleBag templates)
     if event_key in OFFLINE_FALLBACK_EN:
@@ -1203,14 +1175,14 @@ def build_offline_shiro_reply(
             ))
         return _pick("sweet_trap")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("exploit", "bắt bài")):
-        return _finish_en("Ooh, I read your habits now~ straight into my trap again ☆")
+        return _finish_en("Read that habit from a mile away, right into the line.")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("pout", "dỗi")):
-        return _finish_en("You memorized that gambit already? Switching flavors~ ♡")
+        return _finish_en("You know that gambit already, switching to a side line.")
     if milestone_tag and any(k in milestone_tag.lower() for k in ("muscle", "phản xạ")):
-        return _finish_en("Pure reflex now~ my hand snapped that move in before blinking ☆")
+        return _finish_en("Pure muscle memory there, played it on reflex.")
     if memory_tier == "CLEAR_MEMORY":
         motif = f" ({memory_motif_label})" if memory_motif_label else ""
-        return _finish_en(f"Nope! I remember this trap{motif} crystal clear~ not falling for it twice ☆")
+        return _finish_en(f"Remembered that trap{motif} clearly, stepping right around it.")
     if memory_tier == "FADING_MEMORY":
         return _finish_en(OFFLINE_FALLBACK_EN["memory_fading"][int(r * len(OFFLINE_FALLBACK_EN["memory_fading"])) % len(OFFLINE_FALLBACK_EN["memory_fading"])])
     if is_gambit_sac:
@@ -1233,7 +1205,7 @@ def build_offline_shiro_reply(
         ))
     bond_line = str(bond_memory_line or "").strip()
     if "Rival-Dere" in bond_line and not msg and confidence >= 5.0:
-        return _finish_en("Okay, you actually earn my respect, rival~ let's make this one spicy ☆")
+        return _finish_en("Fair play, you've earned a serious game today.")
     if confidence >= 8.0:
         return _finish_en("Clean position. Keeping the tempo rolling.")
     return _pick("generic")
@@ -1407,6 +1379,8 @@ def build_shiro_payload(
     frequency_penalty: float = FREQUENCY_PENALTY,
     presence_penalty: float = PRESENCE_PENALTY,
     style_angle: str = "",
+    commentary_tier: str = "",
+    use_few_shot_v47: bool = False,
 ) -> dict:
     """Tao payload chuan NVIDIA NIM qwen/qwen4-35b-a3b (chat_template_kwargs.enable_thinking=False, KHONG JSON)."""
     is_en = normalize_chat_language(chat_language) == "en"
@@ -1453,21 +1427,31 @@ def build_shiro_payload(
         u_msg = str(user_message or "").strip()[:140]
         if u_msg:
             parts.append(f'U:"{u_msg}"')
-        if style_angle:
-            angle = str(style_angle).strip()
-            if not contains_vietnamese_text(angle):
-                parts.append(f"V:{angle[:40]}")
+        angle_en = str(style_angle or "").strip() or pick_next_dialogue_angle(lang="en")
+        if angle_en and not contains_vietnamese_text(angle_en):
+            parts.append(f"V:{angle_en[:40]}")
         if bond_memory_line and str(bond_memory_line).strip():
             parts.append(str(bond_memory_line).strip()[:115])
         wm_en = str(weakness_motif_tag or "").strip().upper()[:28]
         bf_fix_en = str(best_fix_move or "").strip()[:12]
         if wm_en:
             parts.append(f"[WEAK:{wm_en}" + (f"|FIX:{bf_fix_en}]" if bf_fix_en else "]"))
+        tier_clean = str(commentary_tier or "").strip().upper()
+        if tier_clean:
+            facet_norm = _shiro_cd.normalize_commentary_facet(facet_u) if _shiro_cd is not None else facet_u
+            parts.append(f"[TIER:{tier_clean}|FACET:{facet_norm}]")
         recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=42, skip_vietnamese=True)
         if recent_lines:
             joined = "|".join(f'"{ln}"' for ln in recent_lines)
             parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{joined}")
-        sys_prompt = SHIRO_SYSTEM_PROMPT_EN
+        if use_few_shot_v47 and _shiro_cd is not None:
+            sys_prompt = _shiro_cd.build_v47_system_prompt(
+                lang="en",
+                tier=tier_clean or "CASUAL_PRO",
+                facet=facet_u,
+            )
+        else:
+            sys_prompt = SHIRO_SYSTEM_PROMPT_EN
     else:
         facet_u = str(facet or "TRICKSTER").strip().upper()
         parts = [
@@ -1530,8 +1514,19 @@ def build_shiro_payload(
         if openings:
             banned = "|".join(f'"{o}"' for o in openings)
             parts.append(f"Tránh mở đầu:{banned}.")
-        parts.append("1-2 câu streamer VI tự nhiên, không JSON, 20-35 từ.")
-        sys_prompt = SHIRO_SYSTEM_PROMPT
+        tier_clean_vi = str(commentary_tier or "").strip().upper()
+        if tier_clean_vi:
+            facet_norm_vi = _shiro_cd.normalize_commentary_facet(facet_u) if _shiro_cd is not None else facet_u
+            parts.append(f"[TẦNG:{tier_clean_vi}|MẶT_NẠ:{facet_norm_vi}]")
+        parts.append("Chỉ trả về đúng 1 câu ngắn 6–18 từ tiếng Việt cờ vua đời thường, không JSON.")
+        if use_few_shot_v47 and _shiro_cd is not None:
+            sys_prompt = _shiro_cd.build_v47_system_prompt(
+                lang="vi",
+                tier=tier_clean_vi or "CASUAL_PRO",
+                facet=facet_u,
+            )
+        else:
+            sys_prompt = SHIRO_SYSTEM_PROMPT
 
     messages: list[dict] = [{"role": "system", "content": sys_prompt}]
     if isinstance(recent_history, list):
@@ -1564,15 +1559,20 @@ def build_shiro_payload(
     # Strictly keep English single-turn payloads with [BOND]/[MEMORY] under SINGLE_TURN_TOKEN_CEILING (220)
     ceiling = int(getattr(_shiro_fp, "SINGLE_TURN_TOKEN_CEILING", 220)) if _shiro_fp is not None else 220
     if is_en and bond_memory_line and estimate_payload_tokens(payload) >= ceiling:
-        # 1) Drop oldest history messages first
+        # 1) Drop oldest history messages first (preserve RECENT_LINES anti-repeat cue as long as possible)
         while len(payload["messages"]) > 2 and estimate_payload_tokens(payload) >= ceiling:
             payload["messages"].pop(1)
-        # 2) Drop RECENT_LINES block if still over budget
+        # 2) Drop V: style angle cue if still tight
+        if estimate_payload_tokens(payload) >= ceiling:
+            u_txt = payload["messages"][-1]["content"]
+            u_txt = re.sub(r"\s*V:[^\[]*", " ", u_txt).strip()
+            payload["messages"][-1]["content"] = re.sub(r"\s{2,}", " ", u_txt)
+        # 3) Drop RECENT_LINES block only if still over budget
         if estimate_payload_tokens(payload) >= ceiling:
             u_txt = payload["messages"][-1]["content"]
             u_txt = re.sub(r"\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$", "", u_txt).strip()
             payload["messages"][-1]["content"] = u_txt
-        # 3) Hard-trim user content only as final guardrail
+        # 4) Hard-trim user content only as final guardrail
         if estimate_payload_tokens(payload) >= ceiling:
             max_u = max(60, (ceiling - 1) * 3 - len(sys_prompt) - 30)
             payload["messages"][-1]["content"] = payload["messages"][-1]["content"][:max_u].strip()
@@ -2235,6 +2235,34 @@ def trim_payload_to_ceiling(payload: dict, ceiling_tokens: int) -> dict:
     return p
 
 
+def is_near_duplicate_reply(candidate: str, recent_history: Optional[list], threshold: float = 0.62) -> bool:
+    """Detect when a small local LLM repeats an opening or sentence nearly verbatim."""
+    c_clean = re.sub(r"\[[^\]]+\]", " ", str(candidate or "").lower())
+    c_clean = re.sub(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]", " ", c_clean)
+    c_toks = [t for t in c_clean.split() if len(t) >= 2]
+    if not c_toks:
+        return False
+    c_set = set(c_toks)
+    c_norm = " ".join(c_toks)
+    for item in list(recent_history or [])[-8:]:
+        if not isinstance(item, dict) or item.get("role") != "assistant":
+            continue
+        p_clean = re.sub(r"\[[^\]]+\]", " ", str(item.get("content", "")).lower())
+        p_clean = re.sub(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]", " ", p_clean)
+        p_toks = [t for t in p_clean.split() if len(t) >= 2]
+        if not p_toks:
+            continue
+        if " ".join(p_toks) == c_norm:
+            return True
+        if len(c_toks) >= 3 and len(p_toks) >= 3 and c_toks[:3] == p_toks[:3]:
+            return True
+        p_set = set(p_toks)
+        jacc = len(c_set & p_set) / max(1, len(c_set | p_set))
+        if jacc >= threshold:
+            return True
+    return False
+
+
 def stream_local_llm_thought(
     *,
     base_url: str = LOCAL_LLM_DEFAULT_URL,
@@ -2261,14 +2289,18 @@ def stream_local_llm_thought(
     if _shiro_fp is not None:
         fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
 
-    max_tok = max(40, min(75, int(trimmed.get("max_tokens", MAX_TOKENS) or MAX_TOKENS)))
-    temp = float(trimmed.get("temperature", TEMPERATURE))
+    max_tok = max(48, min(80, int(trimmed.get("max_tokens", MAX_TOKENS) or MAX_TOKENS)))
+    temp = max(0.84, min(1.02, float(trimmed.get("temperature", TEMPERATURE))))
+    freq_p = max(0.40, min(1.2, float(trimmed.get("frequency_penalty", FREQUENCY_PENALTY))))
+    pres_p = max(0.45, min(1.2, float(trimmed.get("presence_penalty", PRESENCE_PENALTY))))
     if is_lm:
         req_obj = {
             "model": model or DEFAULT_LOCAL_MODEL,
             "messages": trimmed.get("messages", []),
             "max_tokens": max_tok,
             "temperature": temp,
+            "frequency_penalty": freq_p,
+            "presence_penalty": pres_p,
             "stream": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
@@ -2284,6 +2316,10 @@ def stream_local_llm_thought(
                 "num_predict": max_tok,
                 "temperature": temp,
                 "top_p": TOP_P,
+                "repeat_penalty": 1.18,
+                "repeat_last_n": 128,
+                "frequency_penalty": freq_p,
+                "presence_penalty": pres_p,
             },
         }
 

@@ -13,6 +13,8 @@
     "verify:all": "npm run lint && npx --yes tsx --test src/engine/shiroTalkEngine.test.ts src/engine/shiroFacetsPlan.test.ts src/engine/shiroCoachReactor.test.ts src/engine/brainSoulArm.test.ts src/engine/shiroAgency.test.ts src/engine/shiroNeuralCore.test.ts src/engine/chessEngine.test.ts src/engine/shiroRelationalMemory.test.ts src/engine/shiroDialogueTags.test.ts src/engine/shiroIntentArrows.test.ts && python3 -m py_compile shiro_nim_client.py shiro_neural_core.py shiro_facets_plan.py shiro_lichess_gate.py human_logic.py local_upgrade_bridge.py chess_assistant.py tests/test_*.py && python3 -m unittest discover -s tests -p \"test_*.py\" -v && node scripts/verify_parity.mjs && npm run build"
   },
   "dependencies": {
+    "@dicebear/core": "9.4.3",
+    "@dicebear/lorelei": "^9.4.3",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

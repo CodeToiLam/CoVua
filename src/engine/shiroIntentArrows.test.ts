@@ -72,7 +72,7 @@ test('pickIdleChatterLine avoids repeating recent lines and supports arrow bante
   assert.ok(!cold.includes('♡'));
 
   const arrowLine = pickIdleChatterLine('TRICKSTER', 'en', [], { arrowTag: '[ARROW_DRAWN: e4->f7]', rng: () => 0.0 });
-  assert.ok(arrowLine.toLowerCase().includes('arrow'));
+  assert.match(arrowLine, /arrow|sketched|line|lane|eye|watch/i);
 
   const viLine = pickIdleChatterLine('SLEEPY_DEREDERE', 'vi', [], { rng: () => 0.0 });
   assert.ok(viLine.length > 5);

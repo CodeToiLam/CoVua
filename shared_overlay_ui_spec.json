@@ -1,0 +1,46 @@
+{
+  "version": "1.0.0",
+  "palette": {
+    "bgBase": "#09090b",
+    "bgSurface": "#121215",
+    "bgPanel": "#18181b",
+    "borderSubtle": "#27272a",
+    "textPrimary": "#fafafa",
+    "textMuted": "#a1a1aa",
+    "accentIndigo": "#6366f1",
+    "accentDanger": "#ef4444",
+    "accentSecondary": "#38bdf8",
+    "accentCandidate": "#f59e0b"
+  },
+  "layout": {
+    "iconRailWidthPx": 52,
+    "rightPanelWidthPx": 360,
+    "evalBarWidthPx": 12,
+    "overlayFrameRadiusPx": 12,
+    "overlayTitleBarHeightPx": 36,
+    "overlayDrawerWidthPx": 340,
+    "overlayAvatarSizePx": 56,
+    "overlayDefaultOpacity": 0.92,
+    "overlayMinOpacity": 0.45,
+    "overlayMaxOpacity": 1.0,
+    "cardRadiusPx": 10
+  },
+  "arrows": {
+    "strokePx": 7,
+    "primaryColor": "#6366f1",
+    "attackColor": "#ef4444",
+    "secondaryColor": "#38bdf8",
+    "candidateColor": "#f59e0b"
+  },
+  "hotkeys": [
+    { "key": "F6", "label": "Auto" },
+    { "key": "F7", "label": "Sync" },
+    { "key": "F8", "label": "Panic" }
+  ],
+  "armSafetyLocks": [
+    "BBox Guard",
+    "Vision Sanity",
+    "25px Drift Stop",
+    "Corner Failsafe"
+  ]
+}

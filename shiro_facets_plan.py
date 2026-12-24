@@ -102,52 +102,52 @@ _RAW_UCI_RE = re.compile(r"\b[a-h][1-8][a-h][1-8][qrbn]?\b", flags=re.IGNORECASE
 
 FACET_QUIET_STREAMER_EN: dict[str, list[str]] = {
     FACET_TRICKSTER: [
-        "Developing with tempo, setting up a juicy little trap~",
-        "Looks innocent, right? Wait till you miss the tactic~ ☆",
-        "Quiet move, maximum hope chess bait. Your turn!",
+        "Developing with tempo, seeing if you bite on the tactic.",
+        "Quiet move on the surface, plenty of venom underneath.",
+        "Improving the piece, keeping the center slightly messy.",
     ],
     FACET_COLD_PRODIGY: [
         "Improving the piece. Zero weaknesses, keeping the tempo.",
-        "Simple move. If you rush, you are dead lost.",
+        "Simple move. If you rush, the eval drops.",
         "Clean positional squeeze. Your move.",
     ],
     FACET_YANDERE_BERSERK: [
-        "Every piece stares at your king now~ nowhere to hide ♡",
-        "Forget safety, I am sacking whatever opens the file~",
-        "Tick-tock. One slip and it is takes, takes, check, game over.",
+        "Pieces are lining up toward your king now.",
+        "Safety later, opening files right now.",
+        "Tick-tock. One slip and the whole flank opens up.",
     ],
     FACET_SLEEPY_DEREDERE: [
-        "Yawn... just pushing a piece on autopilot, still winning~",
-        "Too late for deep math, simple tempo move for me~",
-        "Sleepy brain says solid square... let me nap soon.",
+        "Just pushing a piece on autopilot, still feels okay.",
+        "Too tired for deep math, solid tempo move for now.",
+        "Keeping things simple and comfortable here.",
     ],
 }
 
 FACET_OFFLINE_EN: dict[str, dict[str, list[str]]] = {
     FACET_TRICKSTER: {
         "gambit_offer": [
-            "Take the juicer, senpai~ totally not poisoned prep ♡",
-            "Free pawn? Go ahead, bite the hope chess bait~ ☆",
+            "Giving up a pawn for fast development—your call to grab it.",
+            "That pawn looks tempting, sure you want to spend the tempo?",
         ],
         "sweet_trap": [
-            "Caught you! Everyone plays that move straight into the trap~ ☆",
-            "Boom, textbook hope chess! My eval bar is dancing~",
+            "Knew that move looked too tempting—right into the tactic.",
+            "Looks natural, right? Defending it gets messy though.",
         ],
         "opportunity": [
-            "Ooh, a hanging piece! Dropping my old plan—yoink, free juicer~ ☆",
-            "Wait, did you just hang that? New plan: takes, takes, win!",
+            "Ooh, that piece is hanging now. Switching plans to grab it.",
+            "Missed a loose square there—taking the tempo cleanly.",
         ],
         "disrupted": [
-            "Huh, sneaky detour! Gimme a sec to cook a fresh trap~",
-            "Okay, plot twist off my line—recalculating the mischief now~",
+            "Okay, detour off my line. Give me a second to re-check.",
+            "Unexpected sideline—adjusting the plan from scratch.",
         ],
         "snap": [
-            "Right on script~ snapping my plan move in!",
-            "Exactly what I wanted. Keeping the tempo rolling~ ☆",
+            "Expected reply. Keeping the tempo moving.",
+            "Right along the planned line, moving smoothly.",
         ],
         "generic": [
-            "Ooh, juicy position~ setting a sneaky trap for you ☆",
-            "Watch this tempo move, senpai~ ♡",
+            "Position looks calm, plenty of sneaky ideas underneath.",
+            "Keeping the pressure on while staying flexible.",
         ],
     },
     FACET_COLD_PRODIGY: {
@@ -156,12 +156,12 @@ FACET_OFFLINE_EN: dict[str, dict[str, list[str]]] = {
             "Compensation is clear. Take it if you want to defend.",
         ],
         "sweet_trap": [
-            "Natural human move, completely refuted. Checking the punishment line.",
-            "You walked straight into the tactical trap. Eval just spiked.",
+            "Natural move, completely refuted. Checking the cleanest line.",
+            "Walked right into the tactical point. Eval shifted.",
         ],
         "opportunity": [
-            "Hanging material. Dropping the previous plan and taking the win.",
-            "Blunder spotted. Takes, takes, game over.",
+            "Hanging material. Dropping the previous plan and taking it.",
+            "Error spotted. Taking cleanly and consolidating.",
         ],
         "disrupted": [
             "Unexpected move. Pausing to recalculate from scratch.",
@@ -178,54 +178,54 @@ FACET_OFFLINE_EN: dict[str, dict[str, list[str]]] = {
     },
     FACET_YANDERE_BERSERK: {
         "gambit_offer": [
-            "Sacking everything for your king~ take it, I dare you ♡",
-            "Material is boring—your king is the only juicer I want~",
+            "Opening the file toward your king—grab the pawn if you dare.",
+            "Material can wait, I want an open line at the king.",
         ],
         "sweet_trap": [
-            "Yes, fall right in~ now it is takes, takes, check, goodnight ♡",
-            "You stepped into the slaughter line. No escapes left~",
+            "Straight into the counterattack—good luck holding that wing.",
+            "Greedy grab, expensive price.",
         ],
         "opportunity": [
-            "You left that hanging right in front of me? Old plan gone—shredding now ♡",
-            "Oh, thank you for the gift! Full king hunt engaged~",
+            "Left a crack open, and I am pushing right through.",
+            "Thanks for opening the board—turning up the pressure.",
         ],
         "disrupted": [
-            "Trying to run from my line? Fine—I will hunt your king a nastier way~",
-            "Cute detour. Doesn't save your king, just delays the checkmate ♡",
+            "Taking a detour? Fine, I will look for another break.",
+            "Dodged one line, still plenty of pressure on your king.",
         ],
         "snap": [
-            "Hook, line, and sinker~ straight down the mating net!",
-            "Exactly where I wanted you. No mercy now~",
+            "Right where I planned it. Keeping the attack going.",
+            "Expected reply—pushing straight ahead.",
         ],
         "generic": [
-            "No more playing nice—every piece aims at your king ♡",
-            "All-in attack mode. Try to survive the next three moves~",
+            "No queen trade yet, plenty of attack left here.",
+            "Keeping the tempo high, passive defense is tough.",
         ],
     },
     FACET_SLEEPY_DEREDERE: {
         "gambit_offer": [
-            "Yawn... here, take a pawn, maybe it opens something~",
-            "Sleepy gambit time. Too tired to play boring lines~",
+            "Here, take the pawn if you want—opens the board nicely.",
+            "Keeping things lively so I do not fall asleep in theory.",
         ],
         "sweet_trap": [
-            "Whoa, wait—you walked into a free trap while I'm half asleep~",
-            "Nice, even sleepy Shiro spotted that blunder...",
+            "Even half asleep I spotted that little trap.",
+            "Natural move, just landed on an awkward square.",
         ],
         "opportunity": [
-            "Yawn... oh, free juicer? Dropping my plan and snatching it~",
-            "Can't sleep past a hanging piece. Thanks!",
+            "Oh, free piece? Better grab it before I blink.",
+            "Cannot sleep past a loose piece like that.",
         ],
         "disrupted": [
-            "Huh? You moved somewhere weird... lemme blink and re-read...",
-            "Wait, my sleepy brain lost the script. Checking again...",
+            "Oh, interesting detour—give me a moment to re-read.",
+            "Lost my script for a second, checking again.",
         ],
         "snap": [
-            "Just as expected... fast autopilot move done~",
-            "Mm, on my line. Clicking fast so I can rest~",
+            "Just as expected, easy follow-up.",
+            "Still on the planned line, moving calmly.",
         ],
         "generic": [
-            "Yawn... simple move, still fine. Wake me up in the endgame~",
-            "Running on sleepy autopilot right now...",
+            "Safe move, no need to complicate things yet.",
+            "Easy pace, we have plenty of game left.",
         ],
     },
 }
@@ -749,33 +749,33 @@ COMPACT_TRIGGER_TAGS: dict[str, str] = {
 }
 
 SHIRO_TRIGGER_BANK_EN: dict[str, list[str]] = {
-    "en_passant": ["Ooh, en passant! Forced rule energy, respect~ ☆", "Wait—en passant?! Cute flex ♡"],
-    "castling": ["Tucking the king away already? Cute little castle~", "Smart castling... my pieces still aim there ☆"],
-    "promotion": ["New queen on the board?! Chaos mode unlocked~", "Whoa, promotion! Stopping my daydream now ♡"],
-    "player_gives_check": ["Eep! A check to my king? Bold move, senpai~", "Whoa, rude! Giving Shiro a check out of nowhere?!"],
-    "player_forced_move": ["Only one legal move—tempo net works like magic~", "Forced move! You had no choice there."],
-    "enter_endgame": ["Endgame time! Fewer pieces, zero room to hide~", "Queens down, welcome to the endgame grind!"],
-    "marathon_50_moves": ["Past move 50?! My coffee is getting cold~", "50-move marathon? Stamina battle accepted ☆"],
-    "player_brilliant": ["Wait—!! That move was disgusting. Respect!", "Ooh, a brilliant shot?! You just woke me up ☆"],
-    "player_great": ["Nice find! No hope chess allowed today~", "Sharp one! You spotted the key square."],
-    "player_book": ["Still in book theory~ who leaves prep first?", "Textbook move. Let me pull something spicy~"],
-    "player_inaccuracy": ["Slightly loose there—eval bar just perked up~", "Tiny slip! Handing me some free tempo."],
-    "player_blunder": ["Wait... did you drop that?! Yoink, thank you~ ♡", "Blunder spotted! Eval bar doing backflips ☆"],
+    "en_passant": ["En passant, forced rule energy. Respect.", "Nice en passant catch right there."],
+    "castling": ["Tucking the king away early, fair call.", "Smart castling, now the real middlegame starts."],
+    "promotion": ["New queen on the board, things get sharp.", "Promotion changes everything on the spot."],
+    "player_gives_check": ["Clean check, forced me to adjust my king.", "Sharp check right there, let me step back."],
+    "player_forced_move": ["Only one legal move, zero choices left.", "Forced reply, tempo still on my side."],
+    "enter_endgame": ["Endgame time. Fewer pieces, nowhere to hide.", "Queens off, welcome to the endgame grind."],
+    "marathon_50_moves": ["Past move 50 already, stamina test now.", "50-move marathon, keeping focus."],
+    "player_brilliant": ["Whoa, that tactic was genuinely nasty. Respect.", "Strong sacrifice, woke me right up."],
+    "player_great": ["Nice find. Kept it tight.", "Sharp move, spotted the key square."],
+    "player_book": ["Still in book theory, who leaves prep first?", "Textbook move, let's see where it turns."],
+    "player_inaccuracy": ["Slightly loose there, I take the tempo.", "Small slip, opening a cleaner square for me."],
+    "player_blunder": ["Wait, you dropped that? Taking it right away.", "Big blunder there, eval just swung hard."],
 }
 
 SHIRO_TRIGGER_BANK_VI: dict[str, list[str]] = {
-    "en_passant": ["Bắt Tốt qua đường luôn hả?! Quá chất nha anh ☆", "En passant nè~ luật hiếm mà anh nhớ kỹ ghê ♡"],
-    "castling": ["Nhập thành trốn Vua sớm thế anh ơi~", "Vua chui vào góc rồi, để xem em mở cửa không nha ☆"],
-    "promotion": ["Phong Hậu rồi hả?! Căng cực rồi đây~", "Thêm con Hậu nữa là bàn cờ nổ tung mất thôi ♡"],
-    "player_gives_check": ["Á! Anh dám chiếu Vua em hả? Gan thật đó nha~", "Chiếu bất ngờ vậy, làm em giật mình xíu luôn!"],
-    "player_forced_move": ["Bị ép đi đúng một nước duy nhất rồi nè~", "Hết đường chọn rồi nha anh, đúng nước bắt buộc luôn."],
-    "enter_endgame": ["Vào tàn cuộc rồi! Ít quân hơn càng phải soi kỹ nha~", "Chuyển sang tàn cuộc rồi nè, đấu bản lĩnh thôi anh!"],
-    "marathon_50_moves": ["Qua 50 nước rồi mà chưa xong hả anh?", "Marathon hơn 50 nước luôn, xem ai bền sức hơn nha ☆"],
-    "player_brilliant": ["Khoan đã—nước !! đó xuất thần thật sự! Nể anh đó!", "Nước đi thiên tài, làm em tỉnh ngủ hẳn luôn ☆"],
-    "player_great": ["Nước hay lắm nha! Anh không dính bẫy của em rồi~", "Chuẩn xác ghê, anh đọc trúng điểm nóng luôn."],
-    "player_book": ["Vẫn đang trong sách khai cuộc~ xem ai rời bài trước nha!", "Nước bài bản đó, để em đổi vị xíu nè~"],
-    "player_inaccuracy": ["Hơi lỏng tay xíu rồi nha~ em tranh thủ lấy nhịp đây.", "Lệch nhẹ một chút rồi, em khoái lắm~"],
-    "player_blunder": ["Ủa anh vừa tặng em gì thế kia?! Em xin nhé~ ♡", "Toang rồi nha anh ơi, thanh đánh giá nhảy múa luôn ☆"],
+    "en_passant": ["Bắt Tốt qua đường luôn, chuẩn luật phết.", "En passant ngay thời điểm vàng luôn."],
+    "castling": ["Nhập thành cất Vua sớm thế, chắc bài đấy.", "Vua vào góc rồi, giờ mới bắt đầu đánh trung cuộc."],
+    "promotion": ["Phong Hậu rồi, ván cờ căng hẳn lên.", "Thêm một Hậu nữa là bàn cờ biến động mạnh luôn."],
+    "player_gives_check": ["Chiếu bất ngờ phết, phải né Vua lại rồi.", "Nước chiếu gọn đấy, để xử lý đã."],
+    "player_forced_move": ["Hết đường chọn rồi, đúng một nước duy nhất.", "Bị ép đi nước bắt buộc luôn rồi."],
+    "enter_endgame": ["Vào tàn cuộc rồi, ít quân hơn càng phải soi kỹ.", "Đổi sang tàn cuộc rồi, đấu kỹ thuật thôi."],
+    "marathon_50_moves": ["Qua 50 nước rồi mà chưa ngã ngũ.", "Marathon hơn 50 nước rồi, xem ai bền sức hơn."],
+    "player_brilliant": ["Nước !! này sâu thật sự, nể đấy.", "Pha xử lý sắc nét quá, tỉnh ngủ hẳn luôn."],
+    "player_great": ["Nước chuẩn lắm, không bị lạc nhịp.", "Bắt đúng ô nóng rồi đấy."],
+    "player_book": ["Vẫn đang bám sách khai cuộc, xem ai rời bài trước.", "Nước bài bản, để xem đổi biến ở đâu."],
+    "player_inaccuracy": ["Hơi lỏng tay chút rồi, mình lấy lại nhịp nhé.", "Lệch nhẹ một nhịp thôi là thấy khác ngay."],
+    "player_blunder": ["Ôi pha đó rơi quân thật à, xin luôn nhé.", "Sai lầm lớn rồi, thế cờ đổi chiều hẳn."],
 }
 
 _SYM_RANK = {"!!": 10, "!": 8, "★": 6, "✓": 5, "📖": 4, "👍": 3, "□": 2, "?!": 1, "?": 0, "✖": 0, "??": -1}
@@ -945,9 +945,9 @@ def build_post_game_mini_review(
         )
     elif player_outcome == "loss":
         rating, closer = (
-            ("GG WP — Rematch?", "Sweet game, senpai! Ready for another round against my traps? ☆")
+            ("GG WP — Rematch?", "Solid game! Ready for another round?")
             if is_en
-            else ("GG — Phục thù nhé?", "Ván cờ vui lắm anh ơi! Dám chơi lại né bẫy của em không? ☆")
+            else ("GG — Phục thù nhé?", "Ván cờ hay đấy, đánh lại ván nữa không?")
         )
     else:
         rating, closer = (
@@ -1171,13 +1171,13 @@ def format_bond_memory_block(relationship: dict[str, Any], memory: Optional[dict
     return bond_part
 
 
-_KATANA_TAG_TOKEN_RE = re.compile(r"(\[(?:/)?(?:shake|wave|glitch)\]|\[pause\])", re.IGNORECASE)
+_KATANA_TAG_TOKEN_RE = re.compile(r"(\[(?:/)?(?:shake|wave|glitch|whisper|accent|fast|slow)\]|\[pause\]|\[HESITATE\])", re.IGNORECASE)
 
 
 def strip_dialogue_tags(text: str) -> str:
     """
     Strip ALL Katana ZERO dialogue tags cleanly so raw tags NEVER leak to Lichess public chat.
-    Handles [shake]...[/shake], [wave]...[/wave], [glitch]...[/glitch], and [pause].
+    Handles [shake], [wave], [glitch], [whisper], [accent], [fast], [slow], [pause], and [HESITATE].
     """
     if not text:
         return ""
@@ -1188,8 +1188,9 @@ def strip_dialogue_tags(text: str) -> str:
 
 def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
     """
-    Safely parse Katana ZERO emotion tags into typed segments:
-      { "text": "...", "effect": "none"|"shake"|"wave"|"glitch" } or { "text": "", "effect": "pause" }.
+    Safely parse Katana ZERO emotion and speed tags into typed segments:
+      { "text": "...", "effect": "none"|"shake"|"wave"|"glitch"|"whisper"|"accent", "speed": "normal"|"fast"|"slow" }
+      or { "text": "", "effect": "pause", "speed": "normal" }.
     Malformed/unclosed tags never raise and never leak raw bracket tokens.
     """
     raw = str(text or "")
@@ -1198,6 +1199,7 @@ def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
     tokens = _KATANA_TAG_TOKEN_RE.split(raw)
     segments: list[dict[str, str]] = []
     stack: list[str] = []
+    speed_stack: list[str] = []
     for tok in tokens:
         if not tok:
             continue
@@ -1205,10 +1207,22 @@ def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
         if low == "[pause]":
             segments.append({"text": "", "effect": "pause"})
             continue
-        if low in ("[shake]", "[wave]", "[glitch]"):
+        if low == "[hesitate]":
+            continue
+        if low in ("[fast]", "[slow]"):
+            speed_stack.append(low[1:-1])
+            continue
+        if low in ("[/fast]", "[/slow]"):
+            closing_sp = low[2:-1]
+            for idx in range(len(speed_stack) - 1, -1, -1):
+                if speed_stack[idx] == closing_sp:
+                    speed_stack.pop(idx)
+                    break
+            continue
+        if low in ("[shake]", "[wave]", "[glitch]", "[whisper]", "[accent]"):
             stack.append(low[1:-1])
             continue
-        if low in ("[/shake]", "[/wave]", "[/glitch]"):
+        if low in ("[/shake]", "[/wave]", "[/glitch]", "[/whisper]", "[/accent]"):
             closing = low[2:-1]
             if closing in stack:
                 # Pop back to matching tag safely
@@ -1218,7 +1232,11 @@ def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
                         break
             continue
         cur_eff = stack[-1] if stack else "none"
-        segments.append({"text": tok, "effect": cur_eff})
+        cur_spd = speed_stack[-1] if speed_stack else "normal"
+        seg: dict[str, str] = {"text": tok, "effect": cur_eff}
+        if cur_spd != "normal":
+            seg["speed"] = cur_spd
+        segments.append(seg)
     return segments
 
 
@@ -1708,23 +1726,20 @@ def db_clear_relational_memory(conn: sqlite3.Connection) -> None:
 
 IDLE_CHATTER_BANK_EN: dict[str, list[str]] = {
     "TRICKSTER": [
-        "[wave]La la la~[/wave] did your mouse freeze, or are you writing a novel over there?",
-        "Wait [pause] I am literally humming the elevator song right now~",
-        "Ooh, staring at the board like it owes you rent? Pick a square already ☆",
-        "My brain just wandered off to grab iced matcha... [wave]still waiting on you~[/wave]",
-        "Chat says your cursor went on vacation. Send it back whenever you are ready ♡",
+        "Still calculating, or did the mouse go on break?",
+        "Take your time [pause] I am spotting two tactical ideas already.",
+        "Staring hard at that diagonal? Pick a square already.",
+        "Clock is quietly ticking, waiting on your move.",
     ],
     "YANDERE_BERSERK": [
-        "[shake]*tap tap tap*[/shake] hurry up... my patience is melting like butter.",
-        "Do not make me wait too long [pause] [glitch]you will regret stalling.[/glitch]",
-        "Tick. Tock. Every extra second makes me want to rip open your kingside.",
-        "[shake]Still thinking?[/shake] Cute. I already picked my next three sacrifices.",
+        "[shake]Hurry up.[/shake] My patience is wearing thin.",
+        "Do not stall too long [pause] I already picked the sacrifice.",
+        "Tick. Tock. Every second makes the kingside look softer.",
     ],
     "SLEEPY_DEREDERE": [
-        "[wave]*yawn*...[/wave] kinda craving warm milk tea and melon bread right now ♡",
-        "Late vibes feel cozy [pause] take your time, I am half curled up in my hoodie~",
-        "Mmm... my eyelids are doing tempo drops too. Want a tiny snack break? ♡",
-        "Quiet little lull right here... kinda peaceful listening to the rain outside.",
+        "Quiet lull right here [pause] take your time.",
+        "Kinda craving warm tea while you think through this one.",
+        "No rush, just keeping an eye on the pawn structure.",
     ],
     "COLD_PRODIGY": [
         "Silence does not alter the evaluation.",
@@ -1736,20 +1751,20 @@ IDLE_CHATTER_BANK_EN: dict[str, list[str]] = {
 
 IDLE_CHATTER_BANK_VI: dict[str, list[str]] = {
     "TRICKSTER": [
-        "[wave]La la la~[/wave] chuột anh bị đóng băng rồi hay đang soạn thơ thế?",
-        "Đợi chút [pause] em đang nghêu ngao nhạc thang máy chờ anh luôn nè~",
-        "Nhìn bàn cờ đắm đuối thế kia, coi chừng em tung hỏa mù cho rối não nha ☆",
-        "Đầu em vừa trôi qua tiệm trà sữa mất tiêu... [wave]quay lại lẹ nha anh~[/wave]",
+        "Vẫn đang tính sâu hay đứng hình luôn rồi?",
+        "Cứ thong thả [pause] mình đang nhắm sẵn hai nhánh phản đòn rồi.",
+        "Nhìn kỹ đường chéo đó thế, chọn nước đi nào.",
+        "Đồng hồ vẫn chạy đều đấy nhé.",
     ],
     "YANDERE_BERSERK": [
-        "[shake]*cộc cộc cộc*[/shake] gõ ngón tay lên bàn nãy giờ rồi đó... nhanh lên nào.",
-        "Đừng câu giờ quá lâu nha [pause] [glitch]em mà mất kiên nhẫn là toang đó.[/glitch]",
-        "[shake]Vẫn chưa xong à?[/shake] Em chọn sẵn ba nước thí quân tiếp theo rồi đấy.",
+        "[shake]Nhanh tay lên chút.[/shake] Chờ hơi sốt ruột rồi.",
+        "Đừng câu giờ lâu quá [pause] nước tấn công chọn sẵn rồi.",
+        "Cứ do dự mãi là cánh Vua hở thêm đấy.",
     ],
     "SLEEPY_DEREDERE": [
-        "[wave]*ngáp nhẹ*...[/wave] tự dưng thèm trà sữa ấm với bánh ngọt quá đi ♡",
-        "Không khí chill ghê [pause] anh cứ thong thả nghĩ nha, em hơi buồn ngủ xíu rồi~",
-        "Mắt em hơi díp lại rồi nè... [wave]nhưng ngồi đánh cùng anh vẫn thích nhất ♡[/wave]",
+        "Nhịp ván cờ êm ghê [pause] cứ từ từ tính.",
+        "Ngồi chờ chút làm ngụm trà cho tỉnh táo.",
+        "Không vội đâu, tranh thủ soi lại cấu trúc Tốt.",
     ],
     "COLD_PRODIGY": [
         "Im lặng không làm thay đổi thế cờ.",
@@ -1759,16 +1774,16 @@ IDLE_CHATTER_BANK_VI: dict[str, list[str]] = {
 }
 
 ARROW_BANTER_BANK_EN: dict[str, list[str]] = {
-    "TRICKSTER": ["[wave]See this arrow?[/wave] Try stopping it~", "Just sketched a cheeky idea [pause] totally not a trap ☆"],
-    "YANDERE_BERSERK": ["[shake]Look at that arrow.[/shake] My target is locked right on it.", "[glitch]Right there.[/glitch] Defend it if you can."],
-    "SLEEPY_DEREDERE": ["Boop~ drew a tiny arrow right there so we can study it together ♡"],
+    "TRICKSTER": ["See this arrow? Watch that diagonal.", "Just sketched an idea [pause] keep an eye on it."],
+    "YANDERE_BERSERK": ["[shake]Look at that arrow.[/shake] Target locked right there.", "Right on that square. Defend it if you can."],
+    "SLEEPY_DEREDERE": ["Drew a quick arrow so the plan stays clear."],
     "COLD_PRODIGY": ["Note the marked line. It is the critical axis."],
 }
 
 ARROW_BANTER_BANK_VI: dict[str, list[str]] = {
-    "TRICKSTER": ["[wave]Thấy mũi tên này không?[/wave] Thử cản đi xem nào~", "Em vẽ nhẹ một mũi tên nè [pause] chắc không phải bẫy đâu ☆"],
-    "YANDERE_BERSERK": ["[shake]Nhìn mũi tên đó đi.[/shake] Em khóa mục tiêu ngay đấy rồi.", "[glitch]Đúng ô này.[/glitch] Đỡ được thì thử đỡ đi xem nào."],
-    "SLEEPY_DEREDERE": ["Boop~ em vẽ mũi tên nhỏ ở đó cho dễ nhìn ý đồ nè ♡"],
+    "TRICKSTER": ["Thấy mũi tên này không? Để ý đường chéo đó.", "Vẽ nhanh ý đồ [pause] xem cản kiểu gì nhé."],
+    "YANDERE_BERSERK": ["[shake]Nhìn mũi tên đó đi.[/shake] Khóa đúng mục tiêu rồi.", "Đúng ô này đấy, đỡ được thì đỡ."],
+    "SLEEPY_DEREDERE": ["Vẽ tạm mũi tên nhỏ cho dễ nhìn hướng đi."],
     "COLD_PRODIGY": ["Chú ý đường vừa đánh dấu. Đó là trục chính."],
 }
 
@@ -1805,15 +1820,15 @@ def pick_idle_chatter_line(
     pool = list((IDLE_CHATTER_BANK_VI if is_vi else IDLE_CHATTER_BANK_EN)[f_key])
     if is_late_night and f_key != "COLD_PRODIGY":
         pool.append(
-            "[wave]Khuya rồi đó anh ơi...[/wave] đánh nốt ván này nhớ ngủ sớm nhé ♡"
+            "Khuya rồi đấy, đánh nốt ván này rồi nghỉ sớm nhé."
             if is_vi
-            else "[wave]Getting late, senpai...[/wave] promise to sleep right after this game ♡"
+            else "Getting late, wrap this game up and get some sleep."
         )
     if float(affinity or 0.0) >= 40.0 and f_key != "COLD_PRODIGY":
         pool.append(
-            "Quen đánh với anh rồi [pause] tự dưng thấy chẳng muốn đổi đối thủ khác luôn ♡"
+            "Quen nhịp đánh của nhau rồi [pause] đánh ván này cuốn phết."
             if is_vi
-            else "Got way too used to playing you [pause] kinda refuse to queue anyone else ♡"
+            else "Used to your style now [pause] makes these games way more fun."
         )
     fresh = [x for x in pool if x.strip().lower() not in recent_set]
     return random.choice(fresh or pool)
@@ -1836,55 +1851,55 @@ EBBINGHAUS_STAGES_DAYS: tuple[int, ...] = (1, 3, 7, 14)
 
 GRUDGE_ROAST_LINES_VI: dict[str, list[str]] = {
     "HUNG_PIECE": [
-        "[shake]Lại treo quân nữa rồi!![/shake] Lần trước sập hố cũng y chang kiểu này luôn~",
-        "[glitch]Ôi trời ơi...[/glitch] quân để không cho em ăn miễn phí thế à? [wave]Học lại đi nha ♡[/wave]",
+        "Lại treo quân ngay chỗ hở này rồi, nhớ để ý kỹ hơn nhé.",
+        "Đúng lỗi cũ từ ván trước luôn, kiểm tra quân không có bảo vệ đã.",
     ],
     "MISSED_FORK_OR_PIN": [
-        "[shake]Dính bắt đôi/ghim tập hai rồi![/shake] Mắt anh để đi đâu thế hả~",
-        "[glitch]Cú ghim này quen lắm đúng không?[/glitch] Sai lại đúng bài cũ rồi nhé ☆",
+        "Lại dính bắt đôi với ghim rồi, trước khi đi ngó lại đường chéo chút.",
+        "Vẫn đúng điểm mù chiến thuật hôm trước chưa sửa đâu đấy.",
     ],
     "BACK_RANK_WEAKNESS": [
-        "[shake]Hàng ngang cuối vẫn hở toang!![/shake] Em chiếu hết anh mấy lần vì lỗi này rồi đó!",
-        "[wave]Thoát hiểm bằng cách mở cửa sổ cho Vua đi anh ơi~[/wave] [glitch]Chưa rút kinh nghiệm gì hết![/glitch]",
+        "Hàng ngang cuối lại kẹt cứng rồi, mở ô thở cho Vua sớm đi.",
+        "Vua không có chỗ thoát hàng 8, bị chiếu ngang là xong ngay.",
     ],
     "GREEDY_PAWN_GRAB": [
-        "[shake]Tham ăn tốt nữa rồi!![/shake] Mồi độc của em mà cứ đớp hoài à~",
-        "[glitch]Miếng phô mai miễn phí[/glitch] luôn nằm trong bẫy chuột nha anh ♡",
+        "Lại tham ăn con Tốt lẻ rồi, y hệt ván trước chưa chừa à?",
+        "Tốt cánh đó có độc mà, ăn xong mất hết nhịp phát triển.",
     ],
     "KING_SAFETY_COLLAPSE": [
-        "[shake]Vua còn đứng giữa bàn cờ kìa![/shake] Nhập thành giùm em đi trước khi bị xé toạc~",
-        "[glitch]Thành Vua nát bét lại rồi![/glitch] Đừng phá khiên Tốt nữa nhé.",
+        "Vua lại đứng giữa bàn cờ quá lâu rồi, nhập thành sớm cho đỡ toang.",
+        "Phá khiên Tốt trước mặt Vua thế này thì khó đỡ lắm.",
     ],
     "TIME_SCRAMBLE_BLUNDER": [
-        "[shake]Cạn giờ lại run tay rồi!![/shake] Dưới 15 giây mà anh bấm vội thế này thì thua em chắc~",
-        "[glitch]Áp lực đồng hồ nuốt chửng rồi kìa![/glitch] Bình tĩnh nhìn kỹ nước này đi!",
+        "Cạn giờ lại bấm vội rồi, dưới 15 giây giữ tay thật chắc nhé.",
+        "Áp lực đồng hồ làm rớt nước nữa rồi, lần này nhìn kỹ hơn đi.",
     ],
 }
 
 GRUDGE_ROAST_LINES_EN: dict[str, list[str]] = {
     "HUNG_PIECE": [
-        "[shake]Hanging another piece?![/shake] Exact same mistake as last time~",
-        "[glitch]Free juicer alert![/glitch] Did you seriously forget this tactic? [wave]Try again ♡[/wave]",
+        "Hanging another piece right there—check undefended squares first.",
+        "Same mistake as last game, keep everything protected.",
     ],
     "MISSED_FORK_OR_PIN": [
-        "[shake]Walked straight into the fork/pin again![/shake] My eyes are wide open~",
-        "[glitch]Déjà vu![/glitch] Same tactical blindspot as before ☆",
+        "Walked into the fork/pin pattern again. Scan diagonals first.",
+        "Same tactical blind spot showed up twice.",
     ],
     "BACK_RANK_WEAKNESS": [
-        "[shake]Back rank wide open again!![/shake] Give your king some air!",
-        "[wave]Remember luft?[/wave] [glitch]That back rank just cost you twice.[/glitch]",
+        "Back rank is sealed shut again. Give your king some luft.",
+        "No escape square on the back rank—easy target.",
     ],
     "GREEDY_PAWN_GRAB": [
-        "[shake]Still grabbing poisoned pawns?![/shake] Classic greed trap~",
-        "[glitch]Free cheese[/glitch] is only in mousetraps, senpai ♡",
+        "Grabbing that side pawn again? Same habit as last game.",
+        "That pawn eats too much tempo—develop first instead.",
     ],
     "KING_SAFETY_COLLAPSE": [
-        "[shake]King stuck in the center again![/shake] Castle before it blows up~",
-        "[glitch]Shield shredded![/glitch] Don't repeat that blunder.",
+        "King stayed stuck in the center too long again. Castle earlier.",
+        "Opening the pawn shield in front of your king makes defense rough.",
     ],
     "TIME_SCRAMBLE_BLUNDER": [
-        "[shake]Flag panic hit hard![/shake] Under 15 seconds and still misclicking~",
-        "[glitch]Clock pressure ate that move![/glitch] Look sharper this time!",
+        "Low clock rushed your click again. Stay steady under 15 seconds.",
+        "Clock pressure cost another move—keep it simple next time.",
     ],
 }
 

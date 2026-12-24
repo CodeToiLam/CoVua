@@ -74,28 +74,28 @@ export const FACET_QUIET_STREAMER_EN: Record<ShiroFacet, string[]> = {
 export const FACET_OFFLINE_EN: Record<ShiroFacet, Record<string, string[]>> = {
   TRICKSTER: {
     gambit_offer: [
-      'Take the juicer, senpai~ totally not poisoned prep ♡',
-      'Free pawn? Go ahead, bite the hope chess bait~ ☆',
+      'Giving up a pawn for fast development—your call to grab it.',
+      'That pawn looks tempting, sure you want to spend the tempo?',
     ],
     sweet_trap: [
-      'Caught you! Everyone plays that move straight into the trap~ ☆',
-      'Boom, textbook hope chess! My eval bar is dancing~',
+      'Knew that move looked too tempting—right into the tactic.',
+      'Looks natural, right? Defending it gets messy though.',
     ],
     opportunity: [
-      'Ooh, a hanging piece! Dropping my old plan—yoink, free juicer~ ☆',
-      'Wait, did you just hang that? New plan: takes, takes, win!',
+      'Ooh, that piece is hanging now. Switching plans to grab it.',
+      'Missed a loose square there—taking the tempo cleanly.',
     ],
     disrupted: [
-      'Huh, sneaky detour! Gimme a sec to cook a fresh trap~',
-      'Okay, plot twist off my line—recalculating the mischief now~',
+      'Okay, detour off my line. Give me a second to re-check.',
+      'Unexpected sideline—adjusting the plan from scratch.',
     ],
     snap: [
-      'Right on script~ snapping my plan move in!',
-      'Exactly what I wanted. Keeping the tempo rolling~ ☆',
+      'Expected reply. Keeping the tempo moving.',
+      'Right along the planned line, moving smoothly.',
     ],
     generic: [
-      'Ooh, juicy position~ setting a sneaky trap for you ☆',
-      'Watch this tempo move, senpai~ ♡',
+      'Position looks calm, plenty of sneaky ideas underneath.',
+      'Keeping the pressure on while staying flexible.',
     ],
   },
   COLD_PRODIGY: {
@@ -104,12 +104,12 @@ export const FACET_OFFLINE_EN: Record<ShiroFacet, Record<string, string[]>> = {
       'Compensation is clear. Take it if you want to defend.',
     ],
     sweet_trap: [
-      'Natural human move, completely refuted. Checking the punishment line.',
-      'You walked straight into the tactical trap. Eval just spiked.',
+      'Natural move, completely refuted. Checking the cleanest line.',
+      'Walked right into the tactical point. Eval shifted.',
     ],
     opportunity: [
-      'Hanging material. Dropping the previous plan and taking the win.',
-      'Blunder spotted. Takes, takes, game over.',
+      'Hanging material. Dropping the previous plan and taking it.',
+      'Error spotted. Taking cleanly and consolidating.',
     ],
     disrupted: [
       'Unexpected move. Pausing to recalculate from scratch.',
@@ -126,54 +126,54 @@ export const FACET_OFFLINE_EN: Record<ShiroFacet, Record<string, string[]>> = {
   },
   YANDERE_BERSERK: {
     gambit_offer: [
-      'Sacking everything for your king~ take it, I dare you ♡',
-      'Material is boring—your king is the only juicer I want~',
+      'Opening the file toward your king—grab the pawn if you dare.',
+      'Material can wait, I want an open line at the king.',
     ],
     sweet_trap: [
-      'Yes, fall right in~ now it is takes, takes, check, goodnight ♡',
-      'You stepped into the slaughter line. No escapes left~',
+      'Straight into the counterattack—good luck holding that wing.',
+      'Greedy grab, expensive price.',
     ],
     opportunity: [
-      'You left that hanging right in front of me? Old plan gone—shredding now ♡',
-      'Oh, thank you for the gift! Full king hunt engaged~',
+      'Left a crack open, and I am pushing right through.',
+      'Thanks for opening the board—turning up the pressure.',
     ],
     disrupted: [
-      "Trying to run from my line? Fine—I will hunt your king a nastier way~",
-      "Cute detour. Doesn't save your king, just delays the checkmate ♡",
+      'Taking a detour? Fine, I will look for another break.',
+      'Dodged one line, still plenty of pressure on your king.',
     ],
     snap: [
-      'Hook, line, and sinker~ straight down the mating net!',
-      'Exactly where I wanted you. No mercy now~',
+      'Right where I planned it. Keeping the attack going.',
+      'Expected reply—pushing straight ahead.',
     ],
     generic: [
-      'No more playing nice—every piece aims at your king ♡',
-      'All-in attack mode. Try to survive the next three moves~',
+      'No queen trade yet, plenty of attack left here.',
+      'Keeping the tempo high, passive defense is tough.',
     ],
   },
   SLEEPY_DEREDERE: {
     gambit_offer: [
-      'Yawn... here, take a pawn, maybe it opens something~',
-      'Sleepy gambit time. Too tired to play boring lines~',
+      'Here, take the pawn if you want—opens the board nicely.',
+      'Keeping things lively so I do not fall asleep in theory.',
     ],
     sweet_trap: [
-      "Whoa, wait—you walked into a free trap while I'm half asleep~",
-      'Nice, even sleepy Shiro spotted that blunder...',
+      'Even half asleep I spotted that little trap.',
+      'Natural move, just landed on an awkward square.',
     ],
     opportunity: [
-      'Yawn... oh, free juicer? Dropping my plan and snatching it~',
-      "Can't sleep past a hanging piece. Thanks!",
+      'Oh, free piece? Better grab it before I blink.',
+      'Cannot sleep past a loose piece like that.',
     ],
     disrupted: [
-      'Huh? You moved somewhere weird... lemme blink and re-read...',
-      'Wait, my sleepy brain lost the script. Checking again...',
+      'Oh, interesting detour—give me a moment to re-read.',
+      'Lost my script for a second, checking again.',
     ],
     snap: [
-      'Just as expected... fast autopilot move done~',
-      'Mm, on my line. Clicking fast so I can rest~',
+      'Just as expected, easy follow-up.',
+      'Still on the planned line, moving calmly.',
     ],
     generic: [
-      'Yawn... simple move, still fine. Wake me up in the endgame~',
-      'Running on sleepy autopilot right now...',
+      'Safe move, no need to complicate things yet.',
+      'Easy pace, we have plenty of game left.',
     ],
   },
 };

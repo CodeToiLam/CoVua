@@ -902,55 +902,55 @@ export interface WeaknessPuzzleStore {
 
 export const GRUDGE_ROAST_LINES_VI: Record<WeaknessMotifTagV5, string[]> = {
   HUNG_PIECE: [
-    '[shake]Lại treo quân nữa rồi!![/shake] Lần trước sập hố cũng y chang kiểu này luôn~',
-    '[glitch]Ôi trời ơi...[/glitch] quân để không cho em ăn miễn phí thế à? [wave]Học lại đi nha ♡[/wave]',
+    'Lại treo quân ngay chỗ hở này rồi, nhớ để ý kỹ hơn nhé.',
+    'Đúng lỗi cũ từ ván trước luôn, kiểm tra quân không có bảo vệ đã.',
   ],
   MISSED_FORK_OR_PIN: [
-    '[shake]Dính bắt đôi/ghim tập hai rồi![/shake] Mắt anh để đi đâu thế hả~',
-    '[glitch]Cú ghim này quen lắm đúng không?[/glitch] Sai lại đúng bài cũ rồi nhé ☆',
+    'Lại dính bắt đôi với ghim rồi, trước khi đi ngó lại đường chéo chút.',
+    'Vẫn đúng điểm mù chiến thuật hôm trước chưa sửa đâu đấy.',
   ],
   BACK_RANK_WEAKNESS: [
-    '[shake]Hàng ngang cuối vẫn hở toang!![/shake] Em chiếu hết anh mấy lần vì lỗi này rồi đó!',
-    '[wave]Thoát hiểm bằng cách mở cửa sổ cho Vua đi anh ơi~[/wave] [glitch]Chưa rút kinh nghiệm gì hết![/glitch]',
+    'Hàng ngang cuối lại kẹt cứng rồi, mở ô thở cho Vua sớm đi.',
+    'Vua không có chỗ thoát hàng 8, bị chiếu ngang là xong ngay.',
   ],
   GREEDY_PAWN_GRAB: [
-    '[shake]Tham ăn tốt nữa rồi!![/shake] Mồi độc của em mà cứ đớp hoài à~',
-    '[glitch]Miếng phô mai miễn phí[/glitch] luôn nằm trong bẫy chuột nha anh ♡',
+    'Lại tham ăn con Tốt lẻ rồi, y hệt ván trước chưa chừa à?',
+    'Tốt cánh đó có độc mà, ăn xong mất hết nhịp phát triển.',
   ],
   KING_SAFETY_COLLAPSE: [
-    '[shake]Vua còn đứng giữa bàn cờ kìa![/shake] Nhập thành giùm em đi trước khi bị xé toạc~',
-    '[glitch]Thành Vua nát bét lại rồi![/glitch] Đừng phá khiên Tốt nữa nhé.',
+    'Vua lại đứng giữa bàn cờ quá lâu rồi, nhập thành sớm cho đỡ toang.',
+    'Phá khiên Tốt trước mặt Vua thế này thì khó đỡ lắm.',
   ],
   TIME_SCRAMBLE_BLUNDER: [
-    '[shake]Cạn giờ lại run tay rồi!![/shake] Dưới 15 giây mà anh bấm vội thế này thì thua em chắc~',
-    '[glitch]Áp lực đồng hồ nuốt chửng rồi kìa![/glitch] Bình tĩnh nhìn kỹ nước này đi!',
+    'Cạn giờ lại bấm vội rồi, dưới 15 giây giữ tay thật chắc nhé.',
+    'Áp lực đồng hồ làm rớt nước nữa rồi, lần này nhìn kỹ hơn đi.',
   ],
 };
 
 export const GRUDGE_ROAST_LINES_EN: Record<WeaknessMotifTagV5, string[]> = {
   HUNG_PIECE: [
-    '[shake]Hanging another piece?![/shake] Exact same mistake as last time~',
-    '[glitch]Free juicer alert![/glitch] Did you seriously forget this tactic? [wave]Try again ♡[/wave]',
+    'Hanging another piece right there—check undefended squares first.',
+    'Same mistake as last game, keep everything protected.',
   ],
   MISSED_FORK_OR_PIN: [
-    '[shake]Walked straight into the fork/pin again![/shake] My eyes are wide open~',
-    '[glitch]Déjà vu![/glitch] Same tactical blindspot as before ☆',
+    'Walked into the fork/pin pattern again. Scan diagonals first.',
+    'Same tactical blind spot showed up twice.',
   ],
   BACK_RANK_WEAKNESS: [
-    '[shake]Back rank wide open again!![/shake] Give your king some air!',
-    '[wave]Remember luft?[/wave] [glitch]That back rank just cost you twice.[/glitch]',
+    'Back rank is sealed shut again. Give your king some luft.',
+    'No escape square on the back rank—easy target.',
   ],
   GREEDY_PAWN_GRAB: [
-    '[shake]Still grabbing poisoned pawns?![/shake] Classic greed trap~',
-    '[glitch]Free cheese[/glitch] is only in mousetraps, senpai ♡',
+    'Grabbing that side pawn again? Same habit as last game.',
+    'That pawn eats too much tempo—develop first instead.',
   ],
   KING_SAFETY_COLLAPSE: [
-    '[shake]King stuck in the center again![/shake] Castle before it blows up~',
-    '[glitch]Shield shredded![/glitch] Don\'t repeat that blunder.',
+    'King stayed stuck in the center too long again. Castle earlier.',
+    'Opening the pawn shield in front of your king makes defense rough.',
   ],
   TIME_SCRAMBLE_BLUNDER: [
-    '[shake]Flag panic hit hard![/shake] Under 15 seconds and still misclicking~',
-    '[glitch]Clock pressure ate that move![/glitch] Look sharper this time!',
+    'Low clock rushed your click again. Stay steady under 15 seconds.',
+    'Clock pressure cost another move—keep it simple next time.',
   ],
 };
 

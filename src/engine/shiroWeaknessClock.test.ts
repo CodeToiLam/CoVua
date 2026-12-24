@@ -31,17 +31,47 @@ test('HumanThinkClock v4.6 PRNG is deterministic across FEN halfmove/clock bucke
   assert.ok(Math.abs(boxMullerNormal(a[0], a[1])) < 10);
 });
 
-test('HumanThinkClock v4.6 enforces Snap-Move, Deep Tank, Time-Scramble cap, and First-Move <1800ms', () => {
+test('HumanThinkClock v4.6 enforces Snap-Move, Opening, Deep Tank, Time-Scramble cap, and First-Move <1800ms', () => {
   const fen = 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
-  const snap = computeHumanThinkClockV46({
+  const opening = computeHumanThinkClockV46({
     fen,
     ply: 5,
     remainingMs: 300000,
     inGambitBook: true,
     phase: 'opening',
   });
-  assert.equal(snap.mode, 'SNAP_MOVE');
-  assert.ok(snap.thinkTimeMs >= 250 && snap.thinkTimeMs <= 650);
+  assert.equal(opening.mode, 'LOG_NORMAL');
+  assert.ok(opening.thinkTimeMs >= 1200 && opening.thinkTimeMs <= 3200);
+
+  const forcedSnap = computeHumanThinkClockV46({
+    fen,
+    ply: 8,
+    remainingMs: 300000,
+    legalMoveCount: 1,
+    phase: 'middlegame',
+  });
+  assert.equal(forcedSnap.mode, 'SNAP_MOVE');
+  assert.ok(forcedSnap.thinkTimeMs >= 450 && forcedSnap.thinkTimeMs <= 950);
+
+  const recapSnap = computeHumanThinkClockV46({
+    fen,
+    ply: 6,
+    remainingMs: 300000,
+    isObviousRecapture: true,
+    top1Prob: 0.88,
+    phase: 'middlegame',
+  });
+  assert.equal(recapSnap.mode, 'SNAP_MOVE');
+  assert.ok(recapSnap.thinkTimeMs >= 450 && recapSnap.thinkTimeMs <= 950);
+
+  const untimed = computeHumanThinkClockV46({
+    fen,
+    ply: 18,
+    remainingMs: undefined,
+    phase: 'middlegame',
+  });
+  assert.equal(untimed.timeScramble, false);
+  assert.ok(untimed.thinkTimeMs >= 2500 && untimed.thinkTimeMs <= 6500);
 
   const tank = computeHumanThinkClockV46({
     fen,
@@ -53,7 +83,7 @@ test('HumanThinkClock v4.6 enforces Snap-Move, Deep Tank, Time-Scramble cap, and
   });
   assert.equal(tank.mode, 'CRITICAL_DEEP_TANK');
   assert.ok(tank.entropy > 0.72);
-  assert.ok(tank.thinkTimeMs > tank.baseMs);
+  assert.ok(tank.thinkTimeMs >= 7000 && tank.thinkTimeMs <= 14000);
 
   for (const rem of [14000, 9000, 3000, 1200]) {
     const scramble = computeHumanThinkClockV46({
@@ -77,7 +107,34 @@ test('HumanThinkClock v4.6 enforces Snap-Move, Deep Tank, Time-Scramble cap, and
     evalGapCp: 10,
     phase: 'middlegame',
   });
-  assert.ok(firstMove.thinkTimeMs < 1800);
+  assert.ok(firstMove.thinkTimeMs >= 900 && firstMove.thinkTimeMs <= 1700);
+});
+
+test('HumanThinkClock v4.6 50-move 3+2 distribution keeps >= 75% moves at or above 1800ms', () => {
+  const times: number[] = [];
+  let rem = 180000;
+  for (let ply = 1; ply <= 50; ply++) {
+    const phase = ply <= 14 ? 'opening' : ply <= 38 ? 'middlegame' : 'endgame';
+    const isTank = ply % 9 === 0 && phase === 'middlegame';
+    const isRecap = ply === 12 || ply === 24;
+    const res = computeHumanThinkClockV46({
+      fen: `r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - ${ply} ${Math.ceil(ply / 2)}`,
+      ply,
+      remainingMs: rem,
+      incrementMs: 2000,
+      inGambitBook: ply <= 10,
+      isObviousRecapture: isRecap,
+      top1Prob: isRecap ? 0.88 : 0.42,
+      maiaProbsTop5: isTank ? [0.24, 0.22, 0.2, 0.18, 0.16] : [0.45, 0.25, 0.15, 0.1, 0.05],
+      evalGapCp: isTank ? 18 : 65,
+      phase,
+      facet: 'TRICKSTER',
+    });
+    times.push(res.thinkTimeMs);
+    rem = Math.max(65000, rem - Math.min(res.thinkTimeMs, 3500) + 2000);
+  }
+  const ge1800 = times.filter((t) => t >= 1800).length;
+  assert.ok(ge1800 >= Math.ceil(50 * 0.75), `Expected >=38 moves >=1800ms, got ${ge1800}`);
 });
 
 test('TacticalMotifClassifier covers all 6 motifs and capture threshold', () => {
@@ -148,7 +205,8 @@ test('Weakness puzzle store enforces LRU 120, Ebbinghaus schedule, Katana roast,
   assert.equal(g4.updated?.nextDueTs, 2000 + 14 * 86400);
   const gf = gradeWeaknessPuzzle(g4.nextStore, pid, false, { nowSec: 3000, lang: 'vi' });
   assert.equal(gf.updated?.ebbinghausStage, 0);
-  assert.ok(/\[(shake|wave|glitch)\]/.test(gf.roast));
+  assert.ok(gf.roast.trim().length >= 8);
+  assert.equal(/[♡☆ㅠㅠ]/.test(gf.roast), false);
 
   const payload = buildShiroNimPayload({
     moodLabel: 'calm',

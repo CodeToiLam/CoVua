@@ -27,14 +27,21 @@ except ModuleNotFoundError:
         "_clamp",
         "EXPLOIT_BIAS_MAX_CAP",
         "WEAKNESS_MOTIFS",
+        "THINK_CLOCK_DEFAULT_REMAINING_MS", "THINK_CLOCK_DEFAULT_INCREMENT_MS",
         "THINK_CLOCK_SNAP_MIN_MS", "THINK_CLOCK_SNAP_MAX_MS",
-        "THINK_CLOCK_RECAPTURE_PROB_MIN", "THINK_CLOCK_DEEP_TANK_ENTROPY_MIN",
+        "THINK_CLOCK_RECAPTURE_PROB_MIN", "THINK_CLOCK_RECAPTURE_PLY_MIN",
+        "THINK_CLOCK_FIRST_MOVE_MIN_MS", "THINK_CLOCK_FIRST_MOVE_MAX_MS",
+        "THINK_CLOCK_OPENING_MIN_MS", "THINK_CLOCK_OPENING_MAX_MS",
+        "THINK_CLOCK_OPENING_PLY_MAX", "THINK_CLOCK_NORMAL_MIN_MS",
+        "THINK_CLOCK_NORMAL_MAX_MS", "THINK_CLOCK_DEEP_TANK_MIN_MS",
+        "THINK_CLOCK_DEEP_TANK_MAX_MS", "THINK_CLOCK_NORMAL_CLOCK_MIN_MS",
+        "THINK_CLOCK_DEEP_TANK_ENTROPY_MIN",
         "THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP", "THINK_CLOCK_DEEP_TANK_MULT_MIN",
         "THINK_CLOCK_DEEP_TANK_MULT_MAX", "THINK_CLOCK_BASE_MIN_MS",
         "THINK_CLOCK_BASE_MAX_MS", "THINK_CLOCK_BASE_DIVISOR",
         "THINK_CLOCK_INC_WEIGHT", "THINK_CLOCK_TIME_SCRAMBLE_MS",
         "THINK_CLOCK_TIME_SCRAMBLE_CAP_MS", "THINK_CLOCK_TIME_SCRAMBLE_FRAC",
-        "THINK_CLOCK_FIRST_MOVE_MAX_MS", "THINK_CLOCK_SAFETY_RESERVE_MS",
+        "THINK_CLOCK_SAFETY_RESERVE_MS",
         "THINK_CLOCK_IDLE_CHATTER_MIN_MS", "THINK_CLOCK_DAYDREAM_PROB",
         "THINK_CLOCK_DAYDREAM_MIN_MS", "THINK_CLOCK_DAYDREAM_MAX_MS",
         "THINK_CLOCK_YANDERE_MULT", "THINK_CLOCK_TRICKSTER_TRAP_MULT",
@@ -81,16 +88,16 @@ class TestV46HumanThinkClock(unittest.TestCase):
 
     def test_snap_move_and_deep_tank(self):
         fen = "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"
-        snap = hl.compute_human_think_clock_v46(
+        opening = hl.compute_human_think_clock_v46(
             fen=fen,
             ply=5,
             remaining_ms=300000,
             in_gambit_book=True,
             phase="opening",
         )
-        self.assertEqual(snap["mode"], "SNAP_MOVE")
-        self.assertGreaterEqual(snap["think_time_ms"], 250)
-        self.assertLessEqual(snap["think_time_ms"], 650)
+        self.assertEqual(opening["mode"], "LOG_NORMAL")
+        self.assertGreaterEqual(opening["think_time_ms"], 1200)
+        self.assertLessEqual(opening["think_time_ms"], 3200)
 
         recap = hl.compute_human_think_clock_v46(
             fen=fen,
@@ -101,6 +108,27 @@ class TestV46HumanThinkClock(unittest.TestCase):
             phase="middlegame",
         )
         self.assertEqual(recap["mode"], "SNAP_MOVE")
+        self.assertGreaterEqual(recap["think_time_ms"], 450)
+        self.assertLessEqual(recap["think_time_ms"], 950)
+
+        forced = hl.compute_human_think_clock_v46(
+            fen=fen,
+            ply=10,
+            remaining_ms=300000,
+            legal_move_count=1,
+            phase="middlegame",
+        )
+        self.assertEqual(forced["mode"], "SNAP_MOVE")
+
+        untimed = hl.compute_human_think_clock_v46(
+            fen=fen,
+            ply=18,
+            remaining_ms=None,
+            phase="middlegame",
+        )
+        self.assertFalse(untimed["time_scramble"])
+        self.assertGreaterEqual(untimed["think_time_ms"], 2500)
+        self.assertLessEqual(untimed["think_time_ms"], 6500)
 
         tank = hl.compute_human_think_clock_v46(
             fen=fen,
@@ -112,7 +140,33 @@ class TestV46HumanThinkClock(unittest.TestCase):
         )
         self.assertEqual(tank["mode"], "CRITICAL_DEEP_TANK")
         self.assertGreater(tank["entropy"], 0.72)
-        self.assertGreater(tank["think_time_ms"], tank["base_ms"])
+        self.assertGreaterEqual(tank["think_time_ms"], 7000)
+        self.assertLessEqual(tank["think_time_ms"], 14000)
+
+    def test_50_move_3plus2_distribution(self):
+        times = []
+        rem = 180000
+        for ply in range(1, 51):
+            phase = "opening" if ply <= 14 else ("middlegame" if ply <= 38 else "endgame")
+            is_tank = (ply % 9 == 0) and (phase == "middlegame")
+            is_recap = ply in (12, 24)
+            res = hl.compute_human_think_clock_v46(
+                fen=f"r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - {ply} {(ply + 1) // 2}",
+                ply=ply,
+                remaining_ms=rem,
+                increment_ms=2000,
+                in_gambit_book=(ply <= 10),
+                is_obvious_recapture=is_recap,
+                top1_prob=0.88 if is_recap else 0.42,
+                maia_probs_top5=[0.24, 0.22, 0.20, 0.18, 0.16] if is_tank else [0.45, 0.25, 0.15, 0.10, 0.05],
+                eval_gap_cp=18 if is_tank else 65,
+                phase=phase,
+                facet="TRICKSTER",
+            )
+            times.append(res["think_time_ms"])
+            rem = max(65000, rem - min(res["think_time_ms"], 3500) + 2000)
+        ge_1800 = sum(1 for t in times if t >= 1800)
+        self.assertGreaterEqual(ge_1800, 38, f"Expected >=38/50 moves >=1800ms, got {ge_1800}")
 
     def test_time_scramble_and_lichess_guards(self):
         fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
@@ -138,7 +192,8 @@ class TestV46HumanThinkClock(unittest.TestCase):
             eval_gap_cp=10,
             phase="middlegame",
         )
-        self.assertLess(first["think_time_ms"], 1800)
+        self.assertGreaterEqual(first["think_time_ms"], 900)
+        self.assertLessEqual(first["think_time_ms"], 1700)
 
     def test_soul_facet_multipliers(self):
         fen = "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7"
@@ -267,7 +322,8 @@ class TestV46WeaknessAndGrudgePuzzlesV5(unittest.TestCase):
             self.assertEqual(g4["next_due_ts"], 2000 + 14 * 86400)
             g_fail = sfp.db_grade_weakness_puzzle(conn, pid, False, now_ts=3000, lang="vi")
             self.assertEqual(g_fail["ebbinghaus_stage"], 0)
-            self.assertTrue(any(tag in g_fail["roast"] for tag in ("[shake]", "[wave]", "[glitch]")))
+            self.assertGreaterEqual(len(g_fail["roast"].strip()), 8)
+            self.assertFalse(any(ch in g_fail["roast"] for ch in ("♡", "☆", "ㅠㅠ")))
             conn.close()
 
     def test_weakness_prompt_injection_and_exploit_bias(self):

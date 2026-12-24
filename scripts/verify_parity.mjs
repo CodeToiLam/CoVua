@@ -12,6 +12,7 @@ const tsNeural = fs.readFileSync('src/engine/shiroNeuralCore.ts', 'utf8');
 const tsFacets = fs.readFileSync('src/engine/shiroFacetsPlan.ts', 'utf8');
 const tsMimicry = fs.readFileSync('src/engine/humanMimicry.ts', 'utf8');
 const tsAvatar = fs.readFileSync('src/engine/shiroAvatarDirector.ts', 'utf8');
+const tsComm = fs.readFileSync('src/engine/shiroCommentaryDirector.ts', 'utf8');
 const pyBrain = fs.readFileSync('human_logic.py', 'utf8');
 const pyNim = fs.readFileSync('shiro_nim_client.py', 'utf8');
 const pyBridge = fs.readFileSync('local_upgrade_bridge.py', 'utf8');
@@ -20,6 +21,7 @@ const pyNeural = fs.readFileSync('shiro_neural_core.py', 'utf8');
 const pyFacets = fs.readFileSync('shiro_facets_plan.py', 'utf8');
 const pyLichess = fs.readFileSync('shiro_lichess_gate.py', 'utf8');
 const pyAvatar = fs.readFileSync('shiro_avatar_director.py', 'utf8');
+const pyComm = fs.readFileSync('shiro_commentary_director.py', 'utf8');
 const buildBat = fs.readFileSync('build.bat', 'utf8');
 
 function assertMatch(label, reTs, srcTs, rePy, srcPy, transformTs = (x) => x, transformPy = (x) => x) {
@@ -224,6 +226,11 @@ assertMatch('AVATAR_BLINK_MIN_MS', /export const AVATAR_BLINK_MIN_MS = (\d+)/, t
 assertMatch('AVATAR_BLINK_MAX_MS', /export const AVATAR_BLINK_MAX_MS = (\d+)/, tsAvatar, /^AVATAR_BLINK_MAX_MS = (\d+)/m, pyAvatar, Number, Number);
 assertMatch('AVATAR_BLINK_DURATION_MS', /export const AVATAR_BLINK_DURATION_MS = (\d+)/, tsAvatar, /^AVATAR_BLINK_DURATION_MS = (\d+)/m, pyAvatar, Number, Number);
 assertMatch('AVATAR_CLIP_COUNT', /export const AVATAR_CLIP_COUNT = (\d+)/, tsAvatar, /^AVATAR_CLIP_COUNT = (\d+)/m, pyAvatar, Number, Number);
+assertMatch('DIALOGUE_SCHEMA_VERSION', /export const DIALOGUE_SCHEMA_VERSION = '([^']+)'/, tsComm, /^DIALOGUE_SCHEMA_VERSION = "([^"]+)"/m, pyComm);
+assertMatch('SILENCE_QUIET_EVAL_DELTA_CP', /export const SILENCE_QUIET_EVAL_DELTA_CP = (\d+)/, tsComm, /^SILENCE_QUIET_EVAL_DELTA_CP = (\d+)/m, pyComm, Number, Number);
+assertMatch('SILENCE_COOLDOWN_MIN_PLY', /export const SILENCE_COOLDOWN_MIN_PLY = (\d+)/, tsComm, /^SILENCE_COOLDOWN_MIN_PLY = (\d+)/m, pyComm, Number, Number);
+assertMatch('SILENCE_COOLDOWN_MAX_PLY', /export const SILENCE_COOLDOWN_MAX_PLY = (\d+)/, tsComm, /^SILENCE_COOLDOWN_MAX_PLY = (\d+)/m, pyComm, Number, Number);
+assertMatch('OVERDRIVE_MAX_PER_GAME', /export const OVERDRIVE_MAX_PER_GAME = (\d+)/, tsComm, /^OVERDRIVE_MAX_PER_GAME = (\d+)/m, pyComm, Number, Number);
 
 // 2) Verify Unified Cognitive Loop & Guardrail markers
 for (const [label, src, markers] of [
@@ -343,14 +350,21 @@ except ModuleNotFoundError:
     tree = ast.parse(src, filename="human_logic.py")
     keep_names = {
         "_clamp",
+        "THINK_CLOCK_DEFAULT_REMAINING_MS", "THINK_CLOCK_DEFAULT_INCREMENT_MS",
         "THINK_CLOCK_SNAP_MIN_MS", "THINK_CLOCK_SNAP_MAX_MS",
-        "THINK_CLOCK_RECAPTURE_PROB_MIN", "THINK_CLOCK_DEEP_TANK_ENTROPY_MIN",
+        "THINK_CLOCK_RECAPTURE_PROB_MIN", "THINK_CLOCK_RECAPTURE_PLY_MIN",
+        "THINK_CLOCK_FIRST_MOVE_MIN_MS", "THINK_CLOCK_FIRST_MOVE_MAX_MS",
+        "THINK_CLOCK_OPENING_MIN_MS", "THINK_CLOCK_OPENING_MAX_MS",
+        "THINK_CLOCK_OPENING_PLY_MAX", "THINK_CLOCK_NORMAL_MIN_MS",
+        "THINK_CLOCK_NORMAL_MAX_MS", "THINK_CLOCK_DEEP_TANK_MIN_MS",
+        "THINK_CLOCK_DEEP_TANK_MAX_MS", "THINK_CLOCK_NORMAL_CLOCK_MIN_MS",
+        "THINK_CLOCK_DEEP_TANK_ENTROPY_MIN",
         "THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP", "THINK_CLOCK_DEEP_TANK_MULT_MIN",
         "THINK_CLOCK_DEEP_TANK_MULT_MAX", "THINK_CLOCK_BASE_MIN_MS",
         "THINK_CLOCK_BASE_MAX_MS", "THINK_CLOCK_BASE_DIVISOR",
         "THINK_CLOCK_INC_WEIGHT", "THINK_CLOCK_TIME_SCRAMBLE_MS",
         "THINK_CLOCK_TIME_SCRAMBLE_CAP_MS", "THINK_CLOCK_TIME_SCRAMBLE_FRAC",
-        "THINK_CLOCK_FIRST_MOVE_MAX_MS", "THINK_CLOCK_SAFETY_RESERVE_MS",
+        "THINK_CLOCK_SAFETY_RESERVE_MS",
         "THINK_CLOCK_IDLE_CHATTER_MIN_MS", "THINK_CLOCK_DAYDREAM_PROB",
         "THINK_CLOCK_DAYDREAM_MIN_MS", "THINK_CLOCK_DAYDREAM_MAX_MS",
         "THINK_CLOCK_YANDERE_MULT", "THINK_CLOCK_TRICKSTER_TRAP_MULT",
@@ -490,6 +504,88 @@ for (let i = 0; i < pyAv.snaps.length; i++) {
 }
 if (maxAvErr > 0) throw new Error(`[PARITY] Blink interval mismatch maxErr=${maxAvErr}`);
 console.log(`  OK  Python <-> TS ShiroAvatarDirector parity (14 clips, maxErr=${maxAvErr.toExponential(2)})`);
+
+// 2.9) Live Python <-> TypeScript ShiroCommentaryDirector v4.7 parity
+console.log('Checking live Python <-> TypeScript ShiroCommentaryDirector v4.7 parity...');
+const pyCommOut = execFileSync(
+  process.platform === 'win32' ? 'python' : 'python3',
+  [
+    '-c',
+    `import json, shiro_commentary_director as cd
+d = cd.ShiroCommentaryDirector()
+rng = lambda: 0.25
+seq = [
+    {"ply": 2, "eval_delta_cp": 10, "facet": "TRICKSTER", "lang": "vi"},
+    {"ply": 3, "eval_delta_cp": 15, "facet": "TRICKSTER", "lang": "vi"},
+    {"ply": 4, "eval_delta_cp": 20, "facet": "TRICKSTER", "lang": "vi"},
+    {"ply": 5, "eval_drop_cp": 180, "facet": "COLD_PRODIGY", "lang": "vi"},
+    {"ply": 6, "is_sacrifice": True, "facet": "YANDERE_BERSERK", "lang": "vi"},
+    {"ply": 7, "is_forced_mate": True, "facet": "TRICKSTER", "lang": "en"},
+    {"ply": 8, "is_hung_queen": True, "facet": "TRICKSTER", "lang": "vi"},
+]
+out = []
+for s in seq:
+    res = d.decide(**s, rng_fn=rng)
+    out.append({
+        "shouldSpeak": res.should_speak,
+        "tier": res.tier,
+        "situation": res.situation,
+        "facet": res.facet,
+        "text": res.text,
+        "reason": res.reason,
+        "avatarReaction": res.avatar_reaction,
+        "cooldownRemaining": res.cooldown_remaining,
+        "overdriveCount": res.overdrive_count,
+    })
+print(json.dumps({"totalLines": len(cd.list_all_bank_lines_v47()), "seq": out}, ensure_ascii=False))`,
+  ],
+  { encoding: 'utf8' }
+);
+const _commTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-comm-'));
+let tsCommOut = '';
+try {
+  const commUrl = pathToFileURL(path.resolve('src/engine/shiroCommentaryDirector.ts')).href;
+  const commScript = `
+    import { ShiroCommentaryDirector, listAllBankLinesV47 } from ${JSON.stringify(commUrl)};
+    const d = new ShiroCommentaryDirector();
+    const rng = () => 0.25;
+    const seq = [
+      { ply: 2, evalDeltaCp: 10, facet: 'TRICKSTER', lang: 'vi' },
+      { ply: 3, evalDeltaCp: 15, facet: 'TRICKSTER', lang: 'vi' },
+      { ply: 4, evalDeltaCp: 20, facet: 'TRICKSTER', lang: 'vi' },
+      { ply: 5, evalDropCp: 180, facet: 'COLD_PRODIGY', lang: 'vi' },
+      { ply: 6, isSacrifice: true, facet: 'YANDERE_BERSERK', lang: 'vi' },
+      { ply: 7, isForcedMate: true, facet: 'TRICKSTER', lang: 'en' },
+      { ply: 8, isHungQueen: true, facet: 'TRICKSTER', lang: 'vi' },
+    ];
+    const out = seq.map((s) => d.decide({ ...s, rng }));
+    console.log(JSON.stringify({ totalLines: listAllBankLinesV47().length, seq: out }));
+  `;
+  const commPath = path.join(_commTmpDir, '_comm.mjs');
+  fs.writeFileSync(commPath, commScript, 'utf8');
+  const tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsCommOut = fs.existsSync(tsxCli)
+    ? execFileSync(process.execPath, [tsxCli, commPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', commPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_commTmpDir, { recursive: true, force: true });
+}
+const pyCommJson = JSON.parse(pyCommOut);
+const tsCommJson = JSON.parse(tsCommOut);
+if (pyCommJson.totalLines !== tsCommJson.totalLines) {
+  throw new Error(`[PARITY] Commentary bank line count mismatch: PY=${pyCommJson.totalLines} TS=${tsCommJson.totalLines}`);
+}
+let maxCommErr = 0;
+for (let i = 0; i < pyCommJson.seq.length; i++) {
+  const a = pyCommJson.seq[i];
+  const b = tsCommJson.seq[i];
+  maxCommErr = Math.max(maxCommErr, Math.abs(a.cooldownRemaining - b.cooldownRemaining), Math.abs(a.overdriveCount - b.overdriveCount));
+  if (a.shouldSpeak !== b.shouldSpeak || a.tier !== b.tier || a.situation !== b.situation || a.facet !== b.facet || a.text !== b.text || a.reason !== b.reason || a.avatarReaction !== b.avatarReaction) {
+    throw new Error(`[PARITY] ShiroCommentaryDirector step ${i} mismatch:\nPY=${JSON.stringify(a)}\nTS=${JSON.stringify(b)}`);
+  }
+}
+if (maxCommErr > 0) throw new Error(`[PARITY] Commentary cooldown/count error maxErr=${maxCommErr}`);
+console.log(`  OK  Python <-> TS ShiroCommentaryDirector v4.7 parity (${pyCommJson.totalLines} lines, maxErr=${maxCommErr.toExponential(2)})`);
 
 // 3) Verify every generated .py file from pythonSuiteGenerator.ts passes ast.parse
 console.log('Checking generated Python suite AST validity...');

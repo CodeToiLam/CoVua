@@ -12,6 +12,7 @@ import type { ShiroCoachReaction } from '../../engine/shiroCoachReactor';
 import type { ShiroFacet } from '../../engine/shiroFacetsPlan';
 import type { PlayerReactionAction } from '../../engine/brainSoulArm';
 import { normalizeShiroChatLang } from '../../engine/shiroTalkEngine';
+import { DesktopOverlayLivePreview } from './DesktopOverlayLivePreview';
 import {
   BarChart3,
   Bot,
@@ -169,6 +170,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   onSendShiroChat,
   onPlayerReaction,
 }) => {
+  const [previewMode, setPreviewMode] = useState<'preview1to1' | 'classicRoi'>('preview1to1');
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
   const [drawerTab, setDrawerTab] = useState<'shiro' | 'live' | 'pgn'>('live');
   const [shiroInput, setShiroInput] = useState<string>('');
@@ -338,9 +340,56 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
 
   return (
     <main
-      className="flex-1 w-full max-w-[1320px] mx-auto px-3 sm:px-5 py-3 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-5"
+      className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-6 py-5 flex flex-col gap-4"
       data-testid="glass-overlay-workspace"
     >
+      {/* Clean mode switcher */}
+      <div className="w-full max-w-[1280px] mx-auto flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[15px] font-semibold text-[#fafafa]">Shiro Overlay</h1>
+          <p className="text-[12px] text-[#a1a1aa]">
+            Shared spec synchronized 1:1 with PyQt6 desktop window
+          </p>
+        </div>
+        <div className="inline-flex rounded-lg bg-[#121215] border border-[#27272a] p-0.5 shrink-0">
+          <button
+            type="button"
+            data-testid="overlay-mode-1to1"
+            onClick={() => setPreviewMode('preview1to1')}
+            className={`px-3 h-7 rounded-md text-[12px] font-medium cursor-pointer transition-colors ${
+              previewMode === 'preview1to1'
+                ? 'bg-[#18181b] text-[#fafafa]'
+                : 'text-[#a1a1aa] hover:text-[#fafafa]'
+            }`}
+          >
+            1:1 Preview
+          </button>
+          <button
+            type="button"
+            data-testid="overlay-mode-roi"
+            onClick={() => setPreviewMode('classicRoi')}
+            className={`px-3 h-7 rounded-md text-[12px] font-medium cursor-pointer transition-colors ${
+              previewMode === 'classicRoi'
+                ? 'bg-[#18181b] text-[#fafafa]'
+                : 'text-[#a1a1aa] hover:text-[#fafafa]'
+            }`}
+          >
+            Live ROI &amp; Logs
+          </button>
+        </div>
+      </div>
+
+      {previewMode === 'preview1to1' ? (
+        <DesktopOverlayLivePreview
+          chatLang={normalizedShiroLang}
+          autoChatEnabled={autoChatEnabled}
+          sfxBlip={sfxBlip}
+          onToggleSfxBlip={onToggleSfxBlip}
+          onPlayerMove={onPlayerMove}
+          orientation={orientation}
+        />
+      ) : (
+        <div className="w-full flex flex-col lg:flex-row items-center lg:items-start justify-center gap-5">
       {/* LEFT: Transparent-feel Glass Frame + Controls */}
       <section
         className={`w-full max-w-[640px] rounded-2xl bg-[#101521]/82 backdrop-blur-md border transition-colors shadow-[0_20px_56px_rgba(0,0,0,0.55)] overflow-hidden ${
@@ -758,17 +807,12 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
                       <div key={msg.id} style={getKatanaThemeVars(facet, shiroMood)} className="flex items-start gap-2 w-full min-w-0">
                         <ShiroAvatarSvg mood={shiroMood} facet={facet} size={34} />
                         <div className="relative flex-1 min-w-0">
-                          <span
-                            aria-hidden="true"
-                            style={{ backgroundColor: 'var(--katana-accent)' }}
-                            className="absolute -left-[5px] top-3 w-2.5 h-2.5 rotate-45 shadow-[0_0_8px_var(--katana-accent)] z-[0]"
-                          />
-                          <div className="katana-bubble relative z-[1] pl-3.5 pr-2.5 py-2 space-y-1">
-                            <div className="relative z-[2] flex items-center justify-between gap-2 text-[9.5px] font-mono-num">
-                              <span style={{ color: 'var(--katana-accent)' }} className="font-extrabold uppercase tracking-[0.12em] truncate">
-                                {msg.senderLabel || 'KUROGANE SHIRO'}
+                          <div className="relative z-[1] rounded-xl border border-[#272a35] bg-[#161920] px-3 py-2 space-y-1">
+                            <div className="relative z-[2] flex items-center justify-between gap-2 text-[10px] font-mono-num">
+                              <span style={{ color: 'var(--katana-accent)' }} className="font-semibold uppercase tracking-[0.08em] truncate">
+                                {msg.senderLabel || 'Shiro'}
                               </span>
-                              <span className="text-[#7D786F] shrink-0">#{msg.moveNum}</span>
+                              <span className="text-[#9ca3af] shrink-0">#{msg.moveNum}</span>
                             </div>
                             <p className="relative z-[2] text-xs leading-snug text-[#F8F5EF] font-medium">
                               <KatanaRichText text={msg.text} />
@@ -902,6 +946,8 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             </div>
           )}
         </aside>
+      )}
+        </div>
       )}
     </main>
   );

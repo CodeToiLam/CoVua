@@ -636,72 +636,72 @@ export function formatPhaseLabelVi(phase: CognitivePhase): string {
   return map[phase] || phase;
 }
 
-/** Kho thoại tiếng Việt "Cute Anime Sadist" (em - anh, 0% LLM, cooldown 15–20 ván, <20s cực ngắn). */
+/** Kho thoại tiếng Việt tự nhiên v4.7 (0% LLM, cooldown 15–20 ván, <20s cực ngắn). */
 export const VIETNAMESE_BARK_BANK: Record<BarkCategory, string[]> = {
   gambit_offer: [
-    'Em tặng anh con Tốt làm quà làm quen nè~ ăn đi đừng ngại hihi ♡',
-    'Nè anh ơi, đồ ăn miễn phí trước mặt kia kìa~ thử ăn xem nào ☆',
-    'Em nhường anh chút xíu nha... đổi lại cho em mượn Vua anh nhé hihi~',
+    'Thả trước một con Tốt mở đường, thích thì cứ lấy.',
+    'Tốt tự do ngay trước mặt đấy, xem có dám ăn không.',
+    'Nhường chút chất lấy nhịp phát triển, đổi thế luôn.',
   ],
   gambit_pivot: [
-    'Hứ, bài kia anh thuộc rồi chứ gì, nay em đổi vị xíu thôi~',
-    'Biết anh soi bài em rồi nha~ nay em rẽ nhánh nhẹ một xíu cho anh bất ngờ ♡',
-    'Ư~ thua bài kia hoài quê quá đi, nay em đổi vị một chút thôi nha hihi!',
+    'Bài kia quen mặt quá rồi, nay rẽ nhánh đổi nhịp chút.',
+    'Biết đối thủ thuộc bài rồi nên đổi biến nhẹ thôi.',
+    'Thôi bỏ biến cũ, ván này thử nhánh lạ xem sao.',
   ],
   late_night: [
-    '1–3h sáng rồi anh chưa chịu ngủ hả~ coi chừng ngủ gật treo Hậu đó nha ♡',
-    'Khuya thế này mà anh còn nhớ tới em à? Hihi thương quá nên em săn Vua nhẹ tay xíu~ ☆',
+    '1–3h sáng rồi chưa ngủ à, coi chừng treo quân vì buồn ngủ đấy.',
+    'Đánh khuya giữ tập trung nhé, dễ lỡ tay lắm đấy.',
   ],
   long_break: [
-    'Ư~ anh bỏ rơi em lâu thế nay mới chịu vào à? Em dỗi lắm đó ㅠㅠ',
-    'Lâu rồi không gặp anh ơi~ em tặng anh cái bẫy siêu cay bù lại nha ♡',
+    'Lâu rồi mới thấy quay lại bàn cờ đấy.',
+    'Nghỉ hơi lâu rồi, vô lại khởi động nhẹ một ván nhé.',
   ],
   personal_habit: [
-    'Em biết tỏng thói quen khai cuộc của anh rồi nha~ đổi bài đi không em bắt bài đó hihi ♡',
-    'Đúng kiểu quen tay của anh luôn~ em ghi hết vào sổ tay nhỏ rồi đó ☆',
+    'Bắt bài thói quen khai cuộc này rồi, chuẩn bị nhánh phản công.',
+    'Đúng kiểu đánh quen tay của bạn luôn, lần này xử gọn hơn.',
   ],
   predator: [
-    'Hihi~ thế này thì thành Vua của anh sắp bị em lột sạch rồi đó nha ♡',
-    'Anh ơi, chạy đi đâu cho thoát đây~ lưới chiếu của em xinh chưa nè? ☆',
+    'Hàng phòng thủ Vua mỏng rồi, giờ là lúc mở cột thôi.',
+    'Áp lực dồn cả về cánh Vua rồi, khó đỡ đấy.',
   ],
   queen_trade_hate: [
-    'Ư~ anh gạ đổi Hậu làm gì chứ! Nhạt nhẽo muốn khóc luôn á, em không thèm đổi đâu ㅠㅠ',
-    'Phồng má rồi đó nha! Anh sợ em quá nên cứ đòi đổi Hậu cầu an hả? Không cho đâu hihi~',
+    'Đổi Hậu sớm thế nhạt ván cờ lắm, giữ lại đánh tiếp đi.',
+    'Chưa muốn đổi Hậu đâu, trung cuộc còn nhiều ý đồ hay.',
   ],
   blunder_self: [
-    'Huhu trượt tay xíu thôi mà... anh đừng có cười em nha ㅠㅠ',
-    'Ơ kìa... con chuột hư tự dưng nhảy bậy á! Anh bắt nạt con gái là xấu lắm nha 🥺',
+    'Trượt tay mất rồi, pha này tính sót thật.',
+    'Nước vừa rồi hơi ẩu, để gom lại tinh thần gỡ từng bước.',
   ],
   trap_memory: [
-    'Hứ~ em ghi cái bẫy này vào sổ thù vặt rồi nha! Anh tưởng lừa được em nữa hả ♡',
-    'Chu môi rồi đó nha! Ván trước em ngã ở đây rồi, lần này anh tự chịu đi ☆',
+    'Nhớ rõ cái bẫy này từ ván trước rồi, không dính nữa đâu.',
+    'Từng ngã ở đúng thế này một lần, nay né gọn.',
   ],
   yandere_tilt: [
-    'Hihi... anh làm em giận rồi đó♡ em thí hết bàn cờ này để săn Vua anh cho bằng được nha~',
-    'Ngoan nào anh ơi, đứng yên để em chiếu hết nhé~ em không muốn thấy Vua anh chạy nữa đâu ♡',
+    'Hết đùa rồi nhé, ván này đẩy nhịp ép Vua tới cùng luôn.',
+    'Thế cờ căng quá rồi, không giữ miếng nữa đâu.',
   ],
-  time_trouble: ['Á gấp!', 'Nhanh~', 'Huhu!', 'Úi ♡'],
+  time_trouble: ['Gấp quá!', 'Nhanh!', 'Cạn giờ!', 'Chạy đồng hồ!'],
   pat: [
-    'Hihi~ được anh xoa đầu sướng quá đi mất ♡ em tự tin bắn cờ luôn đây nè ☆',
-    'Ư~ khen nữa đi anh ơi, em vui quá nên đánh nhanh khỏi thèm nghĩ sâu luôn hihi~',
-    'Thích ghê á~ anh dễ thương nhất! Em hứa không săn Vua anh ác quá... chắc thế hihi ♡',
+    'Cảm ơn nha, giữ nhịp này đánh tiếp thôi.',
+    'Được khen thế lại có động lực tính sâu hơn đấy.',
+    'Ổn áp phết, ván này cứ thoải mái triển khai.',
   ],
   tease: [
-    'Hứ~ anh dám chọc quê em hả?! Được rồi, em hết nương tay rồi đó nha ♡',
-    'Ư... anh xấu tính quá đi! Chuẩn bị đỡ đòn Gambit khô máu của em nhé hihi~',
-    'Cười em hả anh? Em ghi thêm một gạch vào sổ thù vặt rồi nha ☆',
+    'Khích thế thì giờ đánh gắt thật nhé.',
+    'Đùa hơi sâu rồi đấy, xem tiếp nước sau xử thế nào.',
+    'Ghi nhận câu đó nhé, chút nữa kiểm chứng trên bàn cờ.',
   ],
   hurry: [
-    'Ư~ giục em hoài à, đi liền đây nè hihi~',
-    'Ok thích nhanh thì em chiều anh ngay luôn đây ☆',
+    'Biết rồi, đi liền đây.',
+    'Ok thích nhanh thì đẩy nhịp lên ngay.',
   ],
   draw_accept: [
-    'Ư... hôm nay em hơi mệt rồi đó ㅠㅠ thôi nể anh nên em gật đầu tha cho ván này nha ♡',
-    'Buồn ngủ xíu rồi... bắt tay hòa nghỉ tí đi anh, ván sau em đòi lại cả vốn lẫn lời đó~',
+    'Hôm nay hơi mỏi đầu rồi, hòa nghỉ ván này được đấy.',
+    'Thế cờ cân bằng mà sức hơi chùng, nhận hòa giữ thể lực.',
   ],
   draw_decline: [
-    'Hòa á? Không đời nào đâu anh ơi~ em đang vui mà, chơi tới chiếu hết luôn đi hihi ♡',
-    'Phồng má từ chối luôn! Đang máu săn Vua ai cho anh bỏ chạy thế ☆',
+    'Hòa sớm thế, thế cờ vẫn còn nhiều cái để đánh mà.',
+    'Từ chối nhé, ván này còn chưa ngã ngũ đâu.',
   ],
 };
 

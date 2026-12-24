@@ -419,7 +419,7 @@ export const HumiliationPanel: React.FC<HumiliationPanelProps> = ({
                       ? 'rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border bg-[#2A1727] border-[#F472B6]/45 text-[#FCE7F3] max-w-[88%]'
                       : msg.sender === 'system'
                         ? 'rounded-xl px-3.5 py-2.5 leading-relaxed border bg-[#0F1219] border-[#EDEAE4]/8 text-[#C4BFB5] text-xs'
-                        : 'katana-bubble pl-4 pr-3.5 py-2.5 text-sm leading-relaxed text-[#F8F5EF]'
+                        : 'rounded-xl px-3.5 py-2.5 text-sm leading-relaxed border border-[#272a35] bg-[#161920] text-[#f4f4f5]'
                   }
                 >
                   <div className={msg.sender === 'bot' ? 'relative z-[2]' : undefined}>

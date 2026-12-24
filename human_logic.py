@@ -4222,21 +4222,33 @@ class SoulEngine:
 # v4.6: HUMAN THINK CLOCK (Log-Normal + Deterministic PRNG, 100% PY <-> TS Parity)
 # ==============================================================================
 
-THINK_CLOCK_SNAP_MIN_MS = 250
-THINK_CLOCK_SNAP_MAX_MS = 650
-THINK_CLOCK_RECAPTURE_PROB_MIN = 0.75
+THINK_CLOCK_DEFAULT_REMAINING_MS = 180000
+THINK_CLOCK_DEFAULT_INCREMENT_MS = 2000
+THINK_CLOCK_SNAP_MIN_MS = 450
+THINK_CLOCK_SNAP_MAX_MS = 950
+THINK_CLOCK_RECAPTURE_PROB_MIN = 0.82
+THINK_CLOCK_RECAPTURE_PLY_MIN = 4
+THINK_CLOCK_FIRST_MOVE_MIN_MS = 900
+THINK_CLOCK_FIRST_MOVE_MAX_MS = 1700
+THINK_CLOCK_OPENING_MIN_MS = 1200
+THINK_CLOCK_OPENING_MAX_MS = 3200
+THINK_CLOCK_OPENING_PLY_MAX = 16
+THINK_CLOCK_NORMAL_MIN_MS = 2500
+THINK_CLOCK_NORMAL_MAX_MS = 6500
+THINK_CLOCK_DEEP_TANK_MIN_MS = 7000
+THINK_CLOCK_DEEP_TANK_MAX_MS = 14000
+THINK_CLOCK_NORMAL_CLOCK_MIN_MS = 60000
 THINK_CLOCK_DEEP_TANK_ENTROPY_MIN = 0.72
 THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP = 35
 THINK_CLOCK_DEEP_TANK_MULT_MIN = 2.2
 THINK_CLOCK_DEEP_TANK_MULT_MAX = 3.5
 THINK_CLOCK_BASE_MIN_MS = 300
 THINK_CLOCK_BASE_MAX_MS = 14000
-THINK_CLOCK_BASE_DIVISOR = 32.0
+THINK_CLOCK_BASE_DIVISOR = 60.0
 THINK_CLOCK_INC_WEIGHT = 0.7
 THINK_CLOCK_TIME_SCRAMBLE_MS = 15000
 THINK_CLOCK_TIME_SCRAMBLE_CAP_MS = 900
 THINK_CLOCK_TIME_SCRAMBLE_FRAC = 0.08
-THINK_CLOCK_FIRST_MOVE_MAX_MS = 1799
 THINK_CLOCK_SAFETY_RESERVE_MS = 1500
 THINK_CLOCK_IDLE_CHATTER_MIN_MS = 45000
 THINK_CLOCK_DAYDREAM_PROB = 0.15
@@ -4349,8 +4361,9 @@ def compute_human_think_clock_v46(
     *,
     fen: str,
     ply: int,
-    remaining_ms: float,
-    increment_ms: float = 0.0,
+    remaining_ms: float | None = None,
+    increment_ms: float | None = 0.0,
+    untimed: bool = False,
     legal_move_count: int = 20,
     in_gambit_book: bool = False,
     is_obvious_recapture: bool = False,
@@ -4366,8 +4379,12 @@ def compute_human_think_clock_v46(
     is_quiet_position: bool = False,
 ) -> dict:
     """HumanThinkClock v4.6 — 4-tier Log-Normal + Deterministic PRNG, 100% parity with TS."""
-    rem_ms = max(0.0, float(remaining_ms or 0.0))
-    inc_ms = max(0.0, float(increment_ms or 0.0))
+    is_untimed = bool(untimed) or remaining_ms is None or not math.isfinite(float(remaining_ms))
+    rem_ms = float(THINK_CLOCK_DEFAULT_REMAINING_MS) if is_untimed else max(0.0, float(remaining_ms))
+    if is_untimed or increment_ms is None or not math.isfinite(float(increment_ms)):
+        inc_ms = float(THINK_CLOCK_DEFAULT_INCREMENT_MS) if is_untimed else 0.0
+    else:
+        inc_ms = max(0.0, float(increment_ms))
     ply_i = max(0, int(ply or 0))
     legal_cnt = max(1, int(legal_move_count if legal_move_count is not None else 20))
     top1_p = float(top1_prob or 0.0)
@@ -4410,12 +4427,24 @@ def compute_human_think_clock_v46(
         gap_cp = abs(sorted_ev[0] - sorted_ev[1])
 
     is_snap = bool(
-        in_gambit_book
-        or legal_cnt == 1
-        or (is_obvious_recapture and top1_p > THINK_CLOCK_RECAPTURE_PROB_MIN)
+        legal_cnt == 1
+        or (
+            is_obvious_recapture
+            and ply_i >= THINK_CLOCK_RECAPTURE_PLY_MIN
+            and top1_p >= THINK_CLOCK_RECAPTURE_PROB_MIN
+        )
+    )
+    is_first_move = (not is_snap) and (ply_i <= 1)
+    is_opening_book_move = (
+        (not is_snap)
+        and (not is_first_move)
+        and (ply_i <= THINK_CLOCK_OPENING_PLY_MAX)
+        and (bool(in_gambit_book) or phase_s == "opening")
     )
     is_deep_tank = (
         (not is_snap)
+        and (not is_first_move)
+        and (not is_opening_book_move)
         and phase_s == "middlegame"
         and entropy > THINK_CLOCK_DEEP_TANK_ENTROPY_MIN
         and gap_cp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP
@@ -4426,6 +4455,16 @@ def compute_human_think_clock_v46(
     if is_snap:
         mode = "SNAP_MOVE"
         tier_ms = THINK_CLOCK_SNAP_MIN_MS + u_snap * (THINK_CLOCK_SNAP_MAX_MS - THINK_CLOCK_SNAP_MIN_MS)
+    elif is_first_move:
+        mode = "LOG_NORMAL"
+        tier_ms = THINK_CLOCK_FIRST_MOVE_MIN_MS + u_snap * (
+            THINK_CLOCK_FIRST_MOVE_MAX_MS - THINK_CLOCK_FIRST_MOVE_MIN_MS
+        )
+    elif is_opening_book_move:
+        mode = "LOG_NORMAL"
+        tier_ms = THINK_CLOCK_OPENING_MIN_MS + u_snap * (
+            THINK_CLOCK_OPENING_MAX_MS - THINK_CLOCK_OPENING_MIN_MS
+        )
     else:
         sigma = THINK_CLOCK_COLD_PRODIGY_SIGMA if facet_u == "COLD_PRODIGY" else THINK_CLOCK_DEFAULT_SIGMA
         if is_deep_tank:
@@ -4435,14 +4474,18 @@ def compute_human_think_clock_v46(
             )
             jitter = _clamp(math.exp(z_normal * (sigma * 0.45)), 0.85, 1.2)
             tier_ms = base_ms * tank_mult * jitter
+            if rem_ms > THINK_CLOCK_NORMAL_CLOCK_MIN_MS:
+                tier_ms = _clamp(tier_ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS)
         else:
             log_norm_mult = _clamp(math.exp(z_normal * sigma), 0.55, 1.95)
             tier_ms = base_ms * log_norm_mult
+            if rem_ms > THINK_CLOCK_NORMAL_CLOCK_MIN_MS:
+                tier_ms = _clamp(tier_ms, THINK_CLOCK_NORMAL_MIN_MS, THINK_CLOCK_NORMAL_MAX_MS)
 
     soul_mult = 1.0
     daydream_added_ms = 0
     trigger_idle_chatter = False
-    if not is_snap:
+    if (not is_snap) and (not is_first_move) and (not is_opening_book_move):
         if facet_u == "YANDERE_BERSERK" or tilt_f >= 7.0:
             soul_mult = THINK_CLOCK_YANDERE_MULT
         elif facet_u == "TRICKSTER" and is_trap_sacrifice:
@@ -4462,6 +4505,9 @@ def compute_human_think_clock_v46(
                     trigger_idle_chatter = True
 
     ms = tier_ms * soul_mult + daydream_added_ms
+
+    if rem_ms > THINK_CLOCK_NORMAL_CLOCK_MIN_MS and is_deep_tank:
+        ms = _clamp(ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS)
 
     if time_scramble:
         scramble_cap = min(THINK_CLOCK_TIME_SCRAMBLE_CAP_MS, rem_ms * THINK_CLOCK_TIME_SCRAMBLE_FRAC)

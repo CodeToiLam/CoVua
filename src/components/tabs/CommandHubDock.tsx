@@ -1,29 +1,22 @@
 import React from 'react';
 import {
   Brain,
-  ChevronDown,
-  ChevronUp,
-  Flag,
-  Flame,
   Globe,
   Layers,
-  Pause,
-  RotateCcw,
+  RefreshCw,
+  Settings,
   Swords,
-  Undo2,
   Volume2,
   VolumeX,
-  RefreshCw,
 } from 'lucide-react';
-import { PhantomCrestSvg } from '../board/ChessPieces';
 
 export type HubTab = 'board' | 'overlay' | 'gate' | 'brain';
 
 interface CommandHubDockProps {
   activeTab: HubTab;
   onSelectTab: (tab: HubTab) => void;
-  collapsed: boolean;
-  onToggleCollapse: () => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   lichessGateEnabled: boolean;
   autoClickEnabled: boolean;
   canUndo: boolean;
@@ -35,180 +28,102 @@ interface CommandHubDockProps {
   onRestart: () => void;
   onResign: () => void;
   onBlunderDemo: () => void;
+  onOpenSettings?: () => void;
 }
 
 const HUB_TABS: {
   id: HubTab;
   label: string;
-  shortLabel: string;
   icon: React.FC<{ className?: string }>;
-  activeClass: string;
 }[] = [
-  {
-    id: 'board',
-    label: 'Board',
-    shortLabel: 'Board',
-    icon: Swords,
-    activeClass: 'bg-[#C89B54] text-[#0B0D11] shadow-sm',
-  },
-  {
-    id: 'overlay',
-    label: 'Overlay',
-    shortLabel: 'Overlay',
-    icon: Layers,
-    activeClass: 'bg-[#0E7490] text-white shadow-sm',
-  },
-  {
-    id: 'gate',
-    label: 'Gate & API',
-    shortLabel: 'Gate',
-    icon: Globe,
-    activeClass: 'bg-[#059669] text-white shadow-sm',
-  },
-  {
-    id: 'brain',
-    label: 'Brain & Suite',
-    shortLabel: 'Brain',
-    icon: Brain,
-    activeClass: 'bg-[#9D174D] text-white shadow-sm',
-  },
+  { id: 'board', label: 'Bàn cờ', icon: Swords },
+  { id: 'overlay', label: 'Overlay', icon: Layers },
+  { id: 'gate', label: 'Lichess Gate', icon: Globe },
+  { id: 'brain', label: 'Brain', icon: Brain },
 ];
 
 export const CommandHubDock: React.FC<CommandHubDockProps> = ({
   activeTab,
   onSelectTab,
-  collapsed,
-  onToggleCollapse,
   lichessGateEnabled,
   autoClickEnabled,
-  canUndo,
   muted,
-  onUndo,
   onFlipBoard,
   onToggleMute,
-  onPause,
-  onRestart,
-  onResign,
-  onBlunderDemo,
+  onOpenSettings,
 }) => {
-  if (collapsed) {
-    return (
-      <div className="fixed top-2.5 left-1/2 -translate-x-1/2 z-30">
-        <button
-          type="button"
-          data-testid="hub-expand-btn"
-          onClick={onToggleCollapse}
-          aria-label="Mở thanh điều hướng trung tâm"
-          title="Mở thanh điều hướng (Phím H)"
-          className="inline-flex items-center gap-2 px-3.5 h-9 rounded-full bg-[#0F131D]/92 backdrop-blur-md border border-[#EDEAE4]/16 text-xs font-semibold text-[#F6F2EA] shadow-[0_8px_28px_rgba(0,0,0,0.5)] hover:border-[#C89B54]/60 cursor-pointer whitespace-nowrap transition-colors"
-        >
-          <PhantomCrestSvg className="w-4 h-4 shrink-0" />
-          <span>{HUB_TABS.find((t) => t.id === activeTab)?.label ?? 'Hub'}</span>
-          {lichessGateEnabled && (
-            <span className="text-[10px] font-mono-num text-[#6EE7B7]">Gate ON</span>
-          )}
-          <ChevronDown className="w-3.5 h-3.5 text-[#C89B54]" />
-        </button>
-      </div>
-    );
-  }
-
   return (
-    <header className="sticky top-0 z-30 w-full px-3 sm:px-5 pt-2.5 pb-2 shrink-0">
-      <div className="w-full max-w-[1360px] mx-auto flex flex-wrap md:flex-nowrap items-center justify-between gap-2 rounded-2xl bg-[#0F131D]/92 backdrop-blur-md border border-[#EDEAE4]/12 px-2.5 sm:px-3 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)]">
-        {/* Brand mark */}
-        <button
-          type="button"
-          onClick={() => onSelectTab('board')}
-          className="flex items-center gap-2 text-left cursor-pointer shrink-0 group focus-visible:outline-2 focus-visible:outline-[#C89B54] rounded-lg px-1 py-0.5"
-          aria-label="Về bàn cờ chính"
-          title="Shiro Command Hub"
-        >
-          <PhantomCrestSvg className="w-6 h-6 shrink-0" />
-          <span className="hidden lg:inline font-display font-bold text-sm tracking-tight text-[#F6F2EA] group-hover:text-[#E6C384] transition-colors whitespace-nowrap">
-            Shiro
-          </span>
-        </button>
-
-        {/* Unified Centered 4-Section Floating Segmented Pill Bar */}
-        <nav
-          role="tablist"
-          aria-label="Thanh điều hướng trung tâm"
-          data-testid="command-hub-dock"
-          className="order-3 md:order-2 w-full md:w-auto flex items-center justify-center p-0.5 rounded-xl bg-[#090C12] border border-[#EDEAE4]/10 overflow-x-auto"
-        >
-          {HUB_TABS.map((tab) => {
-            const Icon = tab.icon;
-            const selected = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                data-testid={`hub-tab-${tab.id}`}
-                onClick={() => onSelectTab(tab.id)}
-                className={`flex-1 md:flex-initial inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 h-8 rounded-[10px] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#C89B54] ${
-                  selected
-                    ? tab.activeClass
-                    : 'text-[#A39E93] hover:text-[#F6F2EA] hover:bg-[#171C28]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">{tab.label}</span>
-                <span className="sm:hidden">{tab.shortLabel}</span>
-                {tab.id === 'gate' && lichessGateEnabled && (
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      selected ? 'bg-white' : 'bg-[#34D399]'
-                    }`}
-                    aria-label="Lichess Gate đang bật"
-                  />
-                )}
-                {tab.id === 'overlay' && autoClickEnabled && !lichessGateEnabled && (
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      selected ? 'bg-[#FDE68A]' : 'bg-[#A78BFA]'
-                    }`}
-                    aria-label="Auto-Click đang bật"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Compact Utility Controls + Collapse Toggle */}
-        <div className="order-2 md:order-3 flex items-center gap-1 shrink-0">
+    <>
+      {/* DESKTOP: Thin 52px Vertical Icon Rail (en-croissant + Fluent WinUI 3 Dark Zinc) */}
+      <aside
+        aria-label="Thanh điều hướng dọc"
+        data-testid="command-hub-dock"
+        className="hidden md:flex flex-col items-center justify-between w-[52px] shrink-0 bg-[#09090b] border-r border-[#27272a] py-3 sticky top-0 h-screen z-30 select-none"
+      >
+        <div className="flex flex-col items-center gap-3 w-full">
+          {/* Minimal Shiro crest */}
           <button
             type="button"
-            onClick={onBlunderDemo}
-            className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#261418] hover:bg-[#351A20] border border-[#DC2626]/40 text-[11px] font-semibold text-[#FCA5A5] cursor-pointer whitespace-nowrap"
-            title="Tải thế cờ treo Hậu để thử phản ứng Shiro"
+            onClick={() => onSelectTab('board')}
+            aria-label="Shiro — Về bàn cờ"
+            title="Shiro"
+            className="w-8 h-8 rounded-lg bg-[#18181b] border border-[#27272a] flex items-center justify-center cursor-pointer hover:border-[#3f3f46] transition-colors focus-visible:outline-2 focus-visible:outline-[#6366f1]"
           >
-            <Flame className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden xl:inline">Thế sai lầm</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-[#6366f1]" />
           </button>
 
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            aria-label="Đi lại nước trước"
-            title="Đi lại nước trước"
-            className="w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] disabled:opacity-35 text-[#D6D0C4] flex items-center justify-center cursor-pointer"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
+          <div className="w-6 h-px bg-[#27272a]" />
 
+          {/* Primary tab icons */}
+          <nav role="tablist" aria-label="Thanh điều hướng chính" className="flex flex-col items-center gap-1.5 w-full">
+            {HUB_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-label={tab.label}
+                  title={tab.label}
+                  data-testid={`hub-tab-${tab.id}`}
+                  onClick={() => onSelectTab(tab.id)}
+                  className={`relative w-9 h-9 rounded-lg flex items-center justify-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[#6366f1] ${
+                    selected
+                      ? 'bg-[#18181b] text-[#fafafa]'
+                      : 'text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#121215]'
+                  }`}
+                >
+                  {selected && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -left-[7px] top-2 bottom-2 w-[2px] rounded-full bg-[#6366f1]"
+                    />
+                  )}
+                  <Icon className={`w-[18px] h-[18px] ${selected ? 'text-[#818cf8]' : ''}`} />
+                  {tab.id === 'gate' && lichessGateEnabled && (
+                    <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#6366f1]" />
+                  )}
+                  {tab.id === 'overlay' && autoClickEnabled && !lichessGateEnabled && (
+                    <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#6366f1]" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Bottom utility icons */}
+        <div className="flex flex-col items-center gap-1.5">
           <button
             type="button"
             onClick={onFlipBoard}
             aria-label="Xoay bàn cờ (F)"
             title="Xoay bàn cờ (F)"
-            className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
+            className="w-9 h-9 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#121215] flex items-center justify-center cursor-pointer transition-colors"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-4 h-4" />
           </button>
 
           <button
@@ -216,53 +131,93 @@ export const CommandHubDock: React.FC<CommandHubDockProps> = ({
             onClick={onToggleMute}
             aria-label={muted ? 'Bật âm thanh (M)' : 'Tắt âm thanh (M)'}
             title={muted ? 'Bật âm thanh (M)' : 'Tắt âm thanh (M)'}
-            className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
+            className="w-9 h-9 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#121215] flex items-center justify-center cursor-pointer transition-colors"
           >
-            {muted ? <VolumeX className="w-3.5 h-3.5 text-[#7D786F]" /> : <Volume2 className="w-3.5 h-3.5" />}
+            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           </button>
 
-          <button
-            type="button"
-            onClick={onPause}
-            aria-label="Tạm dừng (P)"
-            title="Tạm dừng (P)"
-            className="w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] flex items-center justify-center cursor-pointer"
-          >
-            <Pause className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onRestart}
-            aria-label="Đánh lại ván mới"
-            title="Đánh lại ván mới"
-            className="hidden sm:flex w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#212838] text-[#D6D0C4] items-center justify-center cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onResign}
-            aria-label="Đầu hàng"
-            title="Đầu hàng"
-            className="w-8 h-8 rounded-lg bg-[#161B26] hover:bg-[#2A161A] text-[#A39E93] hover:text-[#FCA5A5] flex items-center justify-center cursor-pointer"
-          >
-            <Flag className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            data-testid="hub-collapse-btn"
-            onClick={onToggleCollapse}
-            aria-label="Thu gọn thanh điều hướng"
-            title="Thu gọn thanh menu (Phím H)"
-            className="w-8 h-8 rounded-lg bg-[#1A2030] hover:bg-[#252E44] border border-[#EDEAE4]/12 text-[#C89B54] flex items-center justify-center cursor-pointer"
-          >
-            <ChevronUp className="w-4 h-4" />
-          </button>
+          {onOpenSettings && (
+            <button
+              type="button"
+              data-testid="open-settings-btn"
+              onClick={onOpenSettings}
+              aria-label="Cài đặt ván đấu"
+              title="Cài đặt"
+              className="w-9 h-9 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#121215] flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          )}
         </div>
-      </div>
-    </header>
+      </aside>
+
+      {/* MOBILE: Compact Top Bar with All 4 Tabs Visible */}
+      <header className="md:hidden w-full shrink-0 border-b border-[#27272a] bg-[#09090b] sticky top-0 z-30">
+        <div className="px-3 py-2 flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={() => onSelectTab('board')}
+              className="flex items-center gap-2 cursor-pointer"
+            >
+              <span className="w-2 h-2 rounded-full bg-[#6366f1]" />
+              <span className="text-[14px] font-semibold text-[#fafafa]">Shiro</span>
+            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onFlipBoard}
+                aria-label="Xoay bàn cờ (F)"
+                className="w-8 h-8 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] flex items-center justify-center"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleMute}
+                aria-label={muted ? 'Bật âm thanh (M)' : 'Tắt âm thanh (M)'}
+                className="w-8 h-8 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] flex items-center justify-center"
+              >
+                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  aria-label="Cài đặt ván đấu"
+                  className="w-8 h-8 rounded-lg text-[#a1a1aa] hover:text-[#fafafa] flex items-center justify-center"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <nav role="tablist" aria-label="Thanh điều hướng chính" className="grid grid-cols-4 gap-1">
+            {HUB_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => onSelectTab(tab.id)}
+                  className={`h-8 px-1.5 rounded-lg text-[11.5px] font-medium inline-flex items-center justify-center gap-1 whitespace-nowrap ${
+                    selected
+                      ? 'bg-[#18181b] text-[#fafafa] border border-[#27272a]'
+                      : 'text-[#a1a1aa]'
+                  }`}
+                >
+                  <Icon className={`w-3.5 h-3.5 shrink-0 ${selected ? 'text-[#818cf8]' : ''}`} />
+                  <span className="truncate">{tab.label === 'Lichess Gate' ? 'Gate' : tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      </header>
+    </>
   );
 };

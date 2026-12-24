@@ -162,7 +162,7 @@ def resolve_lichess_token(config: Optional[dict[str, Any]] = None) -> str:
     return ""
 
 
-_KATANA_TAG_STRIP_RE = re.compile(r"\[(?:/)?(?:shake|wave|glitch)\]|\[pause\]", re.IGNORECASE)
+_KATANA_TAG_STRIP_RE = re.compile(r"\[(?:/)?(?:shake|wave|glitch|fast|slow|whisper|accent)\]|\[pause\]|\[HESITATE\]", re.IGNORECASE)
 
 
 def sanitize_lichess_chat(text: str, max_chars: int = MAX_LICHESS_CHAT_CHARS) -> str:
@@ -176,8 +176,7 @@ def sanitize_lichess_chat(text: str, max_chars: int = MAX_LICHESS_CHAT_CHARS) ->
     raw = str(text or "")
     if _shiro_fp is not None and hasattr(_shiro_fp, "strip_dialogue_tags"):
         raw = _shiro_fp.strip_dialogue_tags(raw)
-    else:
-        raw = _KATANA_TAG_STRIP_RE.sub("", raw)
+    raw = _KATANA_TAG_STRIP_RE.sub("", raw)
     cleaned = _CTRL_WS_RE.sub(" ", raw)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     limit = max(1, int(max_chars) - 1)
@@ -496,9 +495,10 @@ def compute_talk_then_move_wait(
     Clock-aware anti-timeout pacing fuse:
       - clock < 15s: 0.0s (instant move, no banter)
       - first move: strictly < 2.0s anti-abort
-      - clock 15..35s: cap <= 0.6s
-      - clock 35..90s: cap <= 1.4s
-      - clock >= 90s: cap <= 2.2s (tuned down from 4.5s to stop normal-play timeouts)
+      - clock 15..35s: cap <= 1.8s
+      - clock 35..60s: cap <= 4.0s
+      - clock 60..90s: cap <= 8.5s
+      - clock >= 90s: cap <= 14.0s (allows genuine middlegame & Critical Deep Tank waits)
     """
     s_left = float(secs_left)
     if s_left < float(low_clock_sec):
@@ -507,11 +507,13 @@ def compute_talk_then_move_wait(
         remaining_first = max(0.0, FIRST_MOVE_MAX_SEC - max(0.0, float(elapsed_s)))
         return max(0.0, min(remaining_first, float(planned_wait_s)))
     if s_left < 35.0:
-        cap_s = 0.60
+        cap_s = 1.80
+    elif s_left < 60.0:
+        cap_s = 4.00
     elif s_left < 90.0:
-        cap_s = 1.40
+        cap_s = 8.50
     else:
-        cap_s = 2.20
+        cap_s = 14.00
     target = max(0.0, min(cap_s, float(planned_wait_s)))
     return max(0.0, target - max(0.0, float(elapsed_s)))
 

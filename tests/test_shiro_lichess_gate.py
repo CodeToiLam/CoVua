@@ -427,14 +427,17 @@ class TestShiroLichessGate(unittest.TestCase):
         self.assertEqual(slg.compute_talk_then_move_wait(3.0, 0.0, 12.0), 0.0)
         # First move -> strictly < 2.0s anti-abort
         self.assertLess(slg.compute_talk_then_move_wait(4.5, 0.0, 180.0, is_first_move=True), 2.0)
-        # 15..35s -> capped <= 0.6s
-        self.assertLessEqual(slg.compute_talk_then_move_wait(3.0, 0.0, 25.0), 0.60)
-        # 35..90s -> capped <= 1.4s
-        self.assertLessEqual(slg.compute_talk_then_move_wait(3.0, 0.0, 60.0), 1.40)
-        # >= 90s -> capped <= 2.2s (tuned down from 4.5s)
-        self.assertLessEqual(slg.compute_talk_then_move_wait(4.5, 0.0, 180.0), 2.20)
+        # 15..35s -> capped <= 1.8s
+        self.assertLessEqual(slg.compute_talk_then_move_wait(3.0, 0.0, 25.0), 1.80)
+        # 35..60s -> capped <= 4.0s
+        self.assertLessEqual(slg.compute_talk_then_move_wait(6.0, 0.0, 45.0), 4.00)
+        # 60..90s -> capped <= 8.5s
+        self.assertLessEqual(slg.compute_talk_then_move_wait(12.0, 0.0, 75.0), 8.50)
+        # >= 90s -> allows up to 14.0s deep tank
+        self.assertAlmostEqual(slg.compute_talk_then_move_wait(9.5, 0.0, 180.0), 9.50, places=3)
+        self.assertLessEqual(slg.compute_talk_then_move_wait(20.0, 0.0, 180.0), 14.00)
         # Elapsed time subtracted
-        self.assertAlmostEqual(slg.compute_talk_then_move_wait(2.0, 0.8, 120.0), 1.20, places=3)
+        self.assertAlmostEqual(slg.compute_talk_then_move_wait(4.5, 0.8, 120.0), 3.70, places=3)
 
     def test_filter_online_bots_strict_bot_only_and_elo_window(self):
         sample = [

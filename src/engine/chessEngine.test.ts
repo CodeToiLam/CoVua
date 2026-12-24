@@ -290,10 +290,13 @@ test('humanMimicry v3.2: Fast-Path optimizes opening & forced moves with high mo
     fastDemoScale: 1.0,
   });
   assert.ok(opDec !== null);
-  assert.equal(opDec!.isFastReflex, true);
-  assert.ok(opDec!.mouseUrgency >= 1.4, `Expected fast opening mouseUrgency >= 1.4, got ${opDec!.mouseUrgency}`);
-  assert.ok(opDec!.delayFactors.includes('FastOpening'), `Expected FastOpening, got ${opDec!.delayFactors}`);
-  assert.ok(opDec!.rawHumanSec <= 1.25, `Opening move should be snappy, got ${opDec!.rawHumanSec}s`);
+  assert.equal(opDec!.isFastReflex, false);
+  assert.ok(opDec!.mouseUrgency >= 1.15, `Expected natural opening mouseUrgency >= 1.15, got ${opDec!.mouseUrgency}`);
+  assert.ok(opDec!.delayFactors.includes('BookOpening'), `Expected BookOpening, got ${opDec!.delayFactors}`);
+  assert.ok(
+    opDec!.rawHumanSec >= 0.9 && opDec!.rawHumanSec <= 1.7,
+    `Opening move 1 should be natural 0.9s-1.7s, got ${opDec!.rawHumanSec}s`
+  );
 
   // Forced single legal move (King in check with only 1 escape square) must trigger ForcedFast
   // White King on h1, Black Rook on a1 giving check, White pawns on g2, h2 -> only legal move is not possible; let's use a 1-legal-move FEN:
