@@ -237,10 +237,12 @@ export class HumanMimicrySession {
   public lastDelayFactors: string[] = [];
   public top1Matches = 0;
   public totalBotMoves = 0;
+  public gameSessionProfile: GameSessionProfile;
 
   constructor(archetypeId: string, elo: number, rng: () => number = Math.random) {
     this.rng = rng;
     this.persona = createContinuousPersona(archetypeId, elo, rng);
+    this.gameSessionProfile = createGameSessionProfile(`web-${Math.round(elo)}-1`, elo);
     this.chatPacing = createHumanChatPacingState('humiliate', rng);
     this.emotion = {
       smugness: 18,
@@ -251,8 +253,9 @@ export class HumanMimicrySession {
     };
   }
 
-  public reset(archetypeId: string, elo: number, intensity: HumiliationLevel = 'humiliate') {
+  public reset(archetypeId: string, elo: number, intensity: HumiliationLevel = 'humiliate', gameId?: string) {
     this.persona = createContinuousPersona(archetypeId, elo, this.rng);
+    this.gameSessionProfile = createGameSessionProfile(gameId || `web-${Math.round(this.rng() * 1e6)}`, elo);
     this.prevThinkSec = 0.8 + this.rng() * 0.6;
     this.prevMyEval = 0;
     this.planChainLeft = 0;
@@ -745,21 +748,31 @@ export class HumanMimicrySession {
 
     const isEarlyShieldActive = mvNum <= EARLY_PRECISION_SHIELD_MAX_MOVE;
     const isAnyShieldActive = isEarlyShieldActive || isTacticalShieldActive;
-    const eloNorm = clamp((this.persona.elo - 1100) / 1400, 0.05, 1.0);
+    // Shiro Human Calibration v4.8: GameSessionProfile + WDL wp_loss + Horizon Blindness
+    const prof = this.gameSessionProfile || createGameSessionProfile(`web-${currentGameId}`, this.persona.elo);
+    const effMaiaElo = computeEffectiveMaiaElo(this.persona.elo, prof.formEloOffset);
+    const eloNorm = clamp((effMaiaElo - 1100) / 1400, 0.05, 1.08);
+    const post50Fatigue = clamp((mvNum * 2 - 50) / 40, 0, 1);
+    const overconfBonus = best.myEval >= 2.5 ? 0.05 : 0;
     const naturalInaccuracyBudget = oppBlundered
-      ? 0.22
-      : clamp(0.42 - eloNorm * 0.18 + (this.emotion.fatigue / 100) * 0.06, 0.18, 0.38);
+      ? 0.24
+      : clamp(
+          (0.42 - eloNorm * 0.16 + (this.emotion.fatigue / 100) * 0.08 + post50Fatigue * 0.09 + overconfBonus) *
+            prof.mistakeBudgetMult,
+          0.22,
+          0.55
+        );
     const calmInaccuracyBudget = isTacticalShieldActive
-      ? 0.15
+      ? 0.18
       : isEarlyShieldActive
         ? oppBlundered
-          ? 0.16
-          : 0.24
+          ? 0.18
+          : 0.26
         : naturalInaccuracyBudget;
 
     const allowSoftInacc =
-      !isAnyShieldActive && !oppBlundered && !chess.inCheck() && best.myEval > -1.5 && this.rng() < 0.14;
-    const unshieldedMax = oppBlundered ? 0.24 : allowSoftInacc ? 0.66 : 0.34;
+      !isAnyShieldActive && !oppBlundered && !chess.inCheck() && best.myEval > -1.5 && this.rng() < 0.24;
+    const unshieldedMax = oppBlundered ? 0.28 : allowSoftInacc ? 1.15 : 0.68;
 
     const rawLogits: number[] = [];
     const logits: number[] = [];
@@ -775,16 +788,30 @@ export class HumanMimicrySession {
       })
     );
 
-    const baseTemp = clamp(
-      (oppBlundered ? 0.36 : 0.76 - eloNorm * 0.20) + this.persona.tempOffset,
-      0.28,
-      1.20
-    );
-    const temp = isTacticalShieldActive
-      ? clamp(baseTemp * 0.52, 0.22, 0.42)
-      : isEarlyShieldActive
-        ? clamp(baseTemp * 0.68, 0.24, 0.64)
-        : baseTemp;
+    const totalPiecesNow = chess
+      .board()
+      .reduce((acc, row) => acc + row.filter((sq) => sq !== null).length, 0);
+    const isWinningEndgameTaper = totalPiecesNow <= 7 && Math.abs(best.myEval * 100) >= 400;
+    const estEntNorm = clamp(Math.log(Math.max(2, cands.length)) / 2.2, 0.25, 0.92);
+    const baseTemp = computeCalibratedMaiaTemp({
+      targetElo: this.persona.elo,
+      normalizedEntropy: oppBlundered ? 0.35 : estEntNorm,
+      secsLeft,
+      totalSecs,
+      focusDrift: prof.focusDrift,
+      tilt,
+      ply: mvNum * 2,
+      myCp: best.myEval * 100,
+      formEloOffset: prof.formEloOffset,
+      totalPieces: totalPiecesNow,
+    });
+    const temp = isWinningEndgameTaper
+      ? baseTemp
+      : isTacticalShieldActive
+        ? clamp(baseTemp * 0.88, 0.88, 1.15)
+        : isEarlyShieldActive
+          ? clamp(baseTemp * 0.94, 0.88, 1.24)
+          : baseTemp;
 
     const legalCount = chess.moves().length;
     const isSoundSacFlags = cands.map((c) => isCandidateSoundSac(c, best.myEval, isAnyShieldActive, false));
@@ -907,16 +934,61 @@ export class HumanMimicrySession {
           });
           if (shielded.length > 0) candidatePool = shielded;
         } else {
-          // Hard sanity filter even without shield: never hang a piece for nothing, walk into mate, or make wild blunders
+          // v4.8.1 WDL veto: block unprovoked gross hangs AND winning-position draw/mate-throw guard
           const bestHasNegMate = best.myMate !== null && best.myMate < 0;
-          const sane = candidatePool.filter(({ idx }) => {
+          const isClearlyWinning = best.myEval >= 3.0 || (best.myMate !== null && best.myMate > 0);
+          const isScramble = secsLeft < 10;
+          const sane = candidatePool.filter(({ idx, pr }) => {
             if (idx === 0) return true;
             const c = cands[idx];
             if (!bestHasNegMate && c.myMate !== null && c.myMate < 0) return false;
-            if (c.leavesHanging && !isSoundSacFlags[idx]) return false;
-            return Math.max(0, best.myEval - c.myEval) <= unshieldedMax;
+            let causesSm = false;
+            let causes3f = false;
+            let causes50 = false;
+            const allowsM2 = c.myMate !== null && (c.myMate === -1 || c.myMate === -2);
+            if (isClearlyWinning) {
+              try {
+                const bChk = new Chess(chess.fen());
+                bChk.move({ from: c.move.from, to: c.move.to, promotion: c.move.promotion });
+                causesSm = bChk.isStalemate();
+                causes3f = bChk.isThreefoldRepetition();
+                causes50 = bChk.isDrawByFiftyMoves();
+              } catch {
+                // Ignore invalid simulated move
+              }
+            }
+            const veto = evaluateStockfishVetoV48(best.myEval * 100, c.myEval * 100, pr, isScramble, {
+              causesStalemate: causesSm,
+              causesThreefold: causes3f,
+              causesFiftyMove: causes50,
+              allowsMateIn2: allowsM2,
+            });
+            if (veto.vetoed) return false;
+            if (veto.decision === 'ALLOW_NATURAL') return true;
+            return Math.max(0, best.myEval - c.myEval) <= unshieldedMax || pr >= WP_NATURAL_MAIA_PROB;
           });
           if (sane.length > 0) candidatePool = sane;
+        }
+
+        // v4.8.1 Tactical Horizon Blindness (never active when clearly winning or forcing mate)
+        if (
+          cands.length >= 2 &&
+          candidatePool.length >= 2 &&
+          !chess.inCheck() &&
+          best.myEval < 3.0 &&
+          (best.myMate === null || best.myMate <= 0)
+        ) {
+          const hb = shouldApplyHorizonBlindness(
+            best.myEval * 100,
+            cands[1].myEval * 100,
+            rawProbs[0] ?? 0,
+            effMaiaElo,
+            this.rng()
+          );
+          if (hb.triggered) {
+            const altPool = candidatePool.filter((x) => x.idx !== 0);
+            if (altPool.length > 0) candidatePool = altPool;
+          }
         }
 
         const order = candidatePool.sort((a, b) => b.pr - a.pr);
@@ -928,7 +1000,7 @@ export class HumanMimicrySession {
           if (nuc.length > 0 && normPr < 0.02) break;
           nuc.push({ pr: normPr, idx: item.idx });
           cum += normPr;
-          if (cum >= 0.88) break;
+          if (cum >= MAIA_TOP_P) break;
         }
         const nucSum = nuc.reduce((s, x) => s + x.pr, 0) || 1;
         let r = this.rng() * nucSum;
@@ -1296,6 +1368,10 @@ export const THINK_CLOCK_DEFAULT_SIGMA = 0.28;
 export const THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN = 8.0;
 export const THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX = 18.0;
 export const THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX = 0.35;
+export const THINK_CLOCK_KALADIN_FLAT_THRESHOLD = 0.45;
+export const THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = 0.50;
+export const THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = 0.28;
+export const THINK_CLOCK_KALADIN_JITTER_MS_MAX = 950;
 
 export const WEAKNESS_MOTIFS = [
   'HUNG_PIECE',
@@ -1335,6 +1411,10 @@ export interface HumanThinkClockInput {
   fatigue?: number;
   isTrapSacrifice?: boolean;
   isQuietPosition?: boolean;
+  /** Live Kaladin behavioral flatness [0..1] from Shiro's rolling move-time history. */
+  kaladinFlatTimingScore?: number;
+  /** Live Kaladin ±0.45s cadence clustering ratio [0..1] from Shiro's rolling move-time history. */
+  kaladinCadenceClusterRatio?: number;
 }
 
 export interface HumanThinkClockResult {
@@ -1350,6 +1430,8 @@ export interface HumanThinkClockResult {
   timeScramble: boolean;
   accuracyPenaltyPct: number;
   maiaTempBump: number;
+  kaladinCalibrated: boolean;
+  kaladinJitterMs: number;
 }
 
 export function normalizeFenForSeed(fen: string): string {
@@ -1453,15 +1535,21 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
         ? THINK_CLOCK_DEFAULT_INCREMENT_MS
         : 0
       : Math.max(0, Number(input.incrementMs));
-  const ply = Math.max(0, Math.trunc(Number(input.ply) || 0));
-  const legalMoveCount = input.legalMoveCount !== undefined ? Math.max(1, Math.trunc(input.legalMoveCount)) : 20;
+  const plyRaw = Number(input.ply);
+  const ply = Number.isFinite(plyRaw) ? Math.max(0, Math.trunc(plyRaw)) : 0;
+  const lcRaw = Number(input.legalMoveCount);
+  const legalMoveCount =
+    input.legalMoveCount !== undefined && Number.isFinite(lcRaw) ? Math.max(1, Math.trunc(lcRaw)) : 20;
   const inGambitBook = Boolean(input.inGambitBook);
   const isObviousRecapture = Boolean(input.isObviousRecapture);
-  const top1Prob = Number(input.top1Prob) || 0;
+  const top1Raw = Number(input.top1Prob);
+  const top1Prob = Number.isFinite(top1Raw) ? top1Raw : 0;
   const phase = input.phase || 'middlegame';
   const facet = input.facet || 'TRICKSTER';
-  const tilt = Number(input.tilt) || 0;
-  const fatigue = Number(input.fatigue) || 0;
+  const tiltRaw = Number(input.tilt);
+  const tilt = Number.isFinite(tiltRaw) ? tiltRaw : 0;
+  const fatRaw = Number(input.fatigue);
+  const fatigue = Number.isFinite(fatRaw) ? fatRaw : 0;
   const isTrapSacrifice = Boolean(input.isTrapSacrifice);
   const isQuietPosition = Boolean(input.isQuietPosition);
 
@@ -1472,6 +1560,23 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
   const uTank = rng();
   const uDaydream = rng();
   const uDaydreamAmt = rng();
+  const uKaladin = rng();
+
+  const kFlatRaw = Number(input.kaladinFlatTimingScore);
+  const kClusterRaw = Number(input.kaladinCadenceClusterRatio);
+  const kFlat = Number.isFinite(kFlatRaw) ? clamp(kFlatRaw, 0.0, 1.0) : 0.0;
+  const kCluster = Number.isFinite(kClusterRaw) ? clamp(kClusterRaw, 0.0, 1.0) : 0.0;
+  const flatEx = clamp(
+    (kFlat - THINK_CLOCK_KALADIN_FLAT_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_FLAT_THRESHOLD),
+    0.0,
+    1.0
+  );
+  const clusterEx = clamp(
+    (kCluster - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD),
+    0.0,
+    1.0
+  );
+  const kaladinPressure = clamp(Math.max(flatEx, clusterEx), 0.0, 1.0);
 
   const baseMs = clamp(
     remainingMs / THINK_CLOCK_BASE_DIVISOR + THINK_CLOCK_INC_WEIGHT * incrementMs,
@@ -1524,6 +1629,9 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
     entropy > THINK_CLOCK_DEEP_TANK_ENTROPY_MIN &&
     gapCp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP;
 
+  let kaladinCalibrated = false;
+  let kaladinJitterMs = 0;
+
   let mode: ThinkClockMode = 'LOG_NORMAL';
   let tierMs = baseMs;
   if (isSnap) {
@@ -1540,7 +1648,11 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
       THINK_CLOCK_OPENING_MIN_MS +
       uSnap * (THINK_CLOCK_OPENING_MAX_MS - THINK_CLOCK_OPENING_MIN_MS);
   } else {
-    const sigma = facet === 'COLD_PRODIGY' ? THINK_CLOCK_COLD_PRODIGY_SIGMA : THINK_CLOCK_DEFAULT_SIGMA;
+    const baseSigma = facet === 'COLD_PRODIGY' ? THINK_CLOCK_COLD_PRODIGY_SIGMA : THINK_CLOCK_DEFAULT_SIGMA;
+    const sigma =
+      !timeScramble && kaladinPressure > 0
+        ? baseSigma + kaladinPressure * THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX
+        : baseSigma;
     if (isDeepTank) {
       mode = 'CRITICAL_DEEP_TANK';
       const tankMult =
@@ -1585,6 +1697,15 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
 
   let ms = tierMs * soulMult + daydreamAddedMs;
 
+  if (!timeScramble && !isSnap && !isFirstMove && kaladinPressure > 0 && remainingMs >= THINK_CLOCK_TIME_SCRAMBLE_MS) {
+    kaladinCalibrated = true;
+    kaladinJitterMs = Math.round((uKaladin * 2.0 - 1.0) * kaladinPressure * THINK_CLOCK_KALADIN_JITTER_MS_MAX);
+    const minFloorMs = isOpeningBookMove
+      ? THINK_CLOCK_OPENING_MIN_MS
+      : Math.round(THINK_CLOCK_NORMAL_MIN_MS * 0.72);
+    ms = Math.max(minFloorMs, ms + kaladinJitterMs);
+  }
+
   if (remainingMs > THINK_CLOCK_NORMAL_CLOCK_MIN_MS && isDeepTank) {
     ms = clamp(ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS);
   }
@@ -1623,6 +1744,8 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
     timeScramble,
     accuracyPenaltyPct,
     maiaTempBump,
+    kaladinCalibrated,
+    kaladinJitterMs,
   };
 }
 
@@ -1667,5 +1790,431 @@ export function computeWeaknessExploitBiasV46(
   }
   return { bonus: Number(bestBonus.toFixed(3)), matchedMotif: bestMotif };
 }
+
+// ====================================================================
+// SHIRO HUMAN CALIBRATION v4.8 (100% Parity with human_logic.py)
+// ====================================================================
+
+export const MAIA_CALIB_VERSION = '4.8.0';
+export const MAIA_MIN_HISTORY_PLIES = 7;
+export const MAIA_MIN_MULTIPV = 8;
+export const MAIA_BASE_TEMP = 1.05;
+export const MAIA_COMPLEX_TEMP_MIN = 1.18;
+export const MAIA_COMPLEX_TEMP_MAX = 1.30;
+export const MAIA_TOP_P = 0.94;
+export const WP_CP_SCALE = 0.00368208;
+export const WP_NATURAL_MISTAKE_MIN = 0.05;
+export const WP_NATURAL_MISTAKE_MAX = 0.22;
+export const WP_HARD_VETO_LOSS = 0.38;
+export const WP_HARD_VETO_MAIA_PROB = 0.04;
+export const WP_NATURAL_MAIA_PROB = 0.08;
+export const HORIZON_BLIND_EVAL_GAP_CP = 140;
+export const HORIZON_BLIND_MAIA_P1_MAX = 0.15;
+export const GAME_FORM_ELO_STD = 165;
+export const GAME_FORM_ELO_MIN = -280;
+export const GAME_FORM_ELO_MAX = 160;
+
+export type GameFocusDrift = 'SHARP_FOCUS' | 'NORMAL_HUMAN' | 'SLOPPY_FATIGUED';
+
+export interface GameSessionProfile {
+  gameId: string;
+  seedUint32: number;
+  formEloOffset: number;
+  focusDrift: GameFocusDrift;
+  tempMult: number;
+  mistakeBudgetMult: number;
+  effectiveMaiaElo: number;
+}
+
+export interface CalibratedCandidateInput {
+  uci: string;
+  cp: number;
+  maiaProb: number;
+}
+
+export interface HumanLikenessBenchmarkResult {
+  version: string;
+  numGames: number;
+  movesPerGame: number;
+  targetElo: number;
+  top1Pct: number;
+  top2Pct: number;
+  top3Pct: number;
+  avgAcplPawns: number;
+  meanGameAccuracy: number;
+  consistencyStd: number;
+  minGameAccuracy: number;
+  maxGameAccuracy: number;
+  gameAccuracies: number[];
+  profileCounts: Record<GameFocusDrift, number>;
+}
+
+function fnv1aUint32(text: string): number {
+  const bytes = new TextEncoder().encode(String(text || ''));
+  let h = 2166136261;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+export function cpToWinProb(cp: number): number {
+  const safeCp = clamp(Number(cp) || 0, -2500, 2500);
+  return 1 / (1 + Math.exp(-WP_CP_SCALE * safeCp));
+}
+
+export function computeWpLoss(bestCp: number, candCp: number): number {
+  return Math.max(0, cpToWinProb(bestCp) - cpToWinProb(candCp));
+}
+
+export function computeEffectiveMaiaElo(targetElo: number, formEloOffset = 0): number {
+  const t = clamp(Number(targetElo) || 2000, 800, 2600);
+  let shift: number;
+  if (t < 2200) {
+    const ramp = clamp((2200 - t) / 1000, 0, 1);
+    shift = 150 + 100 * ramp;
+  } else {
+    shift = Math.max(0, 150 * (1 - (t - 2200) / 400));
+  }
+  return Math.round(clamp(t + shift + (Number(formEloOffset) || 0), 1100, 2600));
+}
+
+export function buildUciHistoryPositionCmd(initialFen: string, movesUci: string[]): string {
+  const cleanFen = String(initialFen || 'startpos').replace(/[\r\n]+/g, ' ').trim();
+  const moves = (movesUci || [])
+    .map((m) => String(m).trim().toLowerCase())
+    .filter((m) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(m));
+  const isStart =
+    !cleanFen ||
+    cleanFen.toLowerCase() === 'startpos' ||
+    cleanFen.toLowerCase() === 'rnbqkbnr/pppppppp/8/8/8/8/pppppppp/rnbqkbnr w kqkq - 0 1';
+  const base = isStart ? 'position startpos' : `position fen ${cleanFen}`;
+  return moves.length > 0 ? `${base} moves ${moves.join(' ')}` : base;
+}
+
+export function createGameSessionProfile(gameId: string, targetElo = 2000): GameSessionProfile {
+  const seedUint32 = fnv1aUint32(`shiro-v48-form|${gameId}|${Math.trunc(targetElo)}`);
+  const rng = mulberry32(seedUint32);
+  const z = boxMullerNormal(rng(), rng());
+  const formEloOffset = Math.round(clamp(z * GAME_FORM_ELO_STD, GAME_FORM_ELO_MIN, GAME_FORM_ELO_MAX));
+  const uFocus = rng();
+  let focusDrift: GameFocusDrift;
+  let tempMult: number;
+  let mistakeBudgetMult: number;
+  if (uFocus < 0.2) {
+    focusDrift = 'SHARP_FOCUS';
+    tempMult = 0.9;
+    mistakeBudgetMult = 0.72;
+  } else if (uFocus < 0.75) {
+    focusDrift = 'NORMAL_HUMAN';
+    tempMult = 1.0;
+    mistakeBudgetMult = 1.0;
+  } else {
+    focusDrift = 'SLOPPY_FATIGUED';
+    tempMult = 1.22;
+    mistakeBudgetMult = 1.65;
+  }
+  return {
+    gameId: String(gameId),
+    seedUint32,
+    formEloOffset,
+    focusDrift,
+    tempMult,
+    mistakeBudgetMult,
+    effectiveMaiaElo: computeEffectiveMaiaElo(targetElo, formEloOffset),
+  };
+}
+
+export function computeCalibratedMaiaTemp(opts: {
+  targetElo?: number;
+  normalizedEntropy?: number;
+  secsLeft?: number;
+  totalSecs?: number;
+  focusDrift?: GameFocusDrift;
+  tilt?: number;
+  ply?: number;
+  myCp?: number;
+  formEloOffset?: number;
+  totalPieces?: number;
+}): number {
+  const piecesN = opts.totalPieces !== undefined ? Math.trunc(Number(opts.totalPieces)) : 32;
+  const cpVal = Number(opts.myCp) || 0;
+  if (piecesN <= 7 && Math.abs(cpVal) >= 400) {
+    // Clean conversion taper for elementary winning/decided endgames (0.30-0.35)
+    const entEg = clamp(Number(opts.normalizedEntropy) || 0, 0, 1);
+    return Math.round(clamp(0.3 + 0.05 * entEg, 0.3, 0.35) * 1e6) / 1e6;
+  }
+  const ent = clamp(Number(opts.normalizedEntropy) || 0, 0, 1);
+  const tot = Math.max(10, Number(opts.totalSecs) || 180);
+  const left = Math.max(0, opts.secsLeft ?? 180);
+  const lowClock = left < 25 || left / tot < 0.14;
+  const fatigue = clamp(((Number(opts.ply) || 0) - 50) / 40, 0, 1);
+  const overconf = cpVal > 250 ? 1 : 0;
+  const tiltN = clamp((Number(opts.tilt) || 0) / 10, 0, 1);
+  const focus = opts.focusDrift || 'NORMAL_HUMAN';
+  const driftMult = focus === 'SHARP_FOCUS' ? 0.9 : focus === 'SLOPPY_FATIGUED' ? 1.22 : 1.0;
+  const effElo = computeEffectiveMaiaElo(opts.targetElo ?? 2000, opts.formEloOffset ?? 0);
+  const eloShift = clamp((2150 - effElo) / 2600, -0.05, 0.12);
+  let tEff =
+    MAIA_BASE_TEMP +
+    eloShift +
+    0.18 * Math.max(0, ent - 0.5) +
+    0.12 * tiltN +
+    0.09 * fatigue +
+    0.06 * overconf +
+    (lowClock ? 0.11 : 0);
+  if (ent >= 0.72 || lowClock) {
+    tEff = Math.max(tEff, MAIA_COMPLEX_TEMP_MIN);
+  }
+  return clamp(tEff * driftMult, 0.88, 1.38);
+}
+
+export function evaluateStockfishVetoV48(
+  bestCp: number,
+  candCp: number,
+  maiaProb: number,
+  isTimeScramble = false,
+  guards?: {
+    causesStalemate?: boolean;
+    causesThreefold?: boolean;
+    causesFiftyMove?: boolean;
+    allowsMateIn2?: boolean;
+  }
+): { decision: 'HARD_VETO' | 'ALLOW_NATURAL' | 'ALLOW_SOFT'; wpLoss: number; vetoed: boolean } {
+  const wpLoss = computeWpLoss(bestCp, candCp);
+  const mp = Math.max(0, Number(maiaProb) || 0);
+  if (
+    (Number(bestCp) || 0) >= 300 &&
+    Boolean(
+      guards?.causesStalemate ||
+        guards?.causesThreefold ||
+        guards?.causesFiftyMove ||
+        guards?.allowsMateIn2
+    )
+  ) {
+    return { decision: 'HARD_VETO', wpLoss, vetoed: true };
+  }
+  if (!isTimeScramble && wpLoss > WP_HARD_VETO_LOSS && mp < WP_HARD_VETO_MAIA_PROB) {
+    return { decision: 'HARD_VETO', wpLoss, vetoed: true };
+  }
+  if (mp >= WP_NATURAL_MAIA_PROB && wpLoss >= WP_NATURAL_MISTAKE_MIN && wpLoss <= WP_NATURAL_MISTAKE_MAX) {
+    return { decision: 'ALLOW_NATURAL', wpLoss, vetoed: false };
+  }
+  return { decision: 'ALLOW_SOFT', wpLoss, vetoed: false };
+}
+
+export function shouldApplyHorizonBlindness(
+  eval1Cp: number,
+  eval2Cp: number,
+  maiaP1: number,
+  effectiveElo: number,
+  rngU: number
+): { triggered: boolean; missProb: number; gapCp: number } {
+  const gapCp = Math.abs((Number(eval1Cp) || 0) - (Number(eval2Cp) || 0));
+  if (gapCp < HORIZON_BLIND_EVAL_GAP_CP || (Number(maiaP1) || 0) >= HORIZON_BLIND_MAIA_P1_MAX) {
+    return { triggered: false, missProb: 0, gapCp };
+  }
+  const missProb = clamp(0.72 - ((Number(effectiveElo) || 2000) - 1400) / 2200, 0.22, 0.68);
+  return { triggered: rngU < missProb, missProb, gapCp };
+}
+
+export function selectCalibratedMoveV48(opts: {
+  candidates: CalibratedCandidateInput[];
+  targetElo?: number;
+  gameId?: string;
+  ply?: number;
+  secsLeft?: number;
+  totalSecs?: number;
+  normalizedEntropy?: number;
+  tilt?: number;
+  myCp?: number;
+  formProfile?: GameSessionProfile;
+  rng?: () => number;
+}) {
+  const targetElo = opts.targetElo ?? 2000;
+  const gameId = opts.gameId ?? 'g-1';
+  const ply = opts.ply ?? 16;
+  const prof = opts.formProfile || createGameSessionProfile(gameId, targetElo);
+  const rng = opts.rng || mulberry32(fnv1aUint32(`shiro-v48-mv|${gameId}|${Math.trunc(ply)}`));
+  const eloEff = computeEffectiveMaiaElo(targetElo, prof.formEloOffset);
+  const isScramble = (opts.secsLeft ?? 180) < 10;
+  const tempEff = computeCalibratedMaiaTemp({
+    targetElo,
+    normalizedEntropy: opts.normalizedEntropy ?? 0.7,
+    secsLeft: opts.secsLeft ?? 180,
+    totalSecs: opts.totalSecs ?? 180,
+    focusDrift: prof.focusDrift,
+    tilt: opts.tilt ?? 0,
+    ply,
+    myCp: opts.myCp ?? 0,
+    formEloOffset: prof.formEloOffset,
+  });
+
+  const cands = opts.candidates;
+  let bestCp = -Infinity;
+  for (const c of cands) {
+    if (c.cp > bestCp) bestCp = c.cp;
+  }
+  const sortedByCp = cands.map((_, i) => i).sort((a, b) => cands[b].cp - cands[a].cp);
+  const top1I = sortedByCp[0];
+  const top2I = sortedByCp.length > 1 ? sortedByCp[1] : top1I;
+  const hb = shouldApplyHorizonBlindness(cands[top1I].cp, cands[top2I].cp, cands[top1I].maiaProb, eloEff, rng());
+  const skillN = clamp((eloEff - 1400) / 1100, 0, 1.1);
+  const driftPen = prof.focusDrift === 'SHARP_FOCUS' ? 6.4 : prof.focusDrift === 'SLOPPY_FATIGUED' ? 0.0 : 1.2;
+  const pen = Math.max(0, (0.3 + 1.2 * skillN) * driftPen * 6.0);
+
+  const kept: Array<{ idx: number; cp: number; wpLoss: number; w: number }> = [];
+  let vetoedCount = 0;
+  for (let i = 0; i < cands.length; i++) {
+    const cpI = cands[i].cp;
+    const mpI = Math.max(1e-6, cands[i].maiaProb);
+    const v = evaluateStockfishVetoV48(bestCp, cpI, mpI, isScramble);
+    if (i !== top1I && v.vetoed) {
+      vetoedCount++;
+      continue;
+    }
+    if (hb.triggered && i === top1I && cands.length > 1) {
+      continue;
+    }
+    const score = Math.log(mpI) - v.wpLoss * pen;
+    kept.push({ idx: i, cp: cpI, wpLoss: v.wpLoss, w: Math.exp(clamp(score / tempEff, -30, 30)) });
+  }
+  if (kept.length === 0) {
+    kept.push({ idx: top1I, cp: cands[top1I].cp, wpLoss: 0, w: 1 });
+  }
+  kept.sort((a, b) => b.w - a.w);
+  const z = kept.reduce((s, x) => s + x.w, 0) || 1;
+  const nuc: Array<{ idx: number; cp: number; wpLoss: number; pr: number }> = [];
+  let cum = 0;
+  for (const item of kept) {
+    const pr = item.w / z;
+    nuc.push({ idx: item.idx, cp: item.cp, wpLoss: item.wpLoss, pr });
+    cum += pr;
+    if (cum >= MAIA_TOP_P) break;
+  }
+  const nz = nuc.reduce((s, x) => s + x.pr, 0) || 1;
+  let r = rng() * nz;
+  let picked = nuc[0];
+  for (const item of nuc) {
+    r -= item.pr;
+    if (r <= 0) {
+      picked = item;
+      break;
+    }
+  }
+  const rankByCp = sortedByCp.indexOf(picked.idx);
+  return {
+    uci: cands[picked.idx].uci,
+    index: picked.idx,
+    wpLoss: picked.wpLoss,
+    acplCp: Math.max(0, bestCp - picked.cp),
+    isTop1: rankByCp === 0,
+    isTop2: rankByCp <= 1,
+    isTop3: rankByCp <= 2,
+    tempEff,
+    topP: MAIA_TOP_P,
+    vetoedCount,
+    horizonBlindTriggered: hb.triggered,
+    effectiveMaiaElo: eloEff,
+    formEloOffset: prof.formEloOffset,
+    focusDrift: prof.focusDrift,
+  };
+}
+
+export function runHumanLikenessBenchmarkV48(opts?: {
+  numGames?: number;
+  targetElo?: number;
+  movesPerGame?: number;
+}): HumanLikenessBenchmarkResult {
+  const numGames = Math.max(1, Math.trunc(opts?.numGames ?? 20));
+  const targetElo = opts?.targetElo ?? 2000;
+  const movesPerGame = Math.max(1, Math.trunc(opts?.movesPerGame ?? 20));
+  const templates: Array<{ evals: number[]; probs: number[]; ent: number; ply: number; myCp: number }> = [
+    { evals: [0, -10, -22, -40, -64, -95, -135, -205], probs: [0.34, 0.19, 0.13, 0.10, 0.08, 0.06, 0.05, 0.05], ent: 0.68, ply: 16, myCp: 15 },
+    { evals: [0, -16, -34, -58, -88, -125, -172, -255], probs: [0.27, 0.17, 0.14, 0.12, 0.10, 0.08, 0.06, 0.06], ent: 0.78, ply: 22, myCp: -10 },
+    { evals: [0, -145, -165, -190, -220, -255, -305, -430], probs: [0.12, 0.25, 0.19, 0.14, 0.10, 0.08, 0.06, 0.06], ent: 0.86, ply: 28, myCp: 35 },
+    { evals: [0, -6, -15, -30, -50, -78, -118, -180], probs: [0.38, 0.18, 0.13, 0.10, 0.08, 0.05, 0.04, 0.04], ent: 0.58, ply: 12, myCp: 20 },
+    { evals: [310, 282, 245, 208, 172, 130, 82, -25], probs: [0.29, 0.17, 0.14, 0.12, 0.10, 0.08, 0.06, 0.04], ent: 0.74, ply: 36, myCp: 310 },
+    { evals: [0, -18, -38, -65, -98, -138, -190, -290], probs: [0.26, 0.17, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06], ent: 0.85, ply: 54, myCp: -15 },
+    { evals: [0, -14, -30, -52, -78, -110, -155, -225], probs: [0.21, 0.20, 0.16, 0.13, 0.11, 0.08, 0.06, 0.05], ent: 0.76, ply: 24, myCp: 0 },
+    { evals: [0, -12, -25, -45, -72, -108, -150, -230], probs: [0.31, 0.18, 0.14, 0.11, 0.09, 0.07, 0.05, 0.05], ent: 0.70, ply: 30, myCp: 25 },
+  ];
+
+  let t1 = 0;
+  let t2 = 0;
+  let t3 = 0;
+  let totalMoves = 0;
+  let acplSumCp = 0;
+  const gameAccuracies: number[] = [];
+  const profileCounts: Record<GameFocusDrift, number> = {
+    SHARP_FOCUS: 0,
+    NORMAL_HUMAN: 0,
+    SLOPPY_FATIGUED: 0,
+  };
+
+  for (let g = 1; g <= numGames; g++) {
+    const gid = `shiro-g-${g}`;
+    const prof = createGameSessionProfile(gid, targetElo);
+    profileCounts[prof.focusDrift] = (profileCounts[prof.focusDrift] || 0) + 1;
+    const rng = mulberry32(fnv1aUint32(`shiro-bench-mv|${g}|${Math.trunc(targetElo)}`));
+    let tilt = prof.focusDrift === 'SLOPPY_FATIGUED' ? 5.0 : 0.0;
+    const gWpls: number[] = [];
+    for (let m = 0; m < movesPerGame; m++) {
+      const tpl = templates[(m * 3 + g * 5) % templates.length];
+      const cands: CalibratedCandidateInput[] = tpl.evals.map((cp, i) => ({
+        uci: `m${i}`,
+        cp: i === 0 ? cp : tpl.evals[0] + Math.round((cp - tpl.evals[0]) * 0.8),
+        maiaProb: i <= 2 ? tpl.probs[i] : tpl.probs[i] * 1.4,
+      }));
+      const res = selectCalibratedMoveV48({
+        candidates: cands,
+        targetElo,
+        gameId: gid,
+        ply: tpl.ply,
+        secsLeft: 180,
+        totalSecs: 180,
+        normalizedEntropy: tpl.ent,
+        tilt,
+        myCp: tpl.myCp,
+        formProfile: prof,
+        rng,
+      });
+      if (res.isTop1) t1++;
+      if (res.isTop2) t2++;
+      if (res.isTop3) t3++;
+      totalMoves++;
+      acplSumCp += res.acplCp;
+      gWpls.push(res.wpLoss);
+      if (res.wpLoss >= 0.08) tilt = clamp(tilt + 1.5, 0, 10);
+    }
+    const accSum = gWpls.reduce(
+      (s, w) => s + clamp(103.1668 * Math.exp(-0.04354 * (w * 100)) - 3.1669, 0, 100),
+      0
+    );
+    gameAccuracies.push(Math.round((accSum / gWpls.length) * 1e6) / 1e6);
+  }
+
+  const meanGameAccuracy =
+    Math.round((gameAccuracies.reduce((s, a) => s + a, 0) / gameAccuracies.length) * 1e6) / 1e6;
+  const varAcc = gameAccuracies.reduce((s, a) => s + (a - meanGameAccuracy) ** 2, 0) / gameAccuracies.length;
+  return {
+    version: MAIA_CALIB_VERSION,
+    numGames,
+    movesPerGame,
+    targetElo: Math.trunc(targetElo),
+    top1Pct: (100 * t1) / totalMoves,
+    top2Pct: (100 * t2) / totalMoves,
+    top3Pct: (100 * t3) / totalMoves,
+    avgAcplPawns: acplSumCp / totalMoves / 100,
+    meanGameAccuracy,
+    consistencyStd: Math.round(Math.sqrt(varAcc) * 1e6) / 1e6,
+    minGameAccuracy: Math.min(...gameAccuracies),
+    maxGameAccuracy: Math.max(...gameAccuracies),
+    gameAccuracies,
+    profileCounts,
+  };
+}
+
 
 

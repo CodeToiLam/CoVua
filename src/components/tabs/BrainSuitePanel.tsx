@@ -4,10 +4,12 @@ import {
   Code2,
   Heart,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Zap,
 } from 'lucide-react';
+import type { MatchFairPlaySnapshot, SideFairPlayReport } from '../../engine/fairPlayMonitor';
 import {
   BrainSoulPersistedState,
   GambitBranchKey,
@@ -36,7 +38,12 @@ import {
 } from '../../engine/shiroRelationalMemory';
 import type { PostGameReviewData } from '../../engine/shiroCoachReactor';
 import { AdaptiveMemoryData, formatAdaptiveDashboardText } from '../../engine/sigmaDriftCursor';
-import { HumanLikenessAudit } from '../../engine/humanMimicry';
+import {
+  HumanLikenessAudit,
+  MAIA_BASE_TEMP,
+  MAIA_TOP_P,
+  runHumanLikenessBenchmarkV48,
+} from '../../engine/humanMimicry';
 import { ShiroAvatarSvg } from '../board/ShiroCoachBubble';
 
 interface BrainSuitePanelProps {
@@ -60,6 +67,7 @@ interface BrainSuitePanelProps {
   onRefreshAll: () => void;
   onClearAllMemory: () => void;
   onOpenLocalExport: () => void;
+  fairPlaySnapshot?: MatchFairPlaySnapshot | null;
 }
 
 export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
@@ -83,6 +91,7 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
   onRefreshAll,
   onClearAllMemory,
   onOpenLocalExport,
+  fairPlaySnapshot = null,
 }) => {
   const moodDisplay = getCuteMoodDisplay(brainSoulState.soul, {
     isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
@@ -91,6 +100,11 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
   const memoryDashboardText = useMemo(
     () => formatAdaptiveDashboardText(adaptiveMemory),
     [adaptiveMemory]
+  );
+
+  const calibrationBench = useMemo(
+    () => runHumanLikenessBenchmarkV48({ numGames: 20, targetElo: 2000, movesPerGame: 20 }),
+    []
   );
 
   const bondRel = useMemo(
@@ -510,10 +524,16 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
                       : postGameMiniReview.outcome === 'loss'
                         ? 'excited'
                         : 'playful'
-                    : 'playful'
+                    : brainSoulState.soul.tilt >= 6.5 || facetState.facet === 'YANDERE_BERSERK'
+                      ? 'yandere'
+                      : facetState.facet === 'SLEEPY_DEREDERE'
+                        ? 'sleepy'
+                        : facetState.facet === 'COLD_PRODIGY'
+                          ? 'focused'
+                          : 'playful'
                 }
                 facet={facetState.facet}
-                size={40}
+                size={46}
               />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center justify-between gap-2">
@@ -618,6 +638,171 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Human-Likeness Telemetry Card (Calibration v4.8) */}
+          <div
+            className="rounded-2xl bg-[#131720] border border-[#38BDF8]/25 p-4 space-y-3"
+            data-testid="human-likeness-telemetry-card"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[#7DD3FC]">
+                  Chỉ số Giống Người (Human-Likeness Telemetry)
+                </div>
+                <div className="text-[10px] font-mono-num text-[#8E99AD]">
+                  Calibration v{calibrationBench.version} · {calibrationBench.numGames} ván · ~{calibrationBench.targetElo} Elo
+                </div>
+              </div>
+              <span className="shrink-0 px-2 py-0.5 rounded-md bg-[#0E2231] border border-[#38BDF8]/35 text-[10px] font-mono-num text-[#BAE6FD]">
+                T_base {MAIA_BASE_TEMP.toFixed(2)} · TopP {MAIA_TOP_P.toFixed(2)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-xl bg-[#0D111A] border border-[#EDEAE4]/8 p-2.5">
+                <div className="text-[10px] text-[#8E99AD]">Top-1 %</div>
+                <div className="font-mono-num text-base font-bold text-[#F6F2EA] mt-0.5">
+                  {calibrationBench.top1Pct.toFixed(1)}%
+                </div>
+                <div className="text-[10px] font-mono-num text-[#6EE7B7]">Chuẩn 33–43%</div>
+              </div>
+              <div className="rounded-xl bg-[#0D111A] border border-[#EDEAE4]/8 p-2.5">
+                <div className="text-[10px] text-[#8E99AD]">ACPL trung bình</div>
+                <div className="font-mono-num text-base font-bold text-[#F6F2EA] mt-0.5">
+                  {calibrationBench.avgAcplPawns.toFixed(2)}
+                </div>
+                <div className="text-[10px] font-mono-num text-[#6EE7B7]">Chuẩn 0.31–0.46</div>
+              </div>
+              <div className="rounded-xl bg-[#0D111A] border border-[#EDEAE4]/8 p-2.5">
+                <div className="text-[10px] text-[#8E99AD]">Độ lệch phong độ</div>
+                <div className="font-mono-num text-base font-bold text-[#F6F2EA] mt-0.5">
+                  {calibrationBench.consistencyStd.toFixed(2)}
+                </div>
+                <div className="text-[10px] font-mono-num text-[#6EE7B7]">Chuẩn 6.0–9.5</div>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-mono-num text-[#94A3B8]">
+                <span>
+                  Top-2: {calibrationBench.top2Pct.toFixed(1)}% · Top-3: {calibrationBench.top3Pct.toFixed(1)}%
+                </span>
+                <span>
+                  S:{calibrationBench.profileCounts.SHARP_FOCUS} · N:{calibrationBench.profileCounts.NORMAL_HUMAN} · L:{calibrationBench.profileCounts.SLOPPY_FATIGUED}
+                </span>
+              </div>
+              <div className="flex items-end gap-0.5 h-8 px-1 py-1 rounded-lg bg-[#0D111A] border border-[#EDEAE4]/8">
+                {calibrationBench.gameAccuracies.map((acc, idx) => {
+                  const pct = Math.max(12, Math.min(100, ((acc - 60) / 40) * 100));
+                  const barColor =
+                    acc >= 90 ? 'bg-[#10B981]/80' : acc >= 80 ? 'bg-[#38BDF8]/75' : 'bg-[#F59E0B]/80';
+                  return (
+                    <div
+                      key={idx}
+                      title={`Ván #${idx + 1}: ${acc.toFixed(1)}%`}
+                      className={`flex-1 rounded-t-[2px] ${barColor}`}
+                      style={{ height: `${pct}%` }}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Real-Time Fair-Play / Anti-Cheat Scoring Engine (Irwin + Kaladin inspired) */}
+          {fairPlaySnapshot && (() => {
+            const riskStyle = (risk: SideFairPlayReport['riskLevel']) => {
+              if (risk === 'HIGH') return 'bg-[#2A1219] border-[#EF4444]/60 text-[#FCA5A5]';
+              if (risk === 'ELEVATED') return 'bg-[#2A1D12] border-[#F97316]/55 text-[#FDBA74]';
+              if (risk === 'MODERATE') return 'bg-[#242012] border-[#EAB308]/50 text-[#FDE047]';
+              if (risk === 'LOW') return 'bg-[#0F261F] border-[#10B981]/45 text-[#6EE7B7]';
+              return 'bg-[#171C26] border-[#EDEAE4]/15 text-[#94A3B8]';
+            };
+            const renderSide = (label: string, rep: SideFairPlayReport) => (
+              <div key={rep.side} className="rounded-xl bg-[#0D111A] border border-[#EDEAE4]/8 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-bold text-[#F6F2EA] truncate">{label}</span>
+                  <span className={`font-mono-num text-[9.5px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap ${riskStyle(rep.riskLevel)}`}>
+                    {rep.riskLevel === 'INSUFFICIENT_DATA' ? `MẪU ${rep.effectiveSamples}` : rep.riskLevel}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between font-mono-num">
+                  <div>
+                    <span className="text-[10px] text-[#8E99AD] mr-1">Giống người</span>
+                    <span className="text-sm font-bold text-[#6EE7B7]">{rep.humanLikenessScore}%</span>
+                  </div>
+                  <div className="text-[10px] text-[#FCA5A5]">
+                    Nghi vấn <strong>{rep.suspicionScore}%</strong>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-mono-num">
+                    <span className="text-[#94A3B8]">Irwin (PV/CPL)</span>
+                    <span className="text-[#E2E8F0]">{rep.irwin.score} · T1 {Math.round(rep.irwin.top1Rate * 100)}% · {rep.irwin.acplCp.toFixed(0)}cp</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[#18181b] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#6366f1] transition-all duration-300"
+                      style={{ width: `${Math.max(2, rep.irwin.score)}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-mono-num">
+                    <span className="text-[#94A3B8]">Kaladin (Nhịp)</span>
+                    <span className="text-[#E2E8F0]">{rep.kaladin.score} · CV {rep.kaladin.timeCv.toFixed(2)} · r {rep.kaladin.complexityCorrelation.toFixed(2)}</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[#18181b] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#f59e0b] transition-all duration-300"
+                      style={{ width: `${Math.max(2, rep.kaladin.score)}%` }}
+                    />
+                  </div>
+                </div>
+                {rep.flags.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {rep.flags.slice(0, 3).map((fl) => (
+                      <span
+                        key={fl.code}
+                        title={fl.detail}
+                        className={`text-[9.5px] px-1.5 py-0.5 rounded border ${
+                          fl.severity === 'high'
+                            ? 'bg-[#2A1219] border-[#EF4444]/40 text-[#FCA5A5]'
+                            : 'bg-[#1F1A12] border-[#F59E0B]/35 text-[#FDE68A]'
+                        }`}
+                      >
+                        {fl.label}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+            return (
+              <div
+                className="rounded-2xl bg-[#131720] border border-[#6366f1]/30 p-4 space-y-3"
+                data-testid="fair-play-monitor-card"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldAlert className="w-4 h-4 text-[#818cf8] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#E0E7FF] truncate">
+                        Fair-Play &amp; Suspicion Engine (Irwin + Kaladin)
+                      </div>
+                      <div className="text-[10px] font-mono-num text-[#8E99AD] truncate">
+                        Match: {fairPlaySnapshot.matchId} · Conf P:{Math.round(fairPlaySnapshot.player.confidence * 100)}% / B:{Math.round(fairPlaySnapshot.bot.confidence * 100)}%
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {renderSide('Bạn (Player)', fairPlaySnapshot.player)}
+                  {renderSide('Shiro (Bot)', fairPlaySnapshot.bot)}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Ebbinghaus Traps */}
           <div className="rounded-2xl bg-[#131720] border border-[#10B981]/22 p-4 space-y-2.5" data-testid="remembered-traps-list">

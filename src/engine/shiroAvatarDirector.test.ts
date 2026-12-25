@@ -5,11 +5,15 @@ import {
   AVATAR_BLINK_MAX_MS,
   AVATAR_BLINK_MIN_MS,
   AVATAR_CLIP_COUNT,
+  AVATAR_STICKER_COUNT,
   AVATAR_TALK_HOLD_MS,
   computeBlinkIntervalMs,
   detectFxFromText,
+  resolveDynamicAvatarState,
+  resolveExpressionSticker,
   resolveMouthShape,
   resolveReactionClipId,
+  SHIRO_STICKER_FILENAMES,
   ShiroAvatarDirector,
   TIER_IDLE,
   TIER_REACTION,
@@ -82,4 +86,93 @@ test('Blink interval, reaction resolver, mouth visemes, and Katana FX tags', () 
     wave: false,
     glitch: true,
   });
+});
+
+test('Expression stickers map all 12 transparent PNGs across mood, thinking, talking, and reactions', () => {
+  const allFiles = Object.values(SHIRO_STICKER_FILENAMES);
+  assert.equal(allFiles.length, AVATAR_STICKER_COUNT);
+  assert.equal(new Set(allFiles).size, 12);
+  for (const fn of allFiles) {
+    assert.ok(fn.endsWith('.png'), `Expected .png sticker, got ${fn}`);
+  }
+
+  assert.equal(resolveExpressionSticker({ facet: 'SLEEPY_DEREDERE' }), '01_sleepy_rest.png');
+  assert.equal(resolveExpressionSticker({ facet: 'SLEEPY_DEREDERE', isBlinking: true }), '07_dozing.png');
+  assert.equal(resolveExpressionSticker({ facet: 'TRICKSTER', isThinking: true }), '02_thinking.png');
+  assert.equal(resolveExpressionSticker({ facet: 'TRICKSTER' }), '03_warm_smile.png');
+  assert.equal(resolveExpressionSticker({ facet: 'TRICKSTER', isTalking: true }), '04_giggle.png');
+  assert.equal(resolveExpressionSticker({ facet: 'TRICKSTER', mood: 'shocked' }), '05_shocked.png');
+  assert.equal(
+    resolveExpressionSticker({ facet: 'TRICKSTER', isTalking: true, text: 'Wait, really?' }),
+    '06_confused.png'
+  );
+  assert.equal(
+    resolveExpressionSticker({ facet: 'TRICKSTER', isTalking: true, text: '[HESITATE] Hmm' }),
+    '06_confused.png'
+  );
+  assert.equal(
+    resolveExpressionSticker({ facet: 'SLEEPY_DEREDERE', isTalking: true }),
+    '08_shy_blush.png'
+  );
+  assert.equal(resolveExpressionSticker({ facet: 'YANDERE_BERSERK' }), '09_pout.png');
+  assert.equal(
+    resolveExpressionSticker({ facet: 'TRICKSTER', activeReaction: 'react_defeat_glitch' }),
+    '10_teary_sad.png'
+  );
+  assert.equal(resolveExpressionSticker({ facet: 'COLD_PRODIGY' }), '11_focused.png');
+  assert.equal(
+    resolveExpressionSticker({ facet: 'TRICKSTER', activeReaction: 'react_gambit_brilliant' }),
+    '12_smug_thumbs_up.png'
+  );
+  assert.equal(
+    resolveExpressionSticker({ facet: 'TRICKSTER', mood: 'impressed' }),
+    '12_smug_thumbs_up.png'
+  );
+});
+
+test('resolveDynamicAvatarState dynamically switches expressions across live game contexts', () => {
+  const win = resolveDynamicAvatarState({ facet: 'TRICKSTER', gameOutcome: 'shiro_win' });
+  assert.equal(win.contextTag, 'game_win');
+  assert.equal(win.reactionClipId, 'react_victory_smug');
+  assert.equal(win.stickerFile, '12_smug_thumbs_up.png');
+
+  const loss = resolveDynamicAvatarState({ facet: 'TRICKSTER', gameOutcome: 'shiro_loss' });
+  assert.equal(loss.contextTag, 'game_loss');
+  assert.equal(loss.reactionClipId, 'react_defeat_glitch');
+  assert.equal(loss.stickerFile, '10_teary_sad.png');
+
+  const panic = resolveDynamicAvatarState({ facet: 'TRICKSTER', shiroSecsLeft: 10 });
+  assert.equal(panic.contextTag, 'time_scramble');
+  assert.equal(panic.stickerFile, '05_shocked.png');
+
+  const thinking = resolveDynamicAvatarState({ facet: 'TRICKSTER', isThinking: true });
+  assert.equal(thinking.contextTag, 'thinking');
+  assert.equal(thinking.stickerFile, '02_thinking.png');
+
+  const winning = resolveDynamicAvatarState({ facet: 'TRICKSTER', shiroEval: 3.4 });
+  assert.equal(winning.contextTag, 'winning_smug');
+  assert.equal(winning.stickerFile, '12_smug_thumbs_up.png');
+
+  const losing = resolveDynamicAvatarState({ facet: 'TRICKSTER', shiroEval: -1.9 });
+  assert.equal(losing.contextTag, 'losing_worried');
+  assert.equal(losing.stickerFile, '06_confused.png');
+
+  const selfBlunder = resolveDynamicAvatarState({
+    facet: 'TRICKSTER',
+    lastMoveSym: '??',
+    lastMoveByShiro: true,
+    shiroEval: -2.2,
+  });
+  assert.equal(selfBlunder.contextTag, 'self_blunder');
+  assert.equal(selfBlunder.stickerFile, '10_teary_sad.png');
+
+  const playerBlunder = resolveDynamicAvatarState({
+    facet: 'TRICKSTER',
+    lastMoveSym: '??',
+    lastMoveByShiro: false,
+    shiroEval: 2.5,
+  });
+  assert.equal(playerBlunder.contextTag, 'blunder_taunt');
+  assert.equal(playerBlunder.reactionClipId, 'react_player_blunder_taunt');
+  assert.equal(playerBlunder.stickerFile, '04_giggle.png');
 });

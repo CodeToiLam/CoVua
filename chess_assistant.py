@@ -34,7 +34,7 @@ except Exception:
 # ---------------------------------------------------------------------------------
 from ctypes import wintypes
 from datetime import datetime
-from collections import deque
+from collections import deque, OrderedDict
 
 import numpy as np
 import cv2
@@ -73,6 +73,10 @@ try:
     import shiro_avatar_director as _shiro_avatar
 except Exception:
     _shiro_avatar = None
+try:
+    import fair_play_monitor as _fair_play
+except Exception:
+    _fair_play = None
 import webbrowser
 from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox, QTabWidget, QSlider, QFileDialog, QProgressBar, QFrame, QGridLayout, QScrollArea, QSplitter, QSizeGrip
 from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QSize, QTimer, pyqtSignal, QObject
@@ -82,7 +86,23 @@ from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPain
 # 1. CẤU HÌNH & TIỆN ÍCH HỆ THỐNG
 # ==============================================================================
 BOARD_SIZE_PX = 512
-BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+def _resolve_runtime_base_dir() -> str:
+    exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    nested = os.path.join(exe_dir, "build")
+    if os.path.isdir(nested):
+        for marker in (
+            "memory.db",
+            "chess_overlay_config.json",
+            "maia3_models",
+            "stockfish-windows-x86-64-universal.exe",
+            "chess_assistant.py",
+        ):
+            if os.path.exists(os.path.join(nested, marker)):
+                return nested
+    return exe_dir
+
+
+BASE_DIR = _resolve_runtime_base_dir()
 CONFIG_FILE = os.path.join(BASE_DIR, "chess_overlay_config.json")
 START_STATE = (chess.BB_RANK_1 | chess.BB_RANK_2, chess.BB_RANK_7 | chess.BB_RANK_8)
 CENTER_SQUARES = {chess.D4, chess.E4, chess.D5, chess.E5}
@@ -430,7 +450,8 @@ class AdaptiveMemory:
         self._lock = threading.Lock()
         self.conn = None
         try:
-            self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self.conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+            self.conn.execute("PRAGMA busy_timeout=5000;")
             with self._lock:
                 self.migrate_schema()
         except Exception:
@@ -1336,6 +1357,16 @@ class AdaptiveMemory:
                 ).fetchone()
             if not row:
                 return default
+            try:
+                parsed_accs = json.loads(row[6] or "[]")
+                recent_accs = parsed_accs if isinstance(parsed_accs, list) else []
+            except Exception:
+                recent_accs = []
+            try:
+                parsed_bcds = json.loads(row[7] or "{}")
+                bark_cooldowns = parsed_bcds if isinstance(parsed_bcds, dict) else {}
+            except Exception:
+                bark_cooldowns = {}
             return {
                 "tilt": max(0.0, min(10.0, float(row[0] or 0.0))),
                 "confidence": max(0.0, min(10.0, float(row[1] if row[1] is not None else 4.5))),
@@ -1343,8 +1374,8 @@ class AdaptiveMemory:
                 "win_streak": int(row[3] or 0),
                 "games_in_session": int(row[4] or 0),
                 "last_played_at": float(row[5] or 0.0),
-                "recent_accs": json.loads(row[6] or "[]"),
-                "bark_cooldowns": json.loads(row[7] or "{}"),
+                "recent_accs": recent_accs,
+                "bark_cooldowns": bark_cooldowns,
             }
         except Exception:
             return default
@@ -1380,7 +1411,8 @@ class AdaptiveMemory:
                 row = self.conn.execute("SELECT state_json FROM neural_state WHERE id=1").fetchone()
             if not row or not row[0]:
                 return {}
-            return json.loads(row[0])
+            parsed = json.loads(row[0])
+            return parsed if isinstance(parsed, dict) else {}
         except Exception:
             return {}
 
@@ -1970,7 +2002,11 @@ class StockfishCore:
     def search_multipv(self, board: chess.Board, depth: int, time_limit: float, multipv: int, should_abort=None) -> list:
         """Chạy Stockfish MultiPV và trả về danh sách EngineCandidate(move, ponder, eval_white, mate)."""
         cands = []
-        with self.lock:
+        acquired = self.lock.acquire(timeout=max(1.5, float(time_limit) + 1.5))
+        if not acquired:
+            self.last_error = "Stockfish busy timeout"
+            return cands
+        try:
             self.cancel.clear()
             if should_abort and should_abort():
                 return cands
@@ -1979,14 +2015,18 @@ class StockfishCore:
             if self.engine is not None:
                 try:
                     pv_map, t0 = {}, time.perf_counter()
+                    hard_cap = max(1.2, float(time_limit) + 1.2)
                     self.last_top_pv = []
                     with self.engine.analysis(board, chess.engine.Limit(depth=depth, time=time_limit), multipv=multipv) as an:
                         for info in an:
                             if "pv" in info and "score" in info:
                                 pv_map[info.get("multipv", 1)] = info
+                            elapsed = time.perf_counter() - t0
                             if (self.cancel.is_set() or (should_abort and should_abort())) and pv_map:
                                 break
-                            if (time.perf_counter() - t0) >= (time_limit + 0.35) and pv_map:
+                            if elapsed >= (time_limit + 0.35) and pv_map:
+                                break
+                            if elapsed >= hard_cap:
                                 break
                     if 1 in pv_map:
                         self.last_top_pv = list(pv_map[1].get("pv", [])[:5])
@@ -2003,6 +2043,8 @@ class StockfishCore:
                             ))
                 except Exception:
                     self._kill_unlocked()
+        finally:
+            self.lock.release()
         return cands
 
     def eval_specific_moves(self, board: chess.Board, moves: list, depth: int = 10, time_limit: float = 0.06, should_abort=None) -> list:
@@ -2037,7 +2079,14 @@ class StockfishCore:
                             (cp / 100.0) if cp is not None else 0.0, sc.mate()
                         ))
             except Exception:
-                pass
+                proc_obj = getattr(getattr(self.engine, "protocol", None), "transport", None)
+                proc_rc = None
+                try:
+                    proc_rc = proc_obj.get_returncode() if proc_obj is not None and hasattr(proc_obj, "get_returncode") else None
+                except Exception:
+                    proc_rc = -1
+                if proc_rc is not None:
+                    self._kill_unlocked()
         return cands
 
     def quick_eval_white(self, board: chess.Board) -> float | None:
@@ -2192,7 +2241,7 @@ def _install_builtin_hf_hub_shim(default_model_dir: str):
 
 
 _INLINE_MAIA_BRIDGE_CODE = r"""
-import os, sys, json, math, glob, types, shutil, urllib.request
+import os, sys, json, math, glob, re, types, shutil, urllib.request
 from collections import deque
 from functools import lru_cache
 
@@ -2318,18 +2367,42 @@ def main():
             try:
                 req = json.loads(line)
                 req_id = int(req.get("id", 0))
-                b_c = chess.Board(req["fen"])
-                for u in req.get("moves", []):
-                    mv = chess.Move.from_uci(u)
-                    if mv in b_c.legal_moves:
-                        b_c.push(mv)
+                init_fen = str(req.get("initial_fen") or req.get("fen") or "startpos").replace("\r", " ").replace("\n", " ").strip()
+                if init_fen.lower() in ("", "startpos"):
+                    b_c = chess.Board()
+                else:
+                    try:
+                        b_c = chess.Board(init_fen)
+                    except Exception:
+                        b_c = chess.Board(str(req.get("fen") or chess.STARTING_FEN))
+                hist_ucis = req.get("move_history_uci")
+                seq_ucis = hist_ucis if isinstance(hist_ucis, list) and hist_ucis else req.get("moves", [])
+                for u in seq_ucis:
+                    u_s = str(u).strip().lower()
+                    if not re.match(r"^[a-h][1-8][a-h][1-8][qrbn]?$", u_s):
+                        continue
+                    try:
+                        mv = chess.Move.from_uci(u_s)
+                        if mv in b_c.legal_moves:
+                            b_c.push(mv)
+                    except Exception:
+                        pass
                 revs = [b_c.fen()]
                 tmp = b_c.copy()
                 while tmp.move_stack and len(revs) < 8:
                     tmp.pop()
                     revs.append(tmp.fen())
                 ht = deque((_cached_tokenize(f_s) for f_s in reversed(revs)), maxlen=8)
-                self_elo = int(_clamp(req.get("elo", 1950), 1100, 2600))
+                raw_elo = float(req.get("elo", 2000))
+                if req.get("effective_elo") is not None:
+                    self_elo = int(_clamp(req.get("effective_elo"), 1100, 2600))
+                else:
+                    t_e = _clamp(raw_elo, 800.0, 2600.0)
+                    if t_e < 2200.0:
+                        shift_e = 150.0 + 100.0 * _clamp((2200.0 - t_e) / 1000.0, 0.0, 1.0)
+                    else:
+                        shift_e = max(0.0, 150.0 * (1.0 - (t_e - 2200.0) / 400.0))
+                    self_elo = int(round(_clamp(t_e + shift_e, 1100.0, 2600.0)))
                 oppo_elo = int(_clamp(req.get("oppo_elo", self_elo), 1100, 2600))
                 total_secs = float(req.get("total_secs", 180.0))
                 secs_left = float(req.get("secs_left", 180.0))
@@ -2350,7 +2423,21 @@ def main():
                     continue
                 sub_logits = logits.float()[0, idx]
                 raw_logits = [round(float(x), 4) for x in sub_logits.tolist()]
-                temp = 0.95 if b_c.fullmove_number <= 6 else 0.82
+                # Calibrated non-greedy softmax temperature (v4.8: never 0/argmax)
+                if req.get("temp_eff") is not None:
+                    temp = _clamp(float(req.get("temp_eff")), 0.88, 1.38)
+                else:
+                    raw_p = torch.softmax(sub_logits, dim=-1).tolist()
+                    top5_p = sorted([p for p in raw_p if p > 0.0], reverse=True)[:5]
+                    ent_n = 0.5
+                    if len(top5_p) >= 2:
+                        s5 = sum(top5_p) or 1.0
+                        ent_n = _clamp(-sum((p / s5) * math.log(max(1e-12, p / s5)) for p in top5_p) / math.log(len(top5_p)), 0.0, 1.0)
+                    low_clk = secs_left < 25.0 or (secs_left / max(10.0, total_secs)) < 0.14
+                    temp = 1.05 + _clamp((2150.0 - float(self_elo)) / 2600.0, -0.05, 0.12) + 0.18 * max(0.0, ent_n - 0.50) + (0.11 if low_clk else 0.0)
+                    if ent_n >= 0.72 or low_clk:
+                        temp = max(temp, 1.18)
+                    temp = _clamp(temp, 0.88, 1.30)
                 probs = [round(float(x), 5) for x in torch.softmax(sub_logits / temp, dim=-1).tolist()]
                 wdl = torch.softmax(val.float(), dim=-1)
                 ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
@@ -2392,7 +2479,9 @@ class MaiaPolicy:
         self._infer_busy = False
         self._req_counter = 0
         self._timeout_streak = 0
-        self._token_cache = {}
+        self._cache_lock = threading.Lock()
+        self._token_cache = OrderedDict()
+        self._pred_cache = OrderedDict()
 
     def start_background_load(self, on_done=None):
         if on_done is not None:
@@ -2541,18 +2630,31 @@ class MaiaPolicy:
         return False
 
     def _tokenize_cached(self, fen_str: str):
-        if fen_str in self._token_cache:
-            return self._token_cache[fen_str]
+        with self._cache_lock:
+            if fen_str in self._token_cache:
+                self._token_cache.move_to_end(fen_str)
+                return self._token_cache[fen_str]
         from maia3.dataset import tokenize_board
         tok = tokenize_board(chess.Board(fen_str))
-        if len(self._token_cache) > 2048:
-            self._token_cache.clear()
-        self._token_cache[fen_str] = tok
+        with self._cache_lock:
+            self._token_cache[fen_str] = tok
+            self._token_cache.move_to_end(fen_str)
+            while len(self._token_cache) > 512:
+                self._token_cache.popitem(last=False)
         return tok
 
     def _infer_sync(self, board: chess.Board, elo: int, secs_left: float, total_secs: float, oppo_elo: int = None):
         if oppo_elo is None:
             oppo_elo = elo
+        try:
+            from human_logic import compute_effective_maia_elo as _eff_maia_elo_fn, compute_calibrated_maia_temp as _calib_temp_fn
+            eff_elo_mapped = int(_eff_maia_elo_fn(elo, 0.0))
+        except Exception:
+            _calib_temp_fn = None
+            _t_e = _clamp(float(elo), 800.0, 2600.0)
+            _shift_e = (150.0 + 100.0 * _clamp((2200.0 - _t_e) / 1000.0, 0.0, 1.0)) if _t_e < 2200.0 else max(0.0, 150.0 * (1.0 - (_t_e - 2200.0) / 400.0))
+            eff_elo_mapped = int(round(_clamp(_t_e + _shift_e, 1100.0, 2600.0)))
+
         if self.proc is not None:
             with self.proc_lock:
                 if self.proc.poll() is not None:
@@ -2564,12 +2666,22 @@ class MaiaPolicy:
                 while b_c.move_stack and len(moves) < 8:
                     moves.append(b_c.pop().uci())
                 moves.reverse()
+                b_root = board.copy()
+                while b_root.move_stack:
+                    b_root.pop()
+                init_fen = b_root.fen()
                 full_move_history_uci = [mv.uci() for mv in board.move_stack]
                 req = {
-                    "id": req_id, "fen": b_c.fen(), "moves": moves,
+                    "id": req_id,
+                    "fen": b_c.fen(),
+                    "initial_fen": init_fen,
+                    "moves": moves,
                     "move_history_uci": full_move_history_uci,
-                    "elo": elo, "oppo_elo": oppo_elo,
-                    "secs_left": secs_left, "total_secs": total_secs
+                    "elo": elo,
+                    "effective_elo": eff_elo_mapped,
+                    "oppo_elo": oppo_elo,
+                    "secs_left": secs_left,
+                    "total_secs": total_secs
                 }
                 self.proc.stdin.write(json.dumps(req) + "\n")
                 self.proc.stdin.flush()
@@ -2594,7 +2706,7 @@ class MaiaPolicy:
                 b_c.pop()
                 revs.append(b_c.fen())
             ht = deque((self._tokenize_cached(f_s) for f_s in reversed(revs)), maxlen=8)
-            eff_elo = int(_clamp(elo, 1100, 2600))
+            eff_elo = int(_clamp(eff_elo_mapped, 1100, 2600))
             eff_oppo = int(_clamp(oppo_elo, 1100, 2600))
             toks = get_historical_tokens(ht, self.cfg, base=float(total_secs), inc=0.0, clk_left_before=float(secs_left), clk_ponder=0.0).unsqueeze(0)
             el_s = torch.tensor([eff_elo], dtype=torch.long)
@@ -2612,7 +2724,26 @@ class MaiaPolicy:
                 return {}, {}, 0.0
             sub_logits = logits.float()[0, idx]
             raw_logits = sub_logits.tolist()
-            temp = 0.95 if board.fullmove_number <= 6 else 0.82
+            raw_p = torch.softmax(sub_logits, dim=-1).tolist()
+            top5_p = sorted([p for p in raw_p if p > 0.0], reverse=True)[:5]
+            ent_n = 0.5
+            if len(top5_p) >= 2:
+                s5 = sum(top5_p) or 1.0
+                ent_n = _clamp(-sum((p / s5) * math.log(max(1e-12, p / s5)) for p in top5_p) / math.log(len(top5_p)), 0.0, 1.0)
+            if _calib_temp_fn is not None:
+                temp = float(_calib_temp_fn(
+                    target_elo=float(elo),
+                    normalized_entropy=ent_n,
+                    secs_left=float(secs_left),
+                    total_secs=float(total_secs),
+                    ply=len(board.move_stack),
+                ))
+            else:
+                low_clk = secs_left < 25.0 or (secs_left / max(10.0, total_secs)) < 0.14
+                temp = 1.05 + _clamp((2150.0 - float(eff_elo)) / 2600.0, -0.05, 0.12) + 0.18 * max(0.0, ent_n - 0.50) + (0.11 if low_clk else 0.0)
+                if ent_n >= 0.72 or low_clk:
+                    temp = max(temp, 1.18)
+                temp = _clamp(temp, 0.88, 1.30)
             probs = torch.softmax(sub_logits / temp, dim=-1).tolist()
             wdl = torch.softmax(val.float(), dim=-1)
             ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
@@ -2623,12 +2754,17 @@ class MaiaPolicy:
         """Chạy Maia-3 bất đồng bộ song song với Stockfish để giảm 45% tổng độ trễ."""
         if not self.available or (self.model is None and self.proc is None):
             return None
-        cache_key = (board.board_fen(), int(board.turn), int(elo // 50))
+        hist_tail = tuple(mv.uci() for mv in board.move_stack[-7:])
+        cache_key = (board.board_fen(), int(board.turn), int(elo // 50), hist_tail)
+        if not hasattr(self, "_cache_lock"):
+            self._cache_lock = threading.Lock()
         if not hasattr(self, "_pred_cache"):
-            self._pred_cache = {}
-        if cache_key in self._pred_cache:
-            cached_val = self._pred_cache[cache_key]
-            return ("CACHED", cached_val)
+            self._pred_cache = OrderedDict()
+        with self._cache_lock:
+            if cache_key in self._pred_cache:
+                self._pred_cache.move_to_end(cache_key)
+                cached_val = self._pred_cache[cache_key]
+                return ("CACHED", cached_val)
         if self._infer_busy:
             return None
         self._infer_busy = True
@@ -2646,9 +2782,11 @@ class MaiaPolicy:
             res = payload.result(timeout=timeout)
             self._timeout_streak = 0
             if res and res[0]:
-                if len(self._pred_cache) > 64:
-                    self._pred_cache.clear()
-                self._pred_cache[kind] = res
+                with self._cache_lock:
+                    self._pred_cache[kind] = res
+                    self._pred_cache.move_to_end(kind)
+                    while len(self._pred_cache) > 512:
+                        self._pred_cache.popitem(last=False)
             return res
         except Exception:
             self._timeout_streak += 1
@@ -3898,13 +4036,13 @@ class ChessBrain:
                     t_lim, d_lim, mpv = 0.36, 18, 3
             else:
                 if secs_left < 18.0 or is_reflex:
-                    t_lim, d_lim, mpv = 0.08, 11, 3
+                    t_lim, d_lim, mpv = 0.08, 11, 4
                 elif secs_left < 45.0:
-                    t_lim, d_lim, mpv = 0.16, 13, 4
+                    t_lim, d_lim, mpv = 0.16, 13, 6
                 elif is_sharp:
-                    t_lim, d_lim, mpv = 0.32, 16, 5
+                    t_lim, d_lim, mpv = 0.34, 16, 8
                 else:
-                    t_lim, d_lim, mpv = 0.24, 15, 5
+                    t_lim, d_lim, mpv = 0.26, 15, 8
 
             cands = self.sf_core.search_multipv(board, depth=d_lim, time_limit=t_lim, multipv=mpv, should_abort=should_abort)
             pv_moves = list(getattr(self.sf_core, "last_top_pv", []))
@@ -4007,7 +4145,7 @@ class ChessBrain:
             h_dec = self.human_logic.choose_move(
                 board, maia_logits, maia_ev_white=maia_ev, elo=eff_elo,
                 secs_left=secs_left, match_total_secs=match_total_secs,
-                book_ucis=bk_ucis, top_p=0.92,
+                book_ucis=bk_ucis, top_p=0.94,
                 opp_move_prob=opp_prob, opp_think_s=opp_think_s,
                 sf_eval_map=_sf_map_h,
                 opp_ep_loss=getattr(self, "_last_opp_ep_loss", 0.0),
@@ -6508,15 +6646,22 @@ class ShiroAvatarWidget(QWidget):
         self._director = _shiro_avatar.ShiroAvatarDirector("TRICKSTER") if _shiro_avatar else None
         self._clip_dir = self._resolve_asset_dir("shiro_clips")
         self._portrait_dir = self._resolve_asset_dir("shiro_portraits")
+        self._sticker_dir = self._resolve_asset_dir("shiro_stickers")
+        self._default_portrait_path = self._resolve_asset_file("aistudio", "goat_b93bd0ac.png")
         self._custom_portrait_path = ""
+        self._mood = ""
+        self._is_thinking = False
+        self._speech_text = ""
         self._movie_label = QLabel(self)
         self._movie_label.setGeometry(0, 0, self._size, self._size)
         self._movie_label.setScaledContents(True)
         self._movie_label.hide()
         self._movie: QMovie | None = None
         self._active_clip_id = ""
-        self._portrait_cache: dict[tuple[str, str, bool, str], QPixmap] = {}
-        self._render_key: tuple[str, str, bool, str] = ("TRICKSTER", "closed", False, "")
+        self._portrait_cache: dict[tuple[str, str, bool, str, str, bool, str, str], QPixmap] = {}
+        self._render_key: tuple[str, str, bool, str, str, bool, str, str] = (
+            "TRICKSTER", "closed", False, "", "", False, "", ""
+        )
         self._blink_count = 0
         self._is_blinking = False
         self._blink_timer = QTimer(self)
@@ -6535,6 +6680,14 @@ class ShiroAvatarWidget(QWidget):
         for c in candidates:
             if os.path.isdir(c):
                 return c
+        return ""
+
+    def _resolve_asset_file(self, subfolder: str, filename: str) -> str:
+        d = self._resolve_asset_dir(subfolder)
+        if d:
+            p = os.path.join(d, filename)
+            if os.path.isfile(p):
+                return p
         return ""
 
     def set_custom_portrait(self, file_path: str):
@@ -6571,6 +6724,24 @@ class ShiroAvatarWidget(QWidget):
         if self._director is not None:
             self._director.set_talking(bool(active), int(time.time() * 1000))
         self._sync_state()
+
+    def set_thinking(self, active: bool):
+        val = bool(active)
+        if val != self._is_thinking:
+            self._is_thinking = val
+            self._sync_state()
+
+    def set_mood(self, mood: str):
+        val = str(mood or "").strip().lower()
+        if val != self._mood:
+            self._mood = val
+            self._sync_state()
+
+    def set_text(self, text: str):
+        val = str(text or "")
+        if val != self._speech_text:
+            self._speech_text = val
+            self._sync_state()
 
     def trigger_reaction(self, reaction_id: str):
         if self._director is not None:
@@ -6621,27 +6792,67 @@ class ShiroAvatarWidget(QWidget):
             self._movie_label.hide()
 
         if self._movie is None:
-            new_key = (facet, mouth, self._is_blinking, self._custom_portrait_path)
+            active_rx = snap.active_reaction if self._director is not None else ""
+            new_key = (
+                facet,
+                mouth,
+                self._is_blinking,
+                self._custom_portrait_path,
+                self._mood,
+                self._is_thinking,
+                active_rx,
+                self._speech_text,
+            )
             if new_key != self._render_key:
                 self._render_key = new_key
                 self.update()
 
-    def _load_portrait_pixmap(self, facet: str, mouth: str, blinking: bool, custom_path: str) -> QPixmap:
+    def _load_portrait_pixmap(
+        self,
+        facet: str,
+        mouth: str,
+        blinking: bool,
+        custom_path: str,
+        mood: str = "",
+        is_thinking: bool = False,
+        active_reaction: str = "",
+        speech_text: str = "",
+    ) -> QPixmap:
         s = self._size
         pm = QPixmap(s, s)
         pm.fill(Qt.GlobalColor.transparent)
 
+        is_talking = mouth in ("open", "half")
         target_path = ""
+        is_sticker = False
         if custom_path and os.path.isfile(custom_path):
             target_path = custom_path
-        elif self._portrait_dir:
-            fkey = self._FACET_FILE_KEYS.get(facet, "trickster")
-            expr = "blink" if blinking else ("talk" if mouth in ("open", "half") else "idle")
-            for ext in ("png", "webp", "svg"):
-                cand = os.path.join(self._portrait_dir, f"{fkey}_{expr}.{ext}")
-                if os.path.isfile(cand):
-                    target_path = cand
-                    break
+        elif self._sticker_dir and _shiro_avatar is not None and hasattr(_shiro_avatar, "resolve_expression_sticker"):
+            sticker_fn = _shiro_avatar.resolve_expression_sticker(
+                facet=facet,
+                mood=mood,
+                is_talking=is_talking,
+                is_thinking=is_thinking,
+                is_blinking=blinking,
+                active_reaction=active_reaction,
+                text=speech_text,
+            )
+            cand_sticker = os.path.join(self._sticker_dir, sticker_fn)
+            if os.path.isfile(cand_sticker):
+                target_path = cand_sticker
+                is_sticker = True
+
+        if not target_path:
+            if self._default_portrait_path and os.path.isfile(self._default_portrait_path):
+                target_path = self._default_portrait_path
+            elif self._portrait_dir:
+                fkey = self._FACET_FILE_KEYS.get(facet, "trickster")
+                expr = "blink" if blinking else ("talk" if is_talking else "idle")
+                for ext in ("png", "webp", "svg"):
+                    cand = os.path.join(self._portrait_dir, f"{fkey}_{expr}.{ext}")
+                    if os.path.isfile(cand):
+                        target_path = cand
+                        break
 
         src_pm = QPixmap()
         if target_path:
@@ -6671,10 +6882,18 @@ class ShiroAvatarWidget(QWidget):
         p.fillRect(QRectF(0, 0, s, s), QColor("#18181b"))
 
         if not src_pm.isNull():
-            scaled = src_pm.scaled(s, s, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-            dx = (scaled.width() - s) // 2
-            dy = 0
-            p.drawPixmap(0, 0, scaled, dx, dy, s, s)
+            if is_sticker:
+                pad = max(2, int(round(s * 0.04)))
+                box = max(1, s - pad * 2)
+                scaled = src_pm.scaled(box, box, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                dx = (s - scaled.width()) // 2
+                dy = (s - scaled.height()) // 2
+                p.drawPixmap(dx, dy, scaled)
+            else:
+                scaled = src_pm.scaled(s, s, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                dx = (scaled.width() - s) // 2
+                dy = int((scaled.height() - s) * 0.10)
+                p.drawPixmap(0, 0, scaled, dx, dy, s, s)
 
         p.setClipping(False)
         border_col = "#ef4444" if facet == "YANDERE_BERSERK" else "#27272a"
@@ -7347,6 +7566,86 @@ class LogDrawerWindow(QWidget):
         nf_lay.addLayout(grid_n)
         vl3.addWidget(neural_frame)
 
+        # Fair-Play / Suspicion Card (Irwin + Kaladin 1:1 parity with BrainSuitePanel.tsx)
+        fp_card = QFrame()
+        fp_card.setStyleSheet(
+            f"QFrame {{ background-color: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; }}"
+        )
+        fp_lay = QVBoxLayout(fp_card)
+        fp_lay.setContentsMargins(12, 10, 12, 10)
+        fp_lay.setSpacing(6)
+
+        fp_hdr = QHBoxLayout()
+        fp_hdr.setSpacing(6)
+        lbl_fp_title = QLabel("Fair-Play (Irwin + Kaladin)")
+        lbl_fp_title.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+        self.lbl_fp_match = QLabel("match-0")
+        self.lbl_fp_match.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 10px; border: none; background: transparent;")
+        fp_hdr.addWidget(lbl_fp_title)
+        fp_hdr.addStretch(1)
+        fp_hdr.addWidget(self.lbl_fp_match)
+        fp_lay.addLayout(fp_hdr)
+
+        def _make_fp_side_box(title_txt: str):
+            box = QFrame()
+            box.setStyleSheet(
+                f"QFrame {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; border-radius: 8px; }}"
+            )
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(8, 6, 8, 6)
+            bl.setSpacing(4)
+            hr = QHBoxLayout()
+            lt = QLabel(title_txt)
+            lt.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 10.5px; font-weight: 600; border: none; background: transparent;")
+            lr = QLabel("MẪU 0")
+            lr.setStyleSheet("color: #94a3b8; font-size: 9px; font-weight: 700; border: 1px solid #27272a; border-radius: 4px; padding: 1px 4px; background: #121215;")
+            hr.addWidget(lt)
+            hr.addStretch(1)
+            hr.addWidget(lr)
+            bl.addLayout(hr)
+
+            ls = QLabel("Giống người: 100% · Nghi: 0%")
+            ls.setStyleSheet("color: #6ee7b7; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+            bl.addWidget(ls)
+
+            def _fp_bar(lbl_s: str, col_hex: str):
+                rr = QHBoxLayout()
+                rr.setSpacing(4)
+                lb = QLabel(lbl_s)
+                lb.setFixedWidth(42)
+                lb.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9.5px; border: none; background: transparent;")
+                pb = QProgressBar()
+                pb.setRange(0, 100)
+                pb.setValue(0)
+                pb.setFixedHeight(9)
+                pb.setFormat("%v")
+                pb.setStyleSheet(
+                    f"QProgressBar {{ background: {_pal['bgBase']}; border: 1px solid {_pal['borderSubtle']}; "
+                    f"border-radius: 4px; color: {_pal['textPrimary']}; font-size: 8px; text-align: center; }} "
+                    f"QProgressBar::chunk {{ background-color: {col_hex}; border-radius: 3px; }}"
+                )
+                rr.addWidget(lb)
+                rr.addWidget(pb, stretch=1)
+                bl.addLayout(rr)
+                return pb
+
+            pb_i = _fp_bar("Irwin", _pal["accentIndigo"])
+            pb_k = _fp_bar("Kaladin", _pal["accentCandidate"])
+            lf = QLabel("Đang thu thập mẫu…")
+            lf.setWordWrap(True)
+            lf.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9px; border: none; background: transparent;")
+            bl.addWidget(lf)
+            return box, lr, ls, pb_i, pb_k, lf
+
+        fp_grid = QHBoxLayout()
+        fp_grid.setSpacing(6)
+        p_box, self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, self.lbl_fp_p_flags = _make_fp_side_box("Đối thủ")
+        b_box, self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, self.lbl_fp_b_flags = _make_fp_side_box("Shiro")
+        fp_grid.addWidget(p_box, stretch=1)
+        fp_grid.addWidget(b_box, stretch=1)
+        fp_lay.addLayout(fp_grid)
+        vl3.addWidget(fp_card)
+
         lbl_traps_hdr = QLabel("Bộ nhớ Ebbinghaus (LRU 500)")
         lbl_traps_hdr.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
         vl3.addWidget(lbl_traps_hdr)
@@ -7755,6 +8054,48 @@ class LogDrawerWindow(QWidget):
     def set_shiro_mood(self, mood_label: str):
         if hasattr(self, "lbl_shiro_mood") and str(mood_label or "").strip():
             _set_text_if_changed(self.lbl_shiro_mood, str(mood_label).strip())
+
+    def update_fair_play_card(self, snap: dict):
+        if not isinstance(snap, dict) or not hasattr(self, "lbl_fp_match"):
+            return
+        _set_text_if_changed(self.lbl_fp_match, str(snap.get("matchId", "match")))
+        risk_palette = {
+            "HIGH": ("#fca5a5", "#2a1219", "#ef4444"),
+            "ELEVATED": ("#fdba74", "#2a1d12", "#f97316"),
+            "MODERATE": ("#fde047", "#242012", "#eab308"),
+            "LOW": ("#6ee7b7", "#0f261f", "#10b981"),
+            "INSUFFICIENT_DATA": ("#94a3b8", "#121215", "#27272a"),
+        }
+        for side_key, lr, ls, pb_i, pb_k, lf in (
+            ("player", self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, self.lbl_fp_p_flags),
+            ("bot", self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, self.lbl_fp_b_flags),
+        ):
+            rep = snap.get(side_key)
+            if not isinstance(rep, dict):
+                continue
+            risk = str(rep.get("riskLevel", "INSUFFICIENT_DATA"))
+            fg, bg, bd = risk_palette.get(risk, risk_palette["INSUFFICIENT_DATA"])
+            eff_n = int(rep.get("effectiveSamples", 0) or 0)
+            _set_text_if_changed(lr, f"MẪU {eff_n}" if risk == "INSUFFICIENT_DATA" else risk)
+            _set_style_if_changed(
+                lr,
+                risk,
+                f"color: {fg}; font-size: 9px; font-weight: 700; border: 1px solid {bd}; "
+                f"border-radius: 4px; padding: 1px 4px; background: {bg};",
+            )
+            hl_sc = int(rep.get("humanLikenessScore", 100) or 0)
+            sp_sc = int(rep.get("suspicionScore", 0) or 0)
+            _set_text_if_changed(ls, f"Giống người: {hl_sc}% · Nghi: {sp_sc}%")
+            irw = rep.get("irwin") if isinstance(rep.get("irwin"), dict) else {}
+            kal = rep.get("kaladin") if isinstance(rep.get("kaladin"), dict) else {}
+            pb_i.setValue(max(0, min(100, int(irw.get("score", 0) or 0))))
+            pb_k.setValue(max(0, min(100, int(kal.get("score", 0) or 0))))
+            fls = rep.get("flags") if isinstance(rep.get("flags"), list) else []
+            if fls:
+                fl_txt = " · ".join(str(x.get("label", "")) for x in fls[:2] if isinstance(x, dict) and x.get("label"))
+            else:
+                fl_txt = str(rep.get("summary", ""))[:64]
+            _set_text_if_changed(lf, fl_txt or "Ổn định")
 
     def set_shiro_facet(self, badge_label: str, facet_name: str = "TRICKSTER"):
         if not hasattr(self, "lbl_shiro_facet"):
@@ -8999,6 +9340,17 @@ class GlassFrameWindow(QWidget):
                     _is_y,
                     f"color: {'#ef4444' if _is_y else '#6366f1'}; font-size: 10px; border: none; background: transparent;",
                 )
+        if "avatar_state" in data and hasattr(self.log_drawer, "shiro_avatar"):
+            av_st = data["avatar_state"]
+            if isinstance(av_st, dict):
+                if "thinking" in av_st:
+                    self.log_drawer.shiro_avatar.set_thinking(bool(av_st["thinking"]))
+                if "mood" in av_st:
+                    self.log_drawer.shiro_avatar.set_mood(str(av_st["mood"] or ""))
+                if av_st.get("reaction"):
+                    self.log_drawer.shiro_avatar.trigger_reaction(str(av_st["reaction"]))
+        if "fair_play_snapshot" in data and hasattr(self.log_drawer, "update_fair_play_card"):
+            self.log_drawer.update_fair_play_card(data["fair_play_snapshot"])
         if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
             lg = data["lichess_gate_state"]
             if isinstance(lg, dict):
@@ -9200,6 +9552,11 @@ class AssistantController:
         self.last_auto_fen = ""
         self.last_premove_fen = ""
         self.bullet_planner = BulletPredictionPlanner()
+        self._fair_play_seq = 0
+        self._last_turn_change_ts = time.perf_counter()
+        self._last_fp_bot_ply = -1
+        self._last_fp_player_ply = -1
+        self.fair_play_monitor = _fair_play.FairPlayMonitor("match-0") if _fair_play is not None else None
         self.elo_idx = 0
         self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0]
         self.tc_idx = 0
@@ -10856,11 +11213,25 @@ class AssistantController:
             self._eval_cache.clear()
             self.move_review_history.clear()
             self.game_opening_log.clear()
+            self._game_phase_stats.clear()
+            self._game_mistake_candidates.clear()
+            self._ocr_buf.clear()
+            self.last_clock_tick = time.perf_counter()
+            self.my_turn_stuck_t0 = None
+            self.auto_deadline = 0.0
             self.game_finished_reported = False
             self.resign_streak = 0
             self.virtual_secs_left = self.match_total_secs
+            self._fair_play_seq += 1
+            self._last_turn_change_ts = time.perf_counter()
+            self._last_fp_bot_ply = -1
+            self._last_fp_player_ply = -1
+            _fp_snap_rst = self.fair_play_monitor.reset(f"match-{self._fair_play_seq}") if self.fair_play_monitor is not None else None
             side_s = "ĐEN" if self.flipped else "TRẮNG"
-            self.signals.update_ui.emit({"flipped": self.flipped, "vision_state": self.last_obs_state, "opp_last_move": None, "opp_sym": ""})
+            _rst_payload = {"flipped": self.flipped, "vision_state": self.last_obs_state, "opp_last_move": None, "opp_sym": ""}
+            if _fp_snap_rst is not None:
+                _rst_payload["fair_play_snapshot"] = _fp_snap_rst
+            self.signals.update_ui.emit(_rst_payload)
             self.request_analysis(self.board_snapshot.copy(), prefix=f"[Ván mới - Cầm {side_s}]")
             return True
 
@@ -10874,6 +11245,11 @@ class AssistantController:
                 if _mismatch(_board_state(bc), obs.state) == 0:
                     self.bullet_planner.reset()
                     self.last_premove_fen = ""
+                    if self.fair_play_monitor is not None:
+                        _undo_fp = self.fair_play_monitor.pop_moves(steps)
+                        self._last_fp_bot_ply = -1
+                        self._last_fp_player_ply = -1
+                        self.signals.update_ui.emit({"fair_play_snapshot": _undo_fp})
                     self._commit_board(bc, obs)
                     self.request_analysis(self.board_snapshot.copy(), prefix=f"[Lùi {steps} nước]")
                     return True
@@ -10946,12 +11322,16 @@ class AssistantController:
                             self.analyzer.set_last_opp_review(_pre_opp_tuple[2], _pre_opp_tuple[4], _opp_drop_pre)
                         _pre_opp_done = True
 
-            res = self.analyzer.analyze(
-                b_an, human_mode=(self.human_mode if my_turn else 0),
-                secs_left=getattr(self, "virtual_secs_left", 180.0),
-                match_total_secs=getattr(self, "match_total_secs", 180.0),
-                should_abort=lambda: self.analysis_version != ver or not self.running
-            )
+            try:
+                res = self.analyzer.analyze(
+                    b_an, human_mode=(self.human_mode if my_turn else 0),
+                    secs_left=getattr(self, "virtual_secs_left", 180.0),
+                    match_total_secs=getattr(self, "match_total_secs", 180.0),
+                    should_abort=lambda: self.analysis_version != ver or not self.running
+                )
+            except Exception as e:
+                self.log("WARN", f"analysis_loop recovered from error: {e}")
+                continue
             bm, am, pm, ev1, ev2, mate_in, pacing, stime, is_hp = res.to_tuple()
             el_s = time.perf_counter() - t0
             if self.analysis_version != ver:
@@ -10997,6 +11377,38 @@ class AssistantController:
                     "tag": opp_tag.split("(")[-1].split(")")[0] if "(" in opp_tag else "Tốt",
                     "ep_acc": float(opp_acc),
                 }
+                if self.fair_play_monitor is not None and opp_mv_obj is not None and len(b_an.move_stack) != self._last_fp_player_ply:
+                    self._last_fp_player_ply = len(b_an.move_stack)
+                    _now_fp_p = time.perf_counter()
+                    _p_think_ms = max(120.0, min(180000.0, (_now_fp_p - getattr(self, "_last_turn_change_ts", _now_fp_p)) * 1000.0))
+                    self._last_turn_change_ts = _now_fp_p
+                    _pv_cands_p = []
+                    if prev_info is not None:
+                        _pv_cands_p = [
+                            {"uci": str(prev_info[2] or ""), "myEval": float(prev_info[0]) * _opp_sign_now},
+                            {"uci": "", "myEval": float(prev_info[1]) * _opp_sign_now},
+                        ]
+                    _ph_fp_p = "OPENING" if len(b_an.move_stack) <= 16 else ("ENDGAME" if len(b_an.piece_map()) <= 10 else "MIDDLEGAME")
+                    _ep_loss_p = max(0.0, min(1.0, (100.0 - float(opp_acc)) / 100.0))
+                    _fp_sample_p = _fair_play.build_fair_play_sample_from_analysis(
+                        ply=len(b_an.move_stack),
+                        move_number=max(1, (len(b_an.move_stack) + 1) // 2),
+                        side="player",
+                        san=b_prev.san(opp_mv_obj) if opp_mv_obj in b_prev.legal_moves else opp_mv_obj.uci(),
+                        uci=opp_mv_obj.uci(),
+                        think_time_ms=_p_think_ms,
+                        clock_secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                        phase=_ph_fp_p,
+                        legal_move_count=b_prev.legal_moves.count(),
+                        tension=0.55 if b_prev.is_check() else 0.35,
+                        in_check=b_prev.is_check(),
+                        is_book=(opp_sym == "📖"),
+                        is_recapture=bool(b_prev.is_capture(opp_mv_obj)),
+                        candidates=_pv_cands_p,
+                        cp_loss_pawns=_opp_drop_now,
+                        ep_loss=_ep_loss_p,
+                    )
+                    self.fair_play_monitor.record_move(_fp_sample_p)
             elif b_an.move_stack:
                 opp_tag = f"[Vừa đi: {b_an.peek().uci()}] "
 
@@ -11073,6 +11485,23 @@ class AssistantController:
                 short_txt = f"⏳ Đợi địch • Dự đoán: {bsan} ({ev1:+.1f}){pv_hint}"
             s_left_now = getattr(self, "virtual_secs_left", 180.0)
             clk_str = f"{int(s_left_now // 60):02d}:{int(s_left_now % 60):02d}"
+            _ev_my_av = float(bar_ev) * (1.0 if my_c == chess.WHITE else -1.0)
+            _av_mood = ""
+            _av_rx = ""
+            if s_left_now > 0 and s_left_now <= 15.0:
+                _av_mood, _av_rx = "shocked", "react_time_scramble_panic"
+            elif mate_in is not None and (mate_in * (1 if my_c == chess.WHITE else -1)) > 0:
+                _av_mood, _av_rx = "smug", "react_victory_smug"
+            elif b_an.is_check() and my_turn:
+                _av_mood = "shocked" if _ev_my_av < -1.0 else "pout"
+            elif opp_sym in ("??", "✖"):
+                _av_mood, _av_rx = "excited", "react_player_blunder_taunt"
+            elif _ev_my_av >= 2.8:
+                _av_mood = "smug"
+            elif _ev_my_av <= -2.8:
+                _av_mood = "teary"
+            elif _ev_my_av <= -1.3:
+                _av_mood = "confused"
             self.signals.update_ui.emit({
                 "is_my_turn": my_turn, "best_move": bm, "best_label": bbadge,
                 "best_sym": m_sym, "best_color": m_col,
@@ -11081,6 +11510,8 @@ class AssistantController:
                 "eval_score": bar_ev,
                 "clock_text": clk_str,
                 "threat_text": (f"⚠️ Dọa: {th_s}" if th_s else ""),
+                "avatar_state": {"thinking": not my_turn, "mood": _av_mood, "reaction": _av_rx},
+                "fair_play_snapshot": self.fair_play_monitor.snapshot() if self.fair_play_monitor is not None else None,
                 "status_text": short_txt
             })
             if (not my_turn) and (not b_an.is_game_over()) and res.candidates:
@@ -11169,6 +11600,11 @@ class AssistantController:
                             _ph_d = "opening" if _ply_d <= 14 else ("middlegame" if _ply_d <= 38 else "endgame")
                             _facet_d = str(getattr(self, "_last_shiro_facet", "TRICKSTER") or "TRICKSTER")
                             _inc_d = 2000.0 if getattr(self, "match_total_secs", 180.0) >= 120.0 else 0.0
+                            _bot_kal = (
+                                self.fair_play_monitor.snapshot().get("bot", {}).get("kaladin", {})
+                                if self.fair_play_monitor is not None
+                                else {}
+                            )
                             _clk_res = _clk_fn(
                                 fen=b_an.fen(),
                                 ply=_ply_d,
@@ -11182,9 +11618,45 @@ class AssistantController:
                                 facet=_facet_d,
                                 tilt=float(getattr(getattr(_hl_inst, "soul", None), "tilt", 0.0)),
                                 fatigue=float(getattr(getattr(_hl_inst, "soul", None), "fatigue", 0.0)),
+                                kaladin_flat_timing_score=float(_bot_kal.get("flatTimingScore", 0.0) or 0.0),
+                                kaladin_cadence_cluster_ratio=float(_bot_kal.get("cadenceClusterRatio", 0.0) or 0.0),
                             )
                             _target_s = float(_clk_res.get("think_time_ms", int(w_s * 1000))) / 1000.0
                             _clk_reason = str(_clk_res.get("reason", "log_normal"))
+                            if _clk_res.get("kaladin_calibrated"):
+                                _clk_reason = f"{_clk_reason}+kaladin({int(_clk_res.get('kaladin_jitter_ms', 0)):+d}ms)"
+                            if self.fair_play_monitor is not None and len(b_an.move_stack) + 1 != self._last_fp_bot_ply:
+                                self._last_fp_bot_ply = len(b_an.move_stack) + 1
+                                _s_bot_fp = 1.0 if b_an.turn == chess.WHITE else -1.0
+                                _cands_fp = [
+                                    {"uci": c.move.uci(), "myEval": float(c.eval_white) * _s_bot_fp}
+                                    for c in (res.candidates or [])[:5]
+                                ]
+                                _cp_loss_b = max(0.0, (float(res.true_best_ev) - float(ev1)) * _s_bot_fp)
+                                _ep_b_fp = HumanMoveSelector.expected_points(res.true_best_ev * _s_bot_fp, None if res.true_best_mate is None else res.true_best_mate * _s_bot_fp)
+                                _ep_c_fp = HumanMoveSelector.expected_points(ev1 * _s_bot_fp, None if mate_in is None else mate_in * _s_bot_fp)
+                                _fp_b_snap = self.fair_play_monitor.record_move(
+                                    _fair_play.build_fair_play_sample_from_analysis(
+                                        ply=len(b_an.move_stack) + 1,
+                                        move_number=b_an.fullmove_number,
+                                        side="bot",
+                                        san=bsan,
+                                        uci=bm.uci(),
+                                        think_time_ms=max(80.0, _target_s * 1000.0),
+                                        clock_secs_left=float(s_left),
+                                        phase=_ph_d.upper(),
+                                        legal_move_count=b_an.legal_moves.count(),
+                                        tension=0.55 if b_an.is_check() else 0.35,
+                                        in_check=b_an.is_check(),
+                                        is_book=(m_sym == "📖"),
+                                        is_recapture=_is_recap_d,
+                                        candidates=_cands_fp,
+                                        cp_loss_pawns=_cp_loss_b,
+                                        ep_loss=max(0.0, float(_ep_b_fp) - float(_ep_c_fp)),
+                                    )
+                                )
+                                self._last_turn_change_ts = time.perf_counter()
+                                self.signals.update_ui.emit({"fair_play_snapshot": _fp_b_snap})
                     except Exception:
                         _target_s = w_s
                     if is_fast_reflex or s_left < 15.0 or is_bullet_1p_mode:
@@ -11741,8 +12213,20 @@ class AssistantController:
                         self.analyzer.clear_hash_on_new_game()
                         self._eval_cache.clear()
                         self.move_review_history.clear()
+                        self._game_phase_stats.clear()
+                        self._game_mistake_candidates.clear()
+                        self.last_clock_tick = time.perf_counter()
+                        self.my_turn_stuck_t0 = None
+                        self.auto_deadline = 0.0
                         self.game_finished_reported = False
                         self.resign_streak = 0
+                        self._fair_play_seq += 1
+                        self._last_turn_change_ts = time.perf_counter()
+                        self._last_fp_bot_ply = -1
+                        self._last_fp_player_ply = -1
+                        if self.fair_play_monitor is not None:
+                            _fp_sync_rst = self.fair_play_monitor.reset(f"match-{self._fair_play_seq}")
+                            self.signals.update_ui.emit({"fair_play_snapshot": _fp_sync_rst})
                         self._sync_clock_immediate(sct, roi, is_new_game=True)
                         self.signals.update_ui.emit({
                             "stealth_hidden": False,

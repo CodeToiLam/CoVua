@@ -1827,10 +1827,35 @@ export async function streamShiroThought(params: {
 
   let fullText = '';
   let fallbackReason = '';
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let abortedByDeadline = false;
   const fallbackParsed = extractHesitateMarker(stripThinkingBlocks(params.offlineFallbackText));
   const facetNow = params.context.facet;
   const cleanOut = (txt: string) => sanitizeFacetText(txt, facetNow);
   let lastCleanEmitted = '';
+
+  const readWithDeadline = async (r: ReadableStreamDefaultReader<Uint8Array>) => {
+    const remMs = hardTimeout - (Date.now() - t0);
+    if (remMs <= 0) {
+      abortedByDeadline = true;
+      return { done: true, value: undefined } as ReadableStreamReadResult<Uint8Array>;
+    }
+    let raceTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        r.read(),
+        new Promise<ReadableStreamReadResult<Uint8Array>>((resolve) => {
+          raceTimer = globalThis.setTimeout(() => {
+            abortedByDeadline = true;
+            controller.abort('timeout_deadline');
+            resolve({ done: true, value: undefined });
+          }, remMs);
+        }),
+      ]);
+    } finally {
+      if (raceTimer !== null) globalThis.clearTimeout(raceTimer);
+    }
+  };
 
   try {
     const resp = await fetch('/api/shiro-chat', {
@@ -1897,16 +1922,20 @@ export async function streamShiroThought(params: {
       };
     }
 
-    const reader = resp.body.getReader();
+    reader = resp.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
 
     while (true) {
-      if (Date.now() - t0 >= hardTimeout) {
+      if (Date.now() - t0 >= hardTimeout || controller.signal.aborted) {
         fallbackReason = 'timeout_deadline';
         break;
       }
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithDeadline(reader);
+      if (abortedByDeadline) {
+        fallbackReason = 'timeout_deadline';
+        break;
+      }
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -1962,7 +1991,12 @@ export async function streamShiroThought(params: {
       hasHesitate: fallbackParsed.hasHesitate,
     };
   } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const isAbort =
+      abortedByDeadline ||
+      controller.signal.aborted ||
+      err === 'timeout_deadline' ||
+      err === 'external_abort' ||
+      (err instanceof Error && err.name === 'AbortError');
     const parsedFull = extractHesitateMarker(stripThinkingBlocks(fullText));
     if (parsedFull.cleanText) {
       return {
@@ -1983,5 +2017,8 @@ export async function streamShiroThought(params: {
   } finally {
     globalThis.clearTimeout(timer);
     params.externalSignal?.removeEventListener('abort', onExtAbort);
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
   }
 }

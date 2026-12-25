@@ -244,30 +244,36 @@ export function isSquareThreatened(chess: Chess, square: Square, defenderColor: 
 }
 
 /**
- * Static Exchange Evaluation (SEE) approximation on target square
+ * Static Exchange Evaluation (SEE) approximation on target square (depth-bounded to prevent stalls)
  */
-export function computeSEE(chess: Chess, move: Move): number {
+export function computeSEE(chess: Chess, move: Move, depth = 0): number {
   if (!move.captured && !move.promotion) return 0;
   let gain0 = move.captured ? PIECE_VALUES[move.captured] : 0;
   if (move.promotion) gain0 += PIECE_VALUES[move.promotion] - PIECE_VALUES.p;
+  if (depth >= 4) return gain0;
 
-  const sim = new Chess(chess.fen());
+  const targetSq = move.to;
+  let applied: Move | null = null;
   try {
-    sim.move({ from: move.from, to: move.to, promotion: move.promotion });
+    applied = chess.move({ from: move.from, to: move.to, promotion: move.promotion });
   } catch {
     return gain0;
   }
+  if (!applied) return gain0;
 
-  const targetSq = move.to;
-  const recaps = sim
-    .moves({ verbose: true })
-    .filter((m) => m.to === targetSq && Boolean(m.captured));
+  try {
+    const recaps = chess
+      .moves({ verbose: true })
+      .filter((m) => m.to === targetSq && Boolean(m.captured));
 
-  if (recaps.length === 0) return gain0;
+    if (recaps.length === 0) return gain0;
 
-  recaps.sort((a, b) => PIECE_VALUES[a.piece] - PIECE_VALUES[b.piece]);
-  const oppGain = computeSEE(sim, recaps[0]);
-  return gain0 - Math.max(0, oppGain);
+    recaps.sort((a, b) => PIECE_VALUES[a.piece] - PIECE_VALUES[b.piece]);
+    const oppGain = computeSEE(chess, recaps[0], depth + 1);
+    return gain0 - Math.max(0, oppGain);
+  } finally {
+    chess.undo();
+  }
 }
 
 export function leavesPieceHanging(chess: Chess, move: Move): boolean {
@@ -510,10 +516,16 @@ function negamax(
   alpha: number,
   beta: number,
   ply: number,
-  nodes: { count: number },
+  nodes: { count: number; aborted?: boolean; deadlineMs?: number },
   maxNodes: number
 ): { score: number; pv: string[] } {
   nodes.count++;
+  if (nodes.deadlineMs !== undefined && (nodes.count & 63) === 0 && performance.now() >= nodes.deadlineMs) {
+    nodes.aborted = true;
+  }
+  if (nodes.aborted) {
+    return { score: (chess.turn() === 'w' ? 1 : -1) * evaluateBoardCp(chess), pv: [] };
+  }
   if (chess.isCheckmate()) {
     return { score: -90000 + ply * 100, pv: [] };
   }
@@ -546,7 +558,7 @@ function negamax(
     }
     if (sc > alpha) alpha = sc;
     if (alpha >= beta) break;
-    if (nodes.count >= maxNodes) break;
+    if (nodes.count >= maxNodes || nodes.aborted) break;
   }
 
   return { score: bestScore, pv: bestPv };
@@ -695,9 +707,9 @@ export function extractTacticalMotifs(
 }
 
 /**
- * Multi-PV Search returning top N legal moves ranked accurately
+ * Multi-PV Search returning top N legal moves ranked accurately (with wall-clock budget guard)
  */
-export function analyzePosition(fen: string, depth = 3, multiPv = 5): PositionAnalysis {
+export function analyzePosition(fen: string, depth = 3, multiPv = 5, maxTimeMs = 450): PositionAnalysis {
   const chess = new Chess(fen);
   const phase = detectGamePhase(chess);
   const tension = computeBoardTension(chess);
@@ -721,10 +733,16 @@ export function analyzePosition(fen: string, depth = 3, multiPv = 5): PositionAn
 
   const turnSign = chess.turn() === 'w' ? 1 : -1;
   const maxNodesPerMove = depth >= 4 ? 1200 : depth === 3 ? 600 : 280;
+  const deadlineMs = performance.now() + Math.max(80, maxTimeMs);
   const scored: EngineCandidate[] = [];
 
   for (const m of legalMoves) {
-    const nodes = { count: 0 };
+    const nodes: { count: number; aborted?: boolean; deadlineMs?: number } = {
+      count: 0,
+      aborted: false,
+      deadlineMs,
+    };
+    const pastBudget = scored.length >= Math.min(multiPv, legalMoves.length) && performance.now() >= deadlineMs;
     chess.move(m);
     let scoreCp: number;
     let pvLine: string[] = [moveToUci(m)];
@@ -733,6 +751,9 @@ export function analyzePosition(fen: string, depth = 3, multiPv = 5): PositionAn
       scoreCp = 90000;
     } else if (chess.isDraw() || chess.isStalemate()) {
       scoreCp = 0;
+    } else if (pastBudget) {
+      // Fall back to fast static eval once wall-clock budget is reached so Shiro never freezes
+      scoreCp = -turnSign * -evaluateBoardCp(chess);
     } else {
       const res = negamax(chess, Math.max(1, depth - 1), -100000, 100000, 1, nodes, maxNodesPerMove);
       scoreCp = -res.score;

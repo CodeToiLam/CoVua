@@ -188,7 +188,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
 
             <div className="flex items-center justify-between">
-              <span className="text-[#e4e4e7]">Mũi tên ý đồ</span>
+              <span className="text-[#e4e4e7]">Ý đồ &amp; chuột streamer</span>
               <button
                 type="button"
                 onClick={onToggleSketchArrows}

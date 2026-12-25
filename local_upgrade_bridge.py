@@ -29,7 +29,23 @@ import chess
 import chess.engine
 from human_logic import HumanLogicEngine, HumanDecision
 
-BASE_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+def _resolve_runtime_base_dir() -> str:
+    exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    nested = os.path.join(exe_dir, "build")
+    if os.path.isdir(nested):
+        for marker in (
+            "memory.db",
+            "chess_overlay_config.json",
+            "maia3_models",
+            "stockfish-windows-x86-64-universal.exe",
+            "chess_assistant.py",
+        ):
+            if os.path.exists(os.path.join(nested, marker)):
+                return nested
+    return exe_dir
+
+
+BASE_DIR = _resolve_runtime_base_dir()
 
 # ==============================================================================
 # [SAFETY LOCK 1..4] HANG SO & HAM KHOA AN TOAN 4 LOP (ZERO-LLM, < 0.1ms)

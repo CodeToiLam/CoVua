@@ -60,6 +60,22 @@ except Exception:
     _shiro_fp = None
 
 
+def build_uci_history_position_cmd(initial_fen: str, moves_uci: list[str] | tuple[str, ...]) -> str:
+    clean_fen = re.sub(r"[\r\n]+", " ", str(initial_fen or "startpos")).strip()
+    moves = []
+    for m in (moves_uci or []):
+        tok = str(m).strip().lower()
+        if _UCI_MOVE_RE.match(tok):
+            moves.append(tok)
+    is_start = clean_fen.lower() in (
+        "",
+        "startpos",
+        "rnbqkbnr/pppppppp/8/8/8/8/pppppppp/rnbqkbnr w kqkq - 0 1",
+    )
+    base = "position startpos" if is_start else f"position fen {clean_fen}"
+    return f"{base} moves {' '.join(moves)}" if moves else base
+
+
 LICHESS_API_BASE = "https://lichess.org/api"
 LICHESS_SITE_BASE = "https://lichess.org"
 LICHESS_WEB_BASE = "https://lichess.org"
@@ -146,9 +162,11 @@ def resolve_lichess_token(config: Optional[dict[str, Any]] = None) -> str:
     if env_tok:
         return env_tok
     search_dirs: list[str] = []
+    exe_dir = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv else ""
     for cand in (
         os.getcwd(),
-        os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv else "",
+        exe_dir,
+        os.path.join(exe_dir, "build") if exe_dir else "",
         os.path.dirname(os.path.abspath(__file__)),
     ):
         if cand and cand not in search_dirs:
@@ -165,10 +183,15 @@ def resolve_lichess_token(config: Optional[dict[str, Any]] = None) -> str:
 _KATANA_TAG_STRIP_RE = re.compile(r"\[(?:/)?(?:shake|wave|glitch|fast|slow|whisper|accent)\]|\[pause\]|\[HESITATE\]", re.IGNORECASE)
 
 
+_UNKNOWN_BRACKET_TAG_RE = re.compile(r"\[(?:/)?[a-z_][a-z0-9_=#\-\s]{0,24}\]", re.IGNORECASE)
+_TRAILING_PARTIAL_TAG_RE = re.compile(r"\[[^\]]*$")
+
+
 def sanitize_lichess_chat(text: str, max_chars: int = MAX_LICHESS_CHAT_CHARS) -> str:
     """
     Sanitize outgoing Lichess chat message:
       - Strip Katana ZERO dialogue tags ([shake], [wave], [glitch], [pause])
+      - Strip hallucinated or unclosed trailing bracket tags
       - Strip newlines, tabs, control chars
       - Collapse repeated whitespace
       - Strictly keep length < max_chars (at most 139 chars when max_chars == 140)
@@ -177,6 +200,8 @@ def sanitize_lichess_chat(text: str, max_chars: int = MAX_LICHESS_CHAT_CHARS) ->
     if _shiro_fp is not None and hasattr(_shiro_fp, "strip_dialogue_tags"):
         raw = _shiro_fp.strip_dialogue_tags(raw)
     raw = _KATANA_TAG_STRIP_RE.sub("", raw)
+    raw = _UNKNOWN_BRACKET_TAG_RE.sub("", raw)
+    raw = _TRAILING_PARTIAL_TAG_RE.sub("", raw)
     cleaned = _CTRL_WS_RE.sub(" ", raw)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     limit = max(1, int(max_chars) - 1)
@@ -1781,6 +1806,7 @@ class ShiroLichessGate:
             "initial_fen": self.initial_fen,
             "moves": moves_str,
             "moves_list": move_tokens,
+            "position_cmd": build_uci_history_position_cmd(self.initial_fen, move_tokens),
             "board": board,
             "secs_left": secs_left,
             "is_first_move": is_first_move,
@@ -1837,6 +1863,10 @@ class ShiroLichessGate:
         )
         if wait_s > 0.0:
             self._sleep(wait_s)
+
+        # Ghost-move guard: abort if stopped or switched to a different game during think delay
+        if self._stop_event.is_set() or (self.active_game_id and self.active_game_id != game_id):
+            return {"action": "aborted_mid_think", "ply": ply_count}
 
         # Anti-AFK Lock (c): 3-tier rescue retry on HTTP 400/429/network timeout
         send_res = self.send_move_with_rescue(
@@ -2115,11 +2145,14 @@ def handle_uci_command(
                     pass
         board = _build_board_from_moves(state.get("fen", "startpos"), " ".join(state.get("moves", [])))
         if move_callback is not None:
+            init_fen = state.get("fen", "startpos")
+            moves_list = list(state.get("moves", []))
             dec = move_callback(
                 {
                     "board": board,
-                    "initial_fen": state.get("fen", "startpos"),
-                    "moves_list": list(state.get("moves", [])),
+                    "initial_fen": init_fen,
+                    "moves_list": moves_list,
+                    "position_cmd": build_uci_history_position_cmd(init_fen, moves_list),
                     "secs_left": secs_left,
                 }
             )

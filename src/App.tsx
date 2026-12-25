@@ -122,10 +122,21 @@ import { CloudHealthSnapshot, GateApiPanel, LlmProviderMode } from './components
 import { BrainSuitePanel } from './components/tabs/BrainSuitePanel';
 import { BoardArrow, BoardCircle, ChessBoardView } from './components/board/ChessBoardView';
 import {
-  buildArrowLineWaypoints,
-  buildIntentArrowsFromPosition,
+  buildMultiPlyIntentSequence,
+  reconcileBoardArrows,
+  resolveThreatMoveUci,
   shouldAutoSketchArrows,
+  shouldSketchStreamerIntent,
+  type IntentSequenceArrow,
+  type StreamerEmotion,
 } from './engine/shiroIntentArrows';
+import { resolveDynamicAvatarState } from './engine/shiroAvatarDirector';
+import {
+  buildFairPlaySampleFromAnalysis,
+  FairPlayMonitor,
+  type MatchFairPlaySnapshot,
+} from './engine/fairPlayMonitor';
+import { StreamerCursorOverlay } from './components/board/StreamerCursorOverlay';
 import { pickIdleChatterLine } from './engine/shiroTauntBanks';
 import {
   SHIRO_IDLE_CHATTER_MAX_MS,
@@ -147,6 +158,8 @@ import { SettingsDrawer } from './components/modals/SettingsDrawer';
 import { GameOverModal, PauseModal } from './components/modals/GameModals';
 import {
   AdaptiveMemoryData,
+  buildIdleEmotionCursorScript,
+  buildStreamerCursorScript,
   clearAdaptiveMemory,
   estimateFittsDurationMs,
   generateBallisticInertiaPath,
@@ -154,6 +167,7 @@ import {
   loadAdaptiveMemory,
   saveAdaptiveGame,
   squareToBoardXY,
+  type StreamerCursorFrame,
 } from './engine/sigmaDriftCursor';
 import { soundFx } from './utils/soundFx';
 import { Eye, RotateCcw } from 'lucide-react';
@@ -260,6 +274,16 @@ export default function App() {
   const [grudgeHintVisible, setGrudgeHintVisible] = useState<boolean>(false);
   const [grudgeStatusNote, setGrudgeStatusNote] = useState<string>('');
   const grudgeHintTimerRef = useRef<number | null>(null);
+  const grudgeSolveTimerRef = useRef<number | null>(null);
+  const activeStreamAbortRef = useRef<AbortController | null>(null);
+  const botWatchdogTimerRef = useRef<number | null>(null);
+  const clockLastTickRef = useRef<number>(0);
+  const botTurnStartMsRef = useRef<number>(Date.now());
+  const fairPlayMonitorRef = useRef<FairPlayMonitor>(new FairPlayMonitor('match-0'));
+  const [fairPlaySnapshot, setFairPlaySnapshot] = useState<MatchFairPlaySnapshot>(() =>
+    fairPlayMonitorRef.current.snapshot()
+  );
+  const [gameOutcome, setGameOutcome] = useState<'playing' | 'shiro_win' | 'shiro_loss' | 'draw'>('playing');
   const recalledMemoryIdsRef = useRef<Set<string>>(new Set());
   const maxEvalSwingRef = useRef<number>(0);
   const hadPromotionWinRef = useRef<boolean>(false);
@@ -292,7 +316,33 @@ export default function App() {
   const [sfxBlip, setSfxBlip] = useState<boolean>(false);
   const [sketchArrowsEnabled, setSketchArrowsEnabled] = useState<boolean>(true);
   const arrowsWereActiveRef = useRef<boolean>(true);
-  const [virtualArrowCursor, setVirtualArrowCursor] = useState<{ x: number; y: number } | null>(null);
+  const [streamerCursorAnim, setStreamerCursorAnim] = useState<{
+    frame: StreamerCursorFrame | null;
+    trail: Array<{ x: number; y: number }>;
+    revealedArrows: number;
+    activeArrowIdx: number;
+    arrowProgress: number;
+    revealedCircles: number;
+    activeCircleIdx: number;
+    circleProgress: number;
+    emotion: StreamerEmotion;
+  }>({
+    frame: null,
+    trail: [],
+    revealedArrows: 0,
+    activeArrowIdx: -1,
+    arrowProgress: 0,
+    revealedCircles: 0,
+    activeCircleIdx: -1,
+    circleProgress: 0,
+    emotion: 'playful',
+  });
+  const streamerCursorPosRef = useRef<{ x: number; y: number }>({ x: 400, y: 400 });
+  const streamerRafRef = useRef<number | null>(null);
+  const streamerFadeTimerRef = useRef<number | null>(null);
+  const streamerSketchEndTsRef = useRef<number>(0);
+  const streamerSketchPostponedRef = useRef<boolean>(false);
+  const prevEvalSnapshotRef = useRef<{ fen: string; evalWhite: number }>({ fen: '', evalWhite: 0 });
   const lastArrowSigRef = useRef<string>('');
   const latestArrowTagRef = useRef<string>('');
   const lastIdleChatterTsRef = useRef<number>(0);
@@ -649,6 +699,32 @@ export default function App() {
       window.clearTimeout(id);
     }
     timersRef.current = [];
+    if (grudgeHintTimerRef.current !== null) {
+      window.clearTimeout(grudgeHintTimerRef.current);
+      grudgeHintTimerRef.current = null;
+    }
+    if (grudgeSolveTimerRef.current !== null) {
+      window.clearTimeout(grudgeSolveTimerRef.current);
+      grudgeSolveTimerRef.current = null;
+    }
+    if (botWatchdogTimerRef.current !== null) {
+      window.clearTimeout(botWatchdogTimerRef.current);
+      botWatchdogTimerRef.current = null;
+    }
+    if (activeStreamAbortRef.current) {
+      activeStreamAbortRef.current.abort('game_reset_or_cancel');
+      activeStreamAbortRef.current = null;
+    }
+    if (streamerRafRef.current !== null) {
+      window.cancelAnimationFrame(streamerRafRef.current);
+      streamerRafRef.current = null;
+    }
+    if (streamerFadeTimerRef.current !== null) {
+      window.clearTimeout(streamerFadeTimerRef.current);
+      streamerFadeTimerRef.current = null;
+    }
+    setStreamingThought(null);
+    isShiroTypingRef.current = false;
     cancelAutoClickAnim();
   }, [cancelAutoClickAnim]);
 
@@ -782,8 +858,17 @@ export default function App() {
       }
 
       soundFx.playGameOver(playerWon);
+      const outcomeForAvatar: 'shiro_win' | 'shiro_loss' | 'draw' = chess.isCheckmate()
+        ? playerWon
+          ? 'shiro_loss'
+          : 'shiro_win'
+        : 'draw';
+      clearPendingTimers();
+      turnTokenRef.current += 1;
+      setGameOutcome(outcomeForAvatar);
       setGameOverInfo({ titleVi, subtitleVi });
       setIsBotThinking(false);
+      setIsBotTypingChat(false);
       setGameState('gameover');
 
       // Record match summary into AdaptiveMemory (memory.db equivalent)
@@ -882,9 +967,13 @@ export default function App() {
     (targetFen: string, token: number) => {
       scheduleTimer(() => {
         if (turnTokenRef.current !== token) return;
-        const posAnalysis = analyzePosition(targetFen, 2, 5);
-        if (turnTokenRef.current !== token) return;
-        setAnalysis(posAnalysis);
+        try {
+          const posAnalysis = analyzePosition(targetFen, 2, 5, 380);
+          if (turnTokenRef.current !== token) return;
+          setAnalysis(posAnalysis);
+        } catch {
+          // Non-fatal: keep UI responsive even if analysis throws on malformed edge state
+        }
       }, 35);
     },
     [scheduleTimer]
@@ -900,12 +989,64 @@ export default function App() {
     ) => {
       const chess = chessRef.current;
       const pColor = playerColorRef.current;
-      if (chess.isGameOver() || chess.turn() === pColor) return;
+      if (chess.isGameOver() || chess.turn() === pColor) {
+        setIsBotThinking(false);
+        return;
+      }
 
+      if (botWatchdogTimerRef.current !== null) {
+        window.clearTimeout(botWatchdogTimerRef.current);
+        botWatchdogTimerRef.current = null;
+      }
+      botTurnStartMsRef.current = Date.now();
       pendingBotClassificationRef.current = oppLastClassification;
       setIsBotThinking(true);
       const isBullet1m = timeControlMinsRef.current <= 1;
       setThinkingLabel(isBullet1m ? 'Bullet 1p · Kiểm tra chuỗi dự đoán...' : 'Đang đọc thế cờ...');
+
+      // Safety watchdog: guarantees Shiro NEVER hangs permanently even if worker/stream stalls
+      const armBotWatchdog = (maxWaitMs: number) => {
+        if (botWatchdogTimerRef.current !== null) {
+          window.clearTimeout(botWatchdogTimerRef.current);
+        }
+        botWatchdogTimerRef.current = window.setTimeout(() => {
+          botWatchdogTimerRef.current = null;
+          if (turnTokenRef.current !== token || gameStateRef.current !== 'playing') return;
+          const live = chessRef.current;
+          if (live.isGameOver() || live.turn() === playerColorRef.current) {
+            setIsBotThinking(false);
+            return;
+          }
+          const legal = live.moves({ verbose: true });
+          if (legal.length === 0) {
+            setIsBotThinking(false);
+            checkTerminalState(live, playerColorRef.current);
+            return;
+          }
+          try {
+            const fb = legal[0];
+            const applied = live.move({ from: fb.from, to: fb.to, promotion: fb.promotion || 'q' });
+            if (!applied) {
+              setIsBotThinking(false);
+              return;
+            }
+            lastOppMoveUciRef.current = `${applied.from}${applied.to}${applied.promotion || ''}`;
+            const fbFen = live.fen();
+            setFen(fbFen);
+            setLastMove({ from: applied.from, to: applied.to });
+            setIsBotThinking(false);
+            setStreamingThought(null);
+            playerTurnStartRef.current = Date.now();
+            appendOverlayLog(`[WATCHDOG] Đã kích hoạt nước dự phòng an toàn ${applied.san} để tránh treo Shiro.`);
+            if (!checkTerminalState(live, playerColorRef.current)) {
+              runAsyncAnalysis(fbFen, token);
+            }
+          } catch {
+            setIsBotThinking(false);
+          }
+        }, Math.max(9000, maxWaitMs));
+      };
+      armBotWatchdog(10000);
 
       scheduleTimer(() => {
         if (turnTokenRef.current !== token) return;
@@ -915,7 +1056,13 @@ export default function App() {
         }
 
         const currentFen = chessRef.current.fen();
-        const simChess = new Chess(currentFen);
+        let simChess: Chess;
+        try {
+          simChess = new Chess(currentFen);
+        } catch {
+          setIsBotThinking(false);
+          return;
+        }
         const botColorNow = simChess.turn();
 
         // Bullet 1p Predictive Multi-Premove (4-5 move chain with miss-replanning & anti-bot self-balancing)
@@ -943,14 +1090,24 @@ export default function App() {
               }
               const liveChess = chessRef.current;
               const mvNumBefore = liveChess.moveNumber();
-              const applied = liveChess.move({
-                from: bRes.from as Square,
-                to: bRes.to as Square,
-                promotion: bRes.promotion || 'q',
-              });
+              let applied;
+              try {
+                applied = liveChess.move({
+                  from: bRes.from as Square,
+                  to: bRes.to as Square,
+                  promotion: bRes.promotion || 'q',
+                });
+              } catch {
+                setIsBotThinking(false);
+                return;
+              }
               if (!applied) {
                 setIsBotThinking(false);
                 return;
+              }
+              if (botWatchdogTimerRef.current !== null) {
+                window.clearTimeout(botWatchdogTimerRef.current);
+                botWatchdogTimerRef.current = null;
               }
               lastOppMoveUciRef.current = `${applied.from}${applied.to}${applied.promotion || ''}`;
 
@@ -1035,7 +1192,13 @@ export default function App() {
         }
 
         const engineStartMs = performance.now();
-        const posAnalysis = analyzePosition(currentFen, 2, 5);
+        let posAnalysis: PositionAnalysis;
+        try {
+          posAnalysis = analyzePosition(currentFen, 2, 5, 420);
+        } catch {
+          setIsBotThinking(false);
+          return;
+        }
         if (turnTokenRef.current !== token) return;
         setAnalysis(posAnalysis);
 
@@ -1195,6 +1358,7 @@ export default function App() {
         const botIncrementMs = isUntimedBotClock || timeControlMinsRef.current === 3 ? 2000 : 0;
         const botLastMove = simChess.history({ verbose: true }).slice(-1)[0];
         const botProbs = estimateCandidateHumanProbs(posAnalysis.candidates);
+        const botKaladin = fairPlayMonitorRef.current.snapshot().bot.kaladin;
         const clkV46Bot = computeHumanThinkClockV46({
           fen: currentFen,
           ply: simChess.history().length,
@@ -1218,6 +1382,8 @@ export default function App() {
           tilt: effectiveTilt,
           fatigue: curBs.soul.fatigue,
           isQuietPosition: !decision.candidate.move.captured && !decision.candidate.san.includes('+'),
+          kaladinFlatTimingScore: botKaladin.flatTimingScore,
+          kaladinCadenceClusterRatio: botKaladin.cadenceClusterRatio,
         });
         const elapsedEngineMs = Math.max(0, Math.round(performance.now() - engineStartMs));
         const targetThinkMs = isBullet1m
@@ -1245,21 +1411,50 @@ export default function App() {
             setIsBotThinking(false);
             return;
           }
+          // Let Shiro finish her active multi-ply streamer sketch before snapping her move (only with >=60s left)
+          if (
+            botSecsRef.current >= 60 &&
+            arrowsWereActiveRef.current &&
+            !streamerSketchPostponedRef.current &&
+            streamerSketchEndTsRef.current > performance.now() + 120
+          ) {
+            streamerSketchPostponedRef.current = true;
+            const remMs = Math.min(3800, Math.round(streamerSketchEndTsRef.current - performance.now()));
+            scheduleTimer(commitBotMove, remMs);
+            return;
+          }
 
           const liveChess = chessRef.current;
           const legalBefore = liveChess.moves().length;
           const mvNumBefore = liveChess.moveNumber();
           const botColor = liveChess.turn();
+          const lastHistMv = liveChess.history({ verbose: true }).slice(-1)[0];
 
-          const applied = liveChess.move({
-            from: decision.candidate.move.from,
-            to: decision.candidate.move.to,
-            promotion: decision.candidate.move.promotion,
-          });
+          let applied;
+          try {
+            applied = liveChess.move({
+              from: decision.candidate.move.from,
+              to: decision.candidate.move.to,
+              promotion: decision.candidate.move.promotion,
+            });
+          } catch {
+            // Fallback to first legal move so Shiro never locks up
+            const legalFb = liveChess.moves({ verbose: true });
+            if (legalFb.length === 0) {
+              setIsBotThinking(false);
+              checkTerminalState(liveChess, pColor);
+              return;
+            }
+            applied = liveChess.move(legalFb[0]);
+          }
 
           if (!applied) {
             setIsBotThinking(false);
             return;
+          }
+          if (botWatchdogTimerRef.current !== null) {
+            window.clearTimeout(botWatchdogTimerRef.current);
+            botWatchdogTimerRef.current = null;
           }
           lastOppMoveUciRef.current = `${applied.from}${applied.to}${applied.promotion || ''}`;
 
@@ -1314,6 +1509,28 @@ export default function App() {
           playerTurnStartRef.current = Date.now();
 
           const recordedSec = mimicryRef.current.thinkHistorySec[mimicryRef.current.thinkHistorySec.length - 1];
+          const botThinkMs = Math.max(80, Date.now() - botTurnStartMsRef.current);
+          const botFpSnap = fairPlayMonitorRef.current.recordMove(
+            buildFairPlaySampleFromAnalysis({
+              ply: liveChess.history().length,
+              moveNumber: mvNumBefore,
+              side: 'bot',
+              san: applied.san,
+              uci: decision.candidate.uci,
+              thinkTimeMs: botThinkMs,
+              clockSecsLeft: botSecsRef.current,
+              phase: posAnalysis.phase,
+              legalMoveCount: legalBefore,
+              tension: posAnalysis.tension,
+              inCheck: simChess.inCheck(),
+              isBook: decision.isBookMove,
+              isRecapture: Boolean(lastHistMv?.captured && applied.captured && applied.to === lastHistMv.to),
+              candidates: posAnalysis.candidates,
+              cpLossPawns: botClass.cpLoss,
+              epLoss: botClass.epLoss,
+            })
+          );
+          setFairPlaySnapshot(botFpSnap);
           setMoveHistory((prev) => [
             ...prev,
             {
@@ -1658,18 +1875,29 @@ export default function App() {
           const gameSeq = shiroGameSeqRef.current;
           const startPly = simChess.history().length;
           let moveCommitted = false;
-          let budgetTimerId: ReturnType<typeof setTimeout> | null = null;
+          let budgetTimerId: number | null = null;
+          if (activeStreamAbortRef.current) {
+            activeStreamAbortRef.current.abort('superseded_stream');
+          }
+          const streamCtrl = new AbortController();
+          activeStreamAbortRef.current = streamCtrl;
+
           const safeCommitBotMove = () => {
             if (moveCommitted) return;
             moveCommitted = true;
             if (budgetTimerId !== null) {
-              clearTimeout(budgetTimerId);
+              window.clearTimeout(budgetTimerId);
+              timersRef.current = timersRef.current.filter((t) => t !== budgetTimerId);
               budgetTimerId = null;
             }
+            if (turnTokenRef.current !== token) return;
             commitBotMove();
           };
           const isTurnStillRelevant = () =>
-            shiroGameSeqRef.current === gameSeq && chessRef.current.history().length - startPly <= 2;
+            turnTokenRef.current === token &&
+            shiroGameSeqRef.current === gameSeq &&
+            gameStateRef.current === 'playing' &&
+            chessRef.current.history().length - startPly <= 2;
 
           const moodInfo = getCuteMoodDisplay(bsNow.soul, {
             isGambitHunt: Boolean(decision.isManicMode || decision.openingLineVi?.toLowerCase().includes('gambit')),
@@ -1719,9 +1947,10 @@ export default function App() {
             // Dong ho < 60s hoac nuoc dau tien: cho du target thinkTimeMs tru elapsed, KHONG huy Cloud stream
             scheduleTimer(safeCommitBotMove, effectiveWaitMs);
           } else {
-            // Dong ho >= 60s: cho du target thinkTimeMs (khong cat ngan ve 1.8s nua)
-            budgetTimerId = setTimeout(safeCommitBotMove, Math.max(syncPlan.waitBudgetMs, effectiveWaitMs));
+            // Dong ho >= 60s: cho du target thinkTimeMs, duoc track trong timersRef de reset/undo huy sạch
+            budgetTimerId = scheduleTimer(safeCommitBotMove, Math.max(syncPlan.waitBudgetMs, effectiveWaitMs));
           }
+          armBotWatchdog(Math.max(effectiveWaitMs, syncPlan.waitBudgetMs) + 4500);
 
           void streamShiroThought({
             context: {
@@ -1773,12 +2002,16 @@ export default function App() {
             },
             offlineFallbackText: fallbackTxt,
             timeoutMs: syncPlan.asyncTimeoutMs,
+            externalSignal: streamCtrl.signal,
             onDelta: (_delta, fullSoFar) => {
               if (isTurnStillRelevant()) {
                 setStreamingThought(fullSoFar);
               }
             },
           }).then((res) => {
+            if (activeStreamAbortRef.current === streamCtrl) {
+              activeStreamAbortRef.current = null;
+            }
             if (isTurnStillRelevant()) {
               setStreamingThought(null);
               if (res.text) {
@@ -1804,9 +2037,10 @@ export default function App() {
                 );
               }
             }
-            if (!moveCommitted) {
+            if (!moveCommitted && turnTokenRef.current === token) {
               if (budgetTimerId !== null) {
-                clearTimeout(budgetTimerId);
+                window.clearTimeout(budgetTimerId);
+                timersRef.current = timersRef.current.filter((t) => t !== budgetTimerId);
                 budgetTimerId = null;
               }
               const remainingNaturalMs = computePostStreamWaitMs(effectiveWaitMs, Date.now() - mvStartMs);
@@ -1839,6 +2073,7 @@ export default function App() {
             appendOverlayLog(`[COGNITIVE] Offline Shiro: "${parsedOff.cleanText}"`);
           }
           // Wait human-like cognitive duration (including Blunder Double-Take disbelief pause & fading memory hesitate pause)
+          armBotWatchdog(effectiveWaitMs + 4500);
           scheduleTimer(commitBotMove, effectiveWaitMs);
         }
       }, 40);
@@ -1855,8 +2090,12 @@ export default function App() {
       const arch = overrides?.archetype ?? selectedArchetype;
       const elo = overrides?.elo ?? botElo;
       const pColor = overrides?.color ?? playerColor;
+      shiroGameSeqRef.current += 1;
+      const matchId = `match-${shiroGameSeqRef.current}-${Date.now()}`;
 
-      mimicryRef.current.reset(arch, elo, humiliationLevelRef.current);
+      mimicryRef.current.reset(arch, elo, humiliationLevelRef.current, matchId);
+      assistantMimicryRef.current.reset(arch, elo, humiliationLevelRef.current, `${matchId}-assist`);
+      setFairPlaySnapshot(fairPlayMonitorRef.current.reset(matchId));
       botBulletRef.current.reset();
       assistantBulletRef.current.reset();
       lastOppMoveUciRef.current = null;
@@ -1871,18 +2110,47 @@ export default function App() {
       recalledMemoryIdsRef.current = new Set();
       maxEvalSwingRef.current = 0;
       hadPromotionWinRef.current = false;
-      shiroGameSeqRef.current += 1;
+      prevEvalSnapshotRef.current = { fen: '', evalWhite: 0 };
+      lastArrowSigRef.current = '';
+      latestArrowTagRef.current = '';
+      arrowsWereActiveRef.current = true;
+      streamerSketchEndTsRef.current = 0;
+      streamerSketchPostponedRef.current = false;
+      chatIntentRef.current = { flavor: 'NONE', tempoIntent: 'NONE', ttl: 0, fromChat: false };
+      pendingUserChatRef.current = '';
+      wasInterruptedRef.current = false;
+      interruptStreakRef.current = 0;
+      lastIdleChatterTsRef.current = 0;
+      setActiveGrudgePuzzle(null);
+      setGrudgeHintVisible(false);
+      setGrudgeStatusNote('');
       setCoachReaction(null);
+      setGameOutcome('playing');
+      setStreamerCursorAnim({
+        frame: null,
+        trail: [],
+        revealedArrows: 0,
+        activeArrowIdx: -1,
+        arrowProgress: 0,
+        revealedCircles: 0,
+        activeCircleIdx: -1,
+        circleProgress: 0,
+        emotion: 'playful',
+      });
       const fresh = new Chess();
       chessRef.current = fresh;
       const startFen = fresh.fen();
 
       setFen(startFen);
       setOrientation(pColor);
+      orientationRef.current = pColor;
+      playerColorRef.current = pColor;
       setLastMove(null);
       setLastMoveBadge(null);
       setAnalysis(null);
+      analysisRef.current = null;
       setMoveHistory([]);
+      moveHistoryRef.current = [];
       setChatMessages([]);
       setCrueltyMeter(22);
       setIsBotThinking(false);
@@ -1894,12 +2162,16 @@ export default function App() {
       setActiveOpeningLine(null);
       setLastDecisionMeta(null);
       playerTurnStartRef.current = Date.now();
+      clockLastTickRef.current = performance.now();
       const startClockSecs = timeControlMinsRef.current * 60;
+      playerSecsRef.current = startClockSecs;
+      botSecsRef.current = startClockSecs;
       setPlayerSecs(startClockSecs);
       setBotSecs(startClockSecs);
       pendingBotClassificationRef.current = null;
       setSessionTick((t) => t + 1);
       setGameState('playing');
+      gameStateRef.current = 'playing';
       appendOverlayLog(
         `[SYSTEM] Đồng bộ bàn cờ mới · Bạn cầm ${pColor === 'w' ? 'Trắng' : 'Đen'} · Preset ${overlayPresetRef.current} · ${timeControlMinsRef.current}p${timeControlMinsRef.current <= 1 ? ' (Bullet Dự đoán chuẩn 1 nước + Cân bằng chống lộ bot)' : ''}.`
       );
@@ -2057,7 +2329,11 @@ export default function App() {
           setGrudgeHintVisible(false);
           setFen(puzChess.fen());
           setLastMove({ from: tried.from, to: tried.to });
-          window.setTimeout(() => {
+          if (grudgeSolveTimerRef.current !== null) {
+            window.clearTimeout(grudgeSolveTimerRef.current);
+          }
+          grudgeSolveTimerRef.current = window.setTimeout(() => {
+            grudgeSolveTimerRef.current = null;
             setActiveGrudgePuzzle(null);
             setGrudgeStatusNote('');
             setGameState('playing');
@@ -2092,7 +2368,9 @@ export default function App() {
       if (chess.turn() !== pColor) return;
 
       const fenBeforeMove = chess.fen();
-      const preAnalysis = analysisRef.current;
+      const preAnalysis = analysisRef.current && analysisRef.current.fen === fenBeforeMove ? analysisRef.current : null;
+      const prevHistMv = chess.history({ verbose: true }).slice(-1)[0];
+      const wasInCheckBefore = chess.inCheck();
       const legalBefore = chess.moves().length;
       const mvNumBefore = chess.moveNumber();
       const preBest = preAnalysis?.candidates[0] ?? null;
@@ -2286,6 +2564,27 @@ export default function App() {
       const oppSweetTrap = detectSweetTrap(oppHumanProb, playerClass.cpLoss);
 
       const oppThinkSec = Math.max(0.25, (Date.now() - playerTurnStartRef.current) / 1000);
+      const pFpSnap = fairPlayMonitorRef.current.recordMove(
+        buildFairPlaySampleFromAnalysis({
+          ply: chess.history().length,
+          moveNumber: mvNumBefore,
+          side: 'player',
+          san: applied.san,
+          uci: playedUci,
+          thinkTimeMs: oppThinkSec * 1000,
+          clockSecsLeft: playerSecsRef.current,
+          phase: preAnalysis?.phase ?? (mvNumBefore <= 10 ? 'OPENING' : mvNumBefore >= 28 ? 'ENDGAME' : 'MIDDLEGAME'),
+          legalMoveCount: legalBefore,
+          tension: preAnalysis?.tension ?? (wasInCheckBefore ? 0.8 : 0.3),
+          inCheck: wasInCheckBefore,
+          isBook: playerClass.sym === '📖',
+          isRecapture: Boolean(prevHistMv?.captured && applied.captured && applied.to === prevHistMv.to),
+          candidates: preAnalysis?.candidates ?? [],
+          cpLossPawns: playerClass.cpLoss,
+          epLoss: playerClass.epLoss,
+        })
+      );
+      setFairPlaySnapshot(pFpSnap);
       const token = turnTokenRef.current;
       triggerBotTurn(playerClass, token, oppThinkSec, playedUci, oppSweetTrap);
     },
@@ -2330,6 +2629,8 @@ export default function App() {
     setLastMove(null);
     setLastMoveBadge(null);
     setThinkingLabel('Đã đi lại nước');
+    setGameOutcome('playing');
+    setFairPlaySnapshot(fairPlayMonitorRef.current.popMoves(undone));
     setMoveHistory((prev) => prev.slice(0, Math.max(0, prev.length - undone)));
 
     if (chess.turn() !== pColor) {
@@ -2345,6 +2646,7 @@ export default function App() {
     turnTokenRef.current += 1;
     setIsBotThinking(false);
     setIsBotTypingChat(false);
+    setGameOutcome('shiro_win');
     soundFx.playGameOver(false);
     setGameOverInfo({
       titleVi: 'Bạn đã đầu hàng',
@@ -2525,6 +2827,7 @@ export default function App() {
           const autoBoard = new Chess(currentFen);
           const autoLastMv = chessRef.current.history({ verbose: true }).slice(-1)[0];
           const autoProbs = estimateCandidateHumanProbs(posAnalysis.candidates);
+          const autoKaladin = fairPlayMonitorRef.current.snapshot().player.kaladin;
           const clkV46 = computeHumanThinkClockV46({
             fen: currentFen,
             ply: chessRef.current.history().length,
@@ -2548,6 +2851,8 @@ export default function App() {
                 ? Math.abs((posAnalysis.candidates[0].myEval - posAnalysis.candidates[1].myEval) * 100)
                 : 999,
             isQuietPosition: !pickedMove.move.captured && !pickedMove.san.includes('+'),
+            kaladinFlatTimingScore: autoKaladin.flatTimingScore,
+            kaladinCadenceClusterRatio: autoKaladin.cadenceClusterRatio,
           });
           const autoElapsedMs = Math.max(0, Math.round(performance.now() - autoEngineStartMs));
           const autoTargetMs =
@@ -2766,44 +3071,60 @@ export default function App() {
     setSafetyAlert('LOCK:GATE');
   }, [cancelAutoClickAnim, lichessGateEnabled]);
 
-  // Live Chess Clock Ticker (every 250ms while playing and no overlay modal open)
+  // Live Chess Clock Ticker (wall-clock delta, side-effect free updaters, strict match isolation)
   useEffect(() => {
-    if (gameState !== 'playing' || localExportOpen) return;
+    if (gameState !== 'playing' || localExportOpen || activeGrudgePuzzle) return;
+    clockLastTickRef.current = performance.now();
+    let flagged = false;
     const interval = window.setInterval(() => {
+      if (flagged || gameStateRef.current !== 'playing') return;
+      const now = performance.now();
+      const dt = Math.min(1.5, Math.max(0, (now - clockLastTickRef.current) / 1000));
+      clockLastTickRef.current = now;
+      if (dt <= 0) return;
+
       const turn = chessRef.current.turn();
       const isPlayerTurnNow = turn === playerColorRef.current;
       if (isPlayerTurnNow) {
-        setPlayerSecs((prev) => {
-          const next = Math.max(0, prev - 0.25);
-          if (next === 0) {
-            clearPendingTimers();
-            soundFx.playGameOver(false);
-            setGameOverInfo({
-              titleVi: 'Hết thời gian (Cờ rụng)',
-              subtitleVi: `Bạn đã hết giờ trước ${mimicryRef.current.persona.name}.`,
-            });
-            setGameState('gameover');
-          }
-          return next;
-        });
+        const next = Math.max(0, playerSecsRef.current - dt);
+        playerSecsRef.current = next;
+        setPlayerSecs(next);
+        if (next === 0) {
+          flagged = true;
+          clearPendingTimers();
+          turnTokenRef.current += 1;
+          setIsBotThinking(false);
+          setIsBotTypingChat(false);
+          setGameOutcome('shiro_win');
+          soundFx.playGameOver(false);
+          setGameOverInfo({
+            titleVi: 'Hết thời gian (Cờ rụng)',
+            subtitleVi: `Bạn đã hết giờ trước ${mimicryRef.current.persona.name}.`,
+          });
+          setGameState('gameover');
+        }
       } else {
-        setBotSecs((prev) => {
-          const next = Math.max(0, prev - 0.25);
-          if (next === 0) {
-            clearPendingTimers();
-            soundFx.playGameOver(true);
-            setGameOverInfo({
-              titleVi: 'Đối thủ hết giờ',
-              subtitleVi: `${mimicryRef.current.persona.name} đã rụng cờ. Chiến thắng thuộc về bạn!`,
-            });
-            setGameState('gameover');
-          }
-          return next;
-        });
+        const next = Math.max(0, botSecsRef.current - dt);
+        botSecsRef.current = next;
+        setBotSecs(next);
+        if (next === 0) {
+          flagged = true;
+          clearPendingTimers();
+          turnTokenRef.current += 1;
+          setIsBotThinking(false);
+          setIsBotTypingChat(false);
+          setGameOutcome('shiro_loss');
+          soundFx.playGameOver(true);
+          setGameOverInfo({
+            titleVi: 'Đối thủ hết giờ',
+            subtitleVi: `${mimicryRef.current.persona.name} đã rụng cờ. Chiến thắng thuộc về bạn!`,
+          });
+          setGameState('gameover');
+        }
       }
-    }, 250);
+    }, 200);
     return () => window.clearInterval(interval);
-  }, [clearPendingTimers, gameState, localExportOpen]);
+  }, [activeGrudgePuzzle, clearPendingTimers, gameState, localExportOpen]);
 
   // Global Keyboard Shortcuts during gameplay (including original Alt+1 Auto-Click & Alt+3 Sync!)
   useEffect(() => {
@@ -3216,84 +3537,322 @@ export default function App() {
 
   const arrowsClockActive = shouldAutoSketchArrows(sketchArrowsEnabled, botSecs, arrowsWereActiveRef.current);
   arrowsWereActiveRef.current = arrowsClockActive;
+  const isLowClockForIntent = botSecs <= 55;
 
   const intentSketch = useMemo(() => {
-    if (!arrowsClockActive || gameState !== 'playing' || isBotThinking) {
-      return { arrows: [] as BoardArrow[], circles: [] as BoardCircle[], tag: '' };
+    const empty = {
+      shouldSketch: false,
+      reason: 'none' as const,
+      emotion: 'playful' as StreamerEmotion,
+      labelVi: '',
+      arrows: [] as IntentSequenceArrow[],
+      circles: [] as BoardCircle[],
+      tag: '',
+      summaryPvSan: '',
+    };
+    if (!arrowsClockActive || gameState !== 'playing') return empty;
+
+    let liveChess: Chess;
+    try {
+      liveChess = new Chess(fen);
+    } catch {
+      return empty;
     }
+
     const shiroColor: Color = playerColor === 'w' ? 'b' : 'w';
-    const planUci = (activePlanRef.current?.steps || []).filter((s) => s.side === 'bot').map((s) => s.uci);
-    const fallbackMovesUci =
-      turn === shiroColor && analysis?.candidates?.length
-        ? analysis.candidates.slice(0, 2).map((c) => `${c.move.from}${c.move.to}`)
-        : [];
-    const res = buildIntentArrowsFromPosition({
+    const matchingAnalysis = analysis && analysis.fen === fen ? analysis : null;
+    const evalW = matchingAnalysis?.evalWhite ?? 0;
+    const mateW = matchingAnalysis?.mate ?? null;
+    const prevSnap = prevEvalSnapshotRef.current;
+    const evalSwing =
+      prevSnap.fen && prevSnap.fen !== fen && matchingAnalysis ? Math.abs(evalW - prevSnap.evalWhite) : 0;
+    if (matchingAnalysis && prevSnap.fen !== fen) {
+      prevEvalSnapshotRef.current = { fen, evalWhite: evalW };
+    }
+
+    const boardPhase =
+      matchingAnalysis?.phase ??
+      (liveChess.moveNumber() <= 10 ? 'OPENING' : liveChess.moveNumber() >= 28 ? 'ENDGAME' : 'MIDDLEGAME');
+    const tension = matchingAnalysis?.tension ?? (liveChess.inCheck() ? 0.85 : 0.25);
+    const liveHanging = matchingAnalysis
+      ? matchingAnalysis.hangingSquares.filter((h) => h.value >= PIECE_VALUES.n).map((h) => h.square)
+      : [];
+
+    const trigger = shouldSketchStreamerIntent({
+      phase: boardPhase,
+      tension,
+      evalWhite: evalW,
+      mate: mateW,
+      shiroColor,
+      facet: facetState.facet,
+      lastMoveSym: lastMoveBadge?.classification.sym ?? null,
+      evalSwing,
+      hangingCount: liveHanging.length,
+      inCheck: liveChess.inCheck(),
+      hasThreat: Boolean(matchingAnalysis?.threatMoveSan),
+      moveNumber: liveChess.moveNumber(),
+      secsLeft: isLowClockForIntent ? 45 : 120,
+    });
+
+    if (!trigger.shouldSketch) {
+      return { ...empty, emotion: trigger.emotion };
+    }
+
+    const seedPvUci =
+      matchingAnalysis?.candidates?.[0]?.pv && matchingAnalysis.candidates[0].pv.length > 0
+        ? matchingAnalysis.candidates[0].pv
+        : (activePlanRef.current?.steps || []).map((s) => s.uci);
+
+    const seq = buildMultiPlyIntentSequence({
       fen,
       shiroColor,
       facet: facetState.facet,
-      planMovesUci: planUci,
-      fallbackMovesUci,
-      hangingSquares,
-      allowDecoy: true,
-      alwaysShowIntent: true,
+      trigger,
+      seedPvUci,
+      hangingSquares: liveHanging,
+      maxPlies: trigger.targetPlies,
     });
+
     return {
-      arrows: res.arrows.map((a) => ({
+      shouldSketch: seq.shouldSketch,
+      reason: seq.reason,
+      emotion: seq.emotion,
+      labelVi: seq.labelVi,
+      arrows: seq.arrows,
+      circles: seq.circles.map((c) => ({
+        square: c.square,
+        color: c.color,
+        kind: c.kind,
+      })),
+      tag: seq.tag,
+      summaryPvSan: seq.summaryPvSan,
+    };
+  }, [analysis, arrowsClockActive, facetState.facet, fen, gameState, isLowClockForIntent, lastMoveBadge?.classification.sym, playerColor]);
+
+  const intentSketchRef = useRef(intentSketch);
+  intentSketchRef.current = intentSketch;
+  const intentSig =
+    intentSketch.shouldSketch && intentSketch.arrows.length > 0
+      ? `${activeTab}:${fen}:${intentSketch.reason}:${intentSketch.arrows[0].from}->${intentSketch.arrows[0].to}:${intentSketch.arrows.length}`
+      : '';
+
+  // Choreographed 60fps streamer cursor animation keyed strictly on primitive `intentSig`
+  // so 1Hz clock ticks or object identity churn can NEVER abort or freeze an active sketch!
+  useEffect(() => {
+    const snap = intentSketchRef.current;
+    latestArrowTagRef.current = snap.tag;
+
+    if (streamerRafRef.current !== null) {
+      window.cancelAnimationFrame(streamerRafRef.current);
+      streamerRafRef.current = null;
+    }
+    if (streamerFadeTimerRef.current !== null) {
+      window.clearTimeout(streamerFadeTimerRef.current);
+      streamerFadeTimerRef.current = null;
+    }
+
+    if (!intentSig || !snap.shouldSketch || snap.arrows.length === 0) {
+      lastArrowSigRef.current = '';
+      streamerSketchEndTsRef.current = 0;
+      streamerSketchPostponedRef.current = false;
+      if (isBotThinking && sketchArrowsEnabled && lastMove && gameState === 'playing') {
+        const idleScript = buildIdleEmotionCursorScript({
+          orientation,
+          emotion: snap.emotion,
+          focusSquare: lastMove.to,
+          startPos: streamerCursorPosRef.current,
+        });
+        const tStart = performance.now();
+        let fIdx = 0;
+        const trailBuf: Array<{ x: number; y: number }> = [];
+        const stepIdle = (now: number) => {
+          const elapsed = Math.max(0, now - tStart);
+          while (fIdx < idleScript.frames.length - 1 && idleScript.frames[fIdx].tMs < elapsed) {
+            fIdx++;
+          }
+          const fr = idleScript.frames[fIdx];
+          if (!fr) return;
+          streamerCursorPosRef.current = { x: fr.x, y: fr.y };
+          trailBuf.push({ x: fr.x, y: fr.y });
+          if (trailBuf.length > 10) trailBuf.shift();
+          setStreamerCursorAnim({
+            frame: fr,
+            trail: [...trailBuf],
+            revealedArrows: 0,
+            activeArrowIdx: -1,
+            arrowProgress: 0,
+            revealedCircles: 0,
+            activeCircleIdx: -1,
+            circleProgress: 0,
+            emotion: snap.emotion,
+          });
+          if (elapsed < idleScript.totalDurationMs) {
+            streamerRafRef.current = window.requestAnimationFrame(stepIdle);
+          } else {
+            streamerFadeTimerRef.current = window.setTimeout(() => {
+              setStreamerCursorAnim((prev) => ({ ...prev, frame: null, trail: [] }));
+            }, 280);
+          }
+        };
+        streamerRafRef.current = window.requestAnimationFrame(stepIdle);
+        return () => {
+          if (streamerRafRef.current !== null) window.cancelAnimationFrame(streamerRafRef.current);
+          if (streamerFadeTimerRef.current !== null) window.clearTimeout(streamerFadeTimerRef.current);
+        };
+      }
+
+      setStreamerCursorAnim({
+        frame: null,
+        trail: [],
+        revealedArrows: 0,
+        activeArrowIdx: -1,
+        arrowProgress: 0,
+        revealedCircles: 0,
+        activeCircleIdx: -1,
+        circleProgress: 0,
+        emotion: snap.emotion,
+      });
+      return;
+    }
+
+    lastArrowSigRef.current = intentSig;
+    const script = buildStreamerCursorScript({
+      orientation,
+      emotion: snap.emotion,
+      arrows: snap.arrows.map((a) => ({
+        from: a.from,
+        to: a.to,
+        side: a.side,
+        isCapture: a.isCapture,
+        isCheck: a.isCheck,
+        curveOffset: a.curveOffset,
+      })),
+      circles: snap.circles.map((c) => ({ square: c.square, kind: c.kind })),
+      startPos: streamerCursorPosRef.current,
+    });
+
+    const tStart = performance.now();
+    streamerSketchEndTsRef.current = tStart + script.totalDurationMs + 650;
+    streamerSketchPostponedRef.current = false;
+    let fIdx = 0;
+    const trailBuf: Array<{ x: number; y: number }> = [];
+
+    const tick = (now: number) => {
+      const elapsed = Math.max(0, now - tStart);
+      while (fIdx < script.frames.length - 1 && script.frames[fIdx].tMs < elapsed) {
+        fIdx++;
+      }
+      const fr = script.frames[fIdx];
+      if (!fr) return;
+      streamerCursorPosRef.current = { x: fr.x, y: fr.y };
+      trailBuf.push({ x: fr.x, y: fr.y });
+      if (trailBuf.length > 16) trailBuf.shift();
+
+      setStreamerCursorAnim({
+        frame: fr,
+        trail: [...trailBuf],
+        revealedArrows: fr.revealedArrows,
+        activeArrowIdx: fr.activeArrowIdx,
+        arrowProgress: fr.arrowProgress,
+        revealedCircles: fr.revealedCircles,
+        activeCircleIdx: fr.activeCircleIdx,
+        circleProgress: fr.circleProgress,
+        emotion: script.emotion,
+      });
+
+      if (elapsed < script.totalDurationMs) {
+        streamerRafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        setStreamerCursorAnim({
+          frame: fr,
+          trail: [],
+          revealedArrows: snap.arrows.length,
+          activeArrowIdx: -1,
+          arrowProgress: 0,
+          revealedCircles: snap.circles.length,
+          activeCircleIdx: -1,
+          circleProgress: 0,
+          emotion: script.emotion,
+        });
+        streamerFadeTimerRef.current = window.setTimeout(() => {
+          setStreamerCursorAnim((prev) => ({ ...prev, frame: null, trail: [] }));
+        }, 700);
+      }
+    };
+
+    streamerRafRef.current = window.requestAnimationFrame(tick);
+    return () => {
+      if (streamerRafRef.current !== null) window.cancelAnimationFrame(streamerRafRef.current);
+      if (streamerFadeTimerRef.current !== null) window.clearTimeout(streamerFadeTimerRef.current);
+    };
+  }, [gameState, intentSig, isBotThinking, lastMove, orientation, sketchArrowsEnabled]);
+
+  const progressiveIntentArrows: BoardArrow[] = useMemo(() => {
+    if (!intentSketch.shouldSketch || intentSketch.arrows.length === 0) return [];
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isSyncing =
+      !prefersReduced &&
+      streamerRafRef.current !== null &&
+      Boolean(intentSig) &&
+      lastArrowSigRef.current === intentSig;
+    const revCount = isSyncing ? streamerCursorAnim.revealedArrows : intentSketch.arrows.length;
+    const actIdx = isSyncing ? streamerCursorAnim.activeArrowIdx : -1;
+    const actProg = isSyncing ? streamerCursorAnim.arrowProgress : 0;
+    return intentSketch.arrows.slice(0, 4).map((a, idx) => {
+      let drawProgress = 1;
+      if (isSyncing) {
+        drawProgress = 0;
+        if (idx < revCount) drawProgress = 1;
+        else if (idx === actIdx) drawProgress = actProg;
+      }
+      return {
         from: a.from,
         to: a.to,
         color: a.color,
         dashed: a.dashed,
-      })),
-      circles: res.circles.map((c) => ({
-        square: c.square,
-        color: c.color,
-      })),
-      tag: res.tag,
-    };
-  }, [analysis, arrowsClockActive, facetState.facet, fen, gameState, hangingSquares, isBotThinking, playerColor, turn]);
+        step: a.step,
+        side: a.side,
+        label: a.label,
+        curveOffset: a.curveOffset,
+        drawProgress,
+      };
+    });
+  }, [intentSig, intentSketch, streamerCursorAnim.activeArrowIdx, streamerCursorAnim.arrowProgress, streamerCursorAnim.revealedArrows]);
 
-  useEffect(() => {
-    latestArrowTagRef.current = intentSketch.tag;
-    if (intentSketch.arrows.length === 0) {
-      setVirtualArrowCursor(null);
-      lastArrowSigRef.current = '';
-      return;
-    }
-    const first = intentSketch.arrows[0];
-    const sig = `${activeTab}:${fen}:${first.from}->${first.to}`;
-    if (sig === lastArrowSigRef.current) return;
-    lastArrowSigRef.current = sig;
-    const pts = buildArrowLineWaypoints(first.from, first.to, orientation, 14);
-    let idx = 0;
-    const timer = window.setInterval(() => {
-      if (idx >= pts.length) {
-        window.clearInterval(timer);
-        window.setTimeout(() => setVirtualArrowCursor(null), 180);
-        return;
+  const progressiveIntentCircles: BoardCircle[] = useMemo(() => {
+    if (!intentSketch.shouldSketch || intentSketch.circles.length === 0) return [];
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isSyncing =
+      !prefersReduced &&
+      streamerRafRef.current !== null &&
+      Boolean(intentSig) &&
+      lastArrowSigRef.current === intentSig;
+    const revCount = isSyncing ? streamerCursorAnim.revealedCircles : intentSketch.circles.length;
+    const actIdx = isSyncing ? streamerCursorAnim.activeCircleIdx : -1;
+    const actProg = isSyncing ? streamerCursorAnim.circleProgress : 0;
+    return intentSketch.circles.map((c, idx) => {
+      let sketchProgress = 1;
+      if (isSyncing) {
+        sketchProgress = 0;
+        if (idx < revCount) sketchProgress = 1;
+        else if (idx === actIdx) sketchProgress = actProg;
       }
-      setVirtualArrowCursor(pts[idx]);
-      idx += 1;
-    }, 38);
-    return () => {
-      window.clearInterval(timer);
-      setVirtualArrowCursor(null);
-    };
-  }, [activeTab, fen, intentSketch, orientation]);
+      return { ...c, sketchProgress };
+    });
+  }, [intentSig, intentSketch, streamerCursorAnim.activeCircleIdx, streamerCursorAnim.circleProgress, streamerCursorAnim.revealedCircles]);
 
-  const virtualArrowCursorNode = virtualArrowCursor ? (
-    <div
-      aria-hidden="true"
-      data-testid="shiro-rightclick-cursor"
-      className="pointer-events-none absolute z-30 -ml-3 -mt-3 transition-all duration-75"
-      style={{
-        left: `${(virtualArrowCursor.x / 800) * 100}%`,
-        top: `${(virtualArrowCursor.y / 800) * 100}%`,
-      }}
-    >
-      <div className="relative w-6 h-6 rounded-full bg-[#F59E0B]/30 border-2 border-[#FDE68A] shadow-[0_0_16px_rgba(245,158,11,0.95)] flex items-center justify-center">
-        <div className="w-2 h-2 rounded-full bg-white" />
-      </div>
-    </div>
+  const virtualArrowCursorNode = streamerCursorAnim.frame ? (
+    <StreamerCursorOverlay
+      frame={streamerCursorAnim.frame}
+      trail={streamerCursorAnim.trail}
+      emotion={streamerCursorAnim.emotion}
+    />
   ) : null;
 
   // Idle & Off-Topic Banter (10.5s - 13.5s while player thinks on a live board)
@@ -3390,28 +3949,40 @@ export default function App() {
   }, [activeOpeningLine, chatLang, chatMessages, fen, gameState, isBotThinking, isPlayerTurn, moveHistory.length]);
 
   const boardArrows: BoardArrow[] = useMemo(() => {
-    if (queuedPremove && isBotThinking) {
-      return [
-        {
-          from: queuedPremove.from as Square,
-          to: queuedPremove.to as Square,
-          color: '#A855F7',
-          dashed: true,
-        },
-      ];
-    }
-    const base: BoardArrow[] = [];
-    if (showHints && analysis && analysis.candidates.length > 0 && !isBotThinking) {
+    const premoveArrow: BoardArrow | null =
+      queuedPremove && isBotThinking
+        ? {
+            from: queuedPremove.from as Square,
+            to: queuedPremove.to as Square,
+            color: '#A855F7',
+            dashed: true,
+          }
+        : null;
+
+    const grudgeHintArrow: BoardArrow | null = (() => {
+      if (!activeGrudgePuzzle || !grudgeHintVisible) return null;
+      const hintUci = (activeGrudgePuzzle.bestSolutionPv.split(/\s+/)[0] || '').toLowerCase();
+      if (hintUci.length < 4) return null;
+      return {
+        from: hintUci.slice(0, 2) as Square,
+        to: hintUci.slice(2, 4) as Square,
+        color: '#C084FC',
+        dashed: true,
+      };
+    })();
+
+    const hintArrows: BoardArrow[] = [];
+    if (showHints && analysis && analysis.fen === fen && analysis.candidates.length > 0 && !isBotThinking) {
       const top1 = analysis.candidates[0];
       const top2 = analysis.candidates[1];
       if (top1) {
-        base.push({
+        hintArrows.push({
           from: top1.move.from,
           to: top1.move.to,
           color: turn === playerColor ? '#C89B54' : '#DC2626',
         });
         if (top2 && Math.abs(top1.myEval - top2.myEval) <= 0.45) {
-          base.push({
+          hintArrows.push({
             from: top2.move.from,
             to: top2.move.to,
             color: '#60A5FA',
@@ -3420,22 +3991,30 @@ export default function App() {
         }
       }
     }
-    if (activeGrudgePuzzle && grudgeHintVisible) {
-      const hintUci = (activeGrudgePuzzle.bestSolutionPv.split(/\s+/)[0] || '').toLowerCase();
-      if (hintUci.length >= 4) {
-        base.push({
-          from: hintUci.slice(0, 2) as Square,
-          to: hintUci.slice(2, 4) as Square,
-          color: 'rgba(192, 132, 252, 0.55)',
+
+    const threatSq =
+      showHints && analysis && analysis.fen === fen && analysis.threatMoveSan && !isBotThinking
+        ? resolveThreatMoveUci(fen, analysis.threatMoveSan)
+        : null;
+    const threatArrow: BoardArrow | null = threatSq
+      ? {
+          from: threatSq.from,
+          to: threatSq.to,
+          color: '#EF4444',
           dashed: true,
-        });
-      }
-    }
-    if (intentSketch.arrows.length > 0) {
-      return [...base, ...intentSketch.arrows];
-    }
-    return base;
-  }, [activeGrudgePuzzle, analysis, grudgeHintVisible, intentSketch.arrows, isBotThinking, playerColor, queuedPremove, showHints, turn]);
+          side: 'opponent',
+        }
+      : null;
+
+    return reconcileBoardArrows({
+      maxArrows: 4,
+      premoveArrow,
+      grudgeHintArrow,
+      intentArrows: progressiveIntentArrows,
+      hintArrows,
+      threatArrow,
+    });
+  }, [activeGrudgePuzzle, analysis, fen, grudgeHintVisible, isBotThinking, playerColor, progressiveIntentArrows, queuedPremove, showHints, turn]);
 
   // Game Over accuracy metrics
   const gameStats = useMemo(() => {
@@ -3477,6 +4056,33 @@ export default function App() {
 
   const evalWhite = analysis?.evalWhite ?? 0;
   const mate = analysis?.mate ?? null;
+
+  const dynamicAvatarState = useMemo(() => {
+    const shiroColor: Color = playerColor === 'w' ? 'b' : 'w';
+    const shiroSign = shiroColor === 'w' ? 1 : -1;
+    let inCheckSide: Color | null = null;
+    try {
+      const c = new Chess(fen);
+      if (c.inCheck()) inCheckSide = c.turn();
+    } catch {
+      inCheckSide = null;
+    }
+    const lastHist = moveHistory[moveHistory.length - 1];
+    return resolveDynamicAvatarState({
+      facet: facetState.facet,
+      baseMood: coachReaction?.avatarMood,
+      shiroEval: evalWhite * shiroSign,
+      shiroMate: mate === null ? null : mate * shiroSign,
+      shiroInCheck: inCheckSide === shiroColor,
+      playerInCheck: inCheckSide === playerColor,
+      shiroSecsLeft: botSecs,
+      isThinking: isBotThinking,
+      isTalking: Boolean(streamingThought),
+      gameOutcome,
+      lastMoveSym: lastMoveBadge?.classification.sym ?? null,
+      lastMoveByShiro: lastHist ? lastHist.color === shiroColor : false,
+    });
+  }, [botSecs, coachReaction?.avatarMood, evalWhite, facetState.facet, fen, gameOutcome, isBotThinking, lastMoveBadge?.classification.sym, mate, moveHistory, playerColor, streamingThought]);
 
   const handleToggleLichessGate = useCallback(() => {
     setLichessGateEnabled((prev) => {
@@ -3533,9 +4139,17 @@ export default function App() {
   );
 
   const handleUploadCustomPortrait = useCallback((file: File) => {
+    const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const MAX_BYTES = 3 * 1024 * 1024;
+    if (!ALLOWED_TYPES.has((file.type || '').toLowerCase()) || file.size > MAX_BYTES) {
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+      if (
+        typeof reader.result === 'string' &&
+        /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(reader.result)
+      ) {
         setCustomPortraitUrl(reader.result);
         saveCustomPortrait(reader.result);
       }
@@ -3552,6 +4166,8 @@ export default function App() {
     const due = listDueWeaknessPuzzles(weaknessStoreRef.current, Math.trunc(Date.now() / 1000), 1);
     if (due.length === 0) return;
     const p = due[0];
+    turnTokenRef.current += 1;
+    clearPendingTimers();
     setActiveGrudgePuzzle(p);
     setGrudgeHintVisible(false);
     setGrudgeStatusNote('Tìm nước đúng nhất');
@@ -3564,7 +4180,7 @@ export default function App() {
     grudgeHintTimerRef.current = window.setTimeout(() => {
       setGrudgeHintVisible(true);
     }, 10000);
-  }, []);
+  }, [clearPendingTimers]);
 
   const dueGrudgeCount = listDueWeaknessPuzzles(weaknessStore).length;
 
@@ -3654,11 +4270,38 @@ export default function App() {
               evalWhite={evalWhite}
               mate={mate}
               arrows={boardArrows}
-              circles={intentSketch.circles}
+              circles={progressiveIntentCircles}
+              intentTrigger={intentSketch.reason}
               hangingSquares={hangingSquares}
               onPlayerMove={handlePlayerMove}
               overlayChildren={virtualArrowCursorNode}
             />
+            {intentSketch.shouldSketch && intentSketch.summaryPvSan && (
+              <div
+                data-testid="intent-sequence-strip"
+                className="w-full max-w-[720px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[#121215]/95 border border-[#27272a] text-[11px]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1 font-semibold text-[#fafafa] shrink-0">
+                    <span className="w-2 h-2 rounded-full bg-[#f59e0b]" />
+                    {intentSketch.labelVi}
+                  </span>
+                  <span className="font-mono-num text-[#a1a1aa] truncate" title={intentSketch.summaryPvSan}>
+                    {intentSketch.summaryPvSan}
+                  </span>
+                </div>
+                <div className="hidden sm:flex items-center gap-2.5 text-[10px] text-[#a1a1aa] shrink-0">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-0.5 rounded bg-[#f59e0b]" />
+                    Shiro
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-0.5 border-t border-dashed border-[#fb7185]" />
+                    Đối thủ
+                  </span>
+                </div>
+              </div>
+            )}
           </section>
 
           <GameSidebar
@@ -3697,6 +4340,9 @@ export default function App() {
             onUndo={handleUndo}
             onToggleHints={() => setShowHints((s) => !s)}
             onStartGrudgePuzzle={handleStartGrudgeRevenge}
+            dynamicAvatarMood={dynamicAvatarState.mood}
+            dynamicAvatarReaction={dynamicAvatarState.reactionClipId}
+            dynamicAvatarContextKey={`${dynamicAvatarState.contextTag}-${moveHistory.length}-${gameOutcome}`}
           />
         </main>
       )}
@@ -3718,7 +4364,8 @@ export default function App() {
           evalWhite={evalWhite}
           mate={mate}
           arrows={boardArrows}
-          circles={intentSketch.circles}
+          circles={progressiveIntentCircles}
+          intentTrigger={intentSketch.reason}
           arrowCursorOverlay={virtualArrowCursorNode}
           hangingSquares={hangingSquares}
           analysis={analysis}
@@ -3902,6 +4549,7 @@ export default function App() {
             appendOverlayLog('[MEMORY] Đã dọn sạch dữ liệu Bộ nhớ tự học, Soul & Long-Term Bond.');
           }}
           onOpenLocalExport={() => setLocalExportOpen(true)}
+          fairPlaySnapshot={fairPlaySnapshot}
         />
       )}
 
@@ -3927,23 +4575,7 @@ export default function App() {
         pgn={chessRef.current.pgn() || fen}
         miniReview={postGameMiniReview}
         dueGrudgeCount={listDueWeaknessPuzzles(weaknessStore).length}
-        onStartGrudgePuzzle={() => {
-          const due = listDueWeaknessPuzzles(weaknessStoreRef.current, Math.trunc(Date.now() / 1000), 1);
-          if (due.length === 0) return;
-          const p = due[0];
-          setActiveGrudgePuzzle(p);
-          setGrudgeHintVisible(false);
-          setGrudgeStatusNote('Tìm nước đúng nhất (Gợi ý mũi tên sau 10s)');
-          setFen(p.fenBefore);
-          setGameState('playing');
-          setActiveTab('board');
-          if (grudgeHintTimerRef.current !== null) {
-            window.clearTimeout(grudgeHintTimerRef.current);
-          }
-          grudgeHintTimerRef.current = window.setTimeout(() => {
-            setGrudgeHintVisible(true);
-          }, 10000);
-        }}
+        onStartGrudgePuzzle={handleStartGrudgeRevenge}
         onPlayAgain={() => startNewGame()}
         onReturnTitle={() => {
           setGameState('playing');
@@ -3973,10 +4605,18 @@ export default function App() {
         }}
         timeControlMins={timeControlMins}
         onChangeTimeControl={(mins) => {
+          clearPendingTimers();
+          turnTokenRef.current += 1;
+          setIsBotThinking(false);
+          setIsBotTypingChat(false);
           setTimeControlMins(mins);
           timeControlMinsRef.current = mins;
-          setPlayerSecs(mins * 60);
-          setBotSecs(mins * 60);
+          const secs = mins * 60;
+          playerSecsRef.current = secs;
+          botSecsRef.current = secs;
+          clockLastTickRef.current = performance.now();
+          setPlayerSecs(secs);
+          setBotSecs(secs);
         }}
         selectedArchetype={selectedArchetype}
         onChangeArchetype={(arch) => {

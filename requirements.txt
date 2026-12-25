@@ -1,0 +1,28 @@
+# Shiro (CoVua) Desktop & Packaging Dependencies
+# Tested on Python 3.12+ / Windows 11 with lightweight EXE packaging via build.bat.
+
+# Core Desktop GUI & SVG/WebP Avatar Rendering
+PyQt6>=6.7.0,<7.0.0
+PyQt6-Qt6>=6.7.0,<7.0.0
+
+# Chess Rules, UCI Engine & Board Vision
+chess>=1.11.0,<2.0.0
+numpy>=2.0.0,<3.0.0
+opencv-python>=4.10.0
+mss>=9.0.0,<11.0.0
+Pillow>=10.0.0
+
+# HTTP Clients (Lichess Bot Gate / Local Ollama Probe)
+requests>=2.31.0,<3.0.0
+httpx>=0.27.0,<1.0.0
+
+# Standalone Executable Builder (build.bat)
+pyinstaller>=6.10.0,<7.0.0
+
+# ------------------------------------------------------------------
+# Optional: Local Maia-3 Neural Policy Inference (excluded from EXE
+# by build.bat to keep ChessAssistant.exe fast & lightweight).
+# Install manually only when running from Python source with Maia3:
+#   torch>=2.2.0
+#   huggingface-hub>=0.24.0
+# ------------------------------------------------------------------

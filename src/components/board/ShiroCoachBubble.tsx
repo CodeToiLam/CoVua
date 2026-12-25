@@ -20,6 +20,8 @@ interface ShiroAvatarSvgProps {
   facet: ShiroFacet;
   size?: number;
   isTalking?: boolean;
+  isThinking?: boolean;
+  speechText?: string;
   reactionClipId?: string;
   reactionTriggerKey?: number;
   blipPulse?: number;
@@ -32,6 +34,8 @@ export const ShiroAvatarSvg: React.FC<ShiroAvatarSvgProps> = ({
   facet,
   size = 64,
   isTalking = false,
+  isThinking = false,
+  speechText = '',
   reactionClipId = '',
   reactionTriggerKey = 0,
   blipPulse = 0,
@@ -44,6 +48,8 @@ export const ShiroAvatarSvg: React.FC<ShiroAvatarSvgProps> = ({
       facet={facet}
       size={size}
       isTalking={isTalking}
+      isThinking={isThinking}
+      speechText={speechText}
       reactionClipId={reactionClipId}
       reactionTriggerKey={reactionTriggerKey}
       blipPulse={blipPulse}
@@ -182,6 +188,10 @@ interface ShiroCoachBubbleProps {
   onUploadCustomPortrait?: (file: File) => void;
   avatarSize?: number;
   compact?: boolean;
+  isThinking?: boolean;
+  dynamicMood?: string;
+  dynamicReactionClipId?: string;
+  avatarContextKey?: string;
 }
 
 export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
@@ -199,9 +209,14 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   onUploadCustomPortrait,
   avatarSize = 68,
   compact = false,
+  isThinking = false,
+  dynamicMood,
+  dynamicReactionClipId,
+  avatarContextKey = '',
 }) => {
-  const mood: ShiroAvatarMood =
-    reaction?.avatarMood ??
+  const mood: string =
+    dynamicMood ||
+    reaction?.avatarMood ||
     (facet === 'YANDERE_BERSERK'
       ? 'yandere'
       : facet === 'SLEEPY_DEREDERE'
@@ -237,19 +252,22 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
 
   const textFx = useMemo(() => detectFxFromText(bubbleRaw), [bubbleRaw]);
   const reactionClipId = useMemo(() => {
+    if (dynamicReactionClipId) return dynamicReactionClipId;
     if (!reaction) return '';
     if (mood === 'yandere') return resolveReactionClipId({ eventKind: 'yandere_spike', tilt: 8.5 });
     if (mood === 'shocked') return resolveReactionClipId({ eventKind: 'time_scramble' });
     if (mood === 'excited') return resolveReactionClipId({ eventKind: 'player_blunder' });
     if (mood === 'impressed') return resolveReactionClipId({ eventKind: 'brilliant' });
+    if (mood === 'teary' || mood === 'sad') return resolveReactionClipId({ eventKind: 'defeat' });
+    if (mood === 'smug') return resolveReactionClipId({ eventKind: 'victory' });
     return '';
-  }, [reaction, mood]);
+  }, [dynamicReactionClipId, reaction, mood]);
 
   useEffect(() => {
-    if (reactionTs > 0 && reactionClipId) {
+    if ((reactionTs > 0 || avatarContextKey) && reactionClipId) {
       setReactionTriggerKey((k) => k + 1);
     }
-  }, [reactionTs, reactionClipId]);
+  }, [reactionTs, avatarContextKey, reactionClipId]);
 
   useEffect(() => {
     const prevRaw = lastRawRef.current;
@@ -374,7 +392,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   return (
     <div
       data-testid="shiro-coach-cluster"
-      style={getKatanaThemeVars(facet, mood)}
+      style={getKatanaThemeVars(facet, mood as ShiroAvatarMood)}
       className={`rounded-xl bg-[#18181b] border transition-colors ${
         isYandere ? 'border-[#ef4444]/55' : 'border-[#27272a]'
       } ${compact ? 'p-3' : 'p-3.5'}`}
@@ -385,6 +403,8 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
           facet={facet}
           size={avatarSize}
           isTalking={isMidTypewriter}
+          isThinking={isThinking}
+          speechText={bubbleRaw}
           reactionClipId={reactionClipId}
           reactionTriggerKey={reactionTriggerKey}
           blipPulse={blipPulse}

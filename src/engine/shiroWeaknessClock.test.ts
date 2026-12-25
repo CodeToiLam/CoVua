@@ -31,6 +31,60 @@ test('HumanThinkClock v4.6 PRNG is deterministic across FEN halfmove/clock bucke
   assert.ok(Math.abs(boxMullerNormal(a[0], a[1])) < 10);
 });
 
+test('HumanThinkClock applies deterministic Kaladin closed-loop jitter while protecting time scramble', () => {
+  const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7';
+  const base = computeHumanThinkClockV46({
+    fen,
+    ply: 18,
+    remainingMs: 140000,
+    incrementMs: 2000,
+    phase: 'middlegame',
+    facet: 'TRICKSTER',
+  });
+  const cal1 = computeHumanThinkClockV46({
+    fen,
+    ply: 18,
+    remainingMs: 140000,
+    incrementMs: 2000,
+    phase: 'middlegame',
+    facet: 'TRICKSTER',
+    kaladinFlatTimingScore: 0.85,
+    kaladinCadenceClusterRatio: 0.80,
+  });
+  const cal2 = computeHumanThinkClockV46({
+    fen,
+    ply: 18,
+    remainingMs: 140000,
+    incrementMs: 2000,
+    phase: 'middlegame',
+    facet: 'TRICKSTER',
+    kaladinFlatTimingScore: 0.85,
+    kaladinCadenceClusterRatio: 0.80,
+  });
+  assert.equal(base.kaladinCalibrated, false);
+  assert.equal(base.kaladinJitterMs, 0);
+  assert.equal(cal1.kaladinCalibrated, true);
+  assert.equal(cal1.thinkTimeMs, cal2.thinkTimeMs);
+  assert.equal(cal1.kaladinJitterMs, cal2.kaladinJitterMs);
+  assert.notEqual(cal1.thinkTimeMs, base.thinkTimeMs);
+
+  // Under < 15s time scramble, safety guard suppresses Kaladin jitter
+  const scramble = computeHumanThinkClockV46({
+    fen,
+    ply: 24,
+    remainingMs: 11000,
+    incrementMs: 0,
+    phase: 'middlegame',
+    facet: 'YANDERE_BERSERK',
+    kaladinFlatTimingScore: 0.95,
+    kaladinCadenceClusterRatio: 0.95,
+  });
+  assert.equal(scramble.mode, 'TIME_SCRAMBLE');
+  assert.equal(scramble.kaladinCalibrated, false);
+  assert.equal(scramble.kaladinJitterMs, 0);
+  assert.ok(scramble.thinkTimeMs <= 900);
+});
+
 test('HumanThinkClock v4.6 enforces Snap-Move, Opening, Deep Tank, Time-Scramble cap, and First-Move <1800ms', () => {
   const fen = 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
   const opening = computeHumanThinkClockV46({

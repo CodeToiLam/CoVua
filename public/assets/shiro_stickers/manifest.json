@@ -1,0 +1,189 @@
+{
+  "version": "1.0.0",
+  "source": "src/assets/images/shiro_expression_sheet_1798180645500.jpg",
+  "count": 12,
+  "canvas_px": 512,
+  "padding_ratio": 0.06,
+  "stickers": {
+    "sleepy_rest": {
+      "id": "sleepy_rest",
+      "file": "01_sleepy_rest.png",
+      "url": "/assets/shiro_stickers/01_sleepy_rest.png",
+      "index": 1,
+      "description": "Sleepy dreamy half-lidded gaze resting cheek on hand",
+      "source_bbox": [
+        35,
+        30,
+        300,
+        301
+      ],
+      "canvas_px": 512,
+      "size_kb": 345.3
+    },
+    "thinking": {
+      "id": "thinking",
+      "file": "02_thinking.png",
+      "url": "/assets/shiro_stickers/02_thinking.png",
+      "index": 2,
+      "description": "Curious thinking with finger on chin",
+      "source_bbox": [
+        328,
+        23,
+        585,
+        303
+      ],
+      "canvas_px": 512,
+      "size_kb": 321.4
+    },
+    "warm_smile": {
+      "id": "warm_smile",
+      "file": "03_warm_smile.png",
+      "url": "/assets/shiro_stickers/03_warm_smile.png",
+      "index": 3,
+      "description": "Soft warm smile",
+      "source_bbox": [
+        607,
+        28,
+        865,
+        300
+      ],
+      "canvas_px": 512,
+      "size_kb": 330.5
+    },
+    "giggle": {
+      "id": "giggle",
+      "file": "04_giggle.png",
+      "url": "/assets/shiro_stickers/04_giggle.png",
+      "index": 4,
+      "description": "Giggling behind sweater sleeve",
+      "source_bbox": [
+        43,
+        322,
+        304,
+        594
+      ],
+      "canvas_px": 512,
+      "size_kb": 342.7
+    },
+    "shocked": {
+      "id": "shocked",
+      "file": "05_shocked.png",
+      "url": "/assets/shiro_stickers/05_shocked.png",
+      "index": 5,
+      "description": "Wide-eyed shocked with perked ears",
+      "source_bbox": [
+        320,
+        317,
+        588,
+        594
+      ],
+      "canvas_px": 512,
+      "size_kb": 321.7
+    },
+    "confused": {
+      "id": "confused",
+      "file": "06_confused.png",
+      "url": "/assets/shiro_stickers/06_confused.png",
+      "index": 6,
+      "description": "Confused head tilt with drooping ears",
+      "source_bbox": [
+        611,
+        319,
+        869,
+        595
+      ],
+      "canvas_px": 512,
+      "size_kb": 321.8
+    },
+    "dozing": {
+      "id": "dozing",
+      "file": "07_dozing.png",
+      "url": "/assets/shiro_stickers/07_dozing.png",
+      "index": 7,
+      "description": "Peacefully dozing with eyes closed",
+      "source_bbox": [
+        38,
+        608,
+        306,
+        886
+      ],
+      "canvas_px": 512,
+      "size_kb": 352.1
+    },
+    "shy_blush": {
+      "id": "shy_blush",
+      "file": "08_shy_blush.png",
+      "url": "/assets/shiro_stickers/08_shy_blush.png",
+      "index": 8,
+      "description": "Shy deep blush hiding lower face in sleeves",
+      "source_bbox": [
+        327,
+        608,
+        588,
+        886
+      ],
+      "canvas_px": 512,
+      "size_kb": 341.0
+    },
+    "pout": {
+      "id": "pout",
+      "file": "09_pout.png",
+      "url": "/assets/shiro_stickers/09_pout.png",
+      "index": 9,
+      "description": "Pouting puffed cheeks with furrowed white brows",
+      "source_bbox": [
+        608,
+        610,
+        865,
+        884
+      ],
+      "canvas_px": 512,
+      "size_kb": 335.6
+    },
+    "teary_sad": {
+      "id": "teary_sad",
+      "file": "10_teary_sad.png",
+      "url": "/assets/shiro_stickers/10_teary_sad.png",
+      "index": 10,
+      "description": "Teary sad eyes",
+      "source_bbox": [
+        44,
+        902,
+        296,
+        1178
+      ],
+      "canvas_px": 512,
+      "size_kb": 325.6
+    },
+    "focused": {
+      "id": "focused",
+      "file": "11_focused.png",
+      "url": "/assets/shiro_stickers/11_focused.png",
+      "index": 11,
+      "description": "Focused attentive gaze",
+      "source_bbox": [
+        332,
+        900,
+        584,
+        1177
+      ],
+      "canvas_px": 512,
+      "size_kb": 317.4
+    },
+    "smug_thumbs_up": {
+      "id": "smug_thumbs_up",
+      "file": "12_smug_thumbs_up.png",
+      "url": "/assets/shiro_stickers/12_smug_thumbs_up.png",
+      "index": 12,
+      "description": "Gentle smug grin with thumbs-up peeking from sleeve",
+      "source_bbox": [
+        610,
+        899,
+        869,
+        1177
+      ],
+      "canvas_px": 512,
+      "size_kb": 331.8
+    }
+  }
+}

@@ -48,6 +48,8 @@ except ModuleNotFoundError:
         "THINK_CLOCK_COLD_PRODIGY_MULT", "THINK_CLOCK_COLD_PRODIGY_SIGMA",
         "THINK_CLOCK_DEFAULT_SIGMA", "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN",
         "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX", "THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX",
+        "THINK_CLOCK_KALADIN_FLAT_THRESHOLD", "THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD",
+        "THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX", "THINK_CLOCK_KALADIN_JITTER_MS_MAX",
         "_u32", "_imul32", "normalize_fen_for_seed", "compute_clock_bucket",
         "hash_seed_uint32", "mulberry32", "box_muller_normal",
         "compute_normalized_entropy", "compute_human_think_clock_v46",
@@ -110,6 +112,53 @@ class TestV46HumanThinkClock(unittest.TestCase):
         self.assertEqual(recap["mode"], "SNAP_MOVE")
         self.assertGreaterEqual(recap["think_time_ms"], 450)
         self.assertLessEqual(recap["think_time_ms"], 950)
+
+    def test_kaladin_closed_loop_calibration_and_scramble_guard(self):
+        fen = "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7"
+        base = hl.compute_human_think_clock_v46(
+            fen=fen, ply=18, remaining_ms=140000, increment_ms=2000, phase="middlegame", facet="TRICKSTER"
+        )
+        cal1 = hl.compute_human_think_clock_v46(
+            fen=fen,
+            ply=18,
+            remaining_ms=140000,
+            increment_ms=2000,
+            phase="middlegame",
+            facet="TRICKSTER",
+            kaladin_flat_timing_score=0.85,
+            kaladin_cadence_cluster_ratio=0.80,
+        )
+        cal2 = hl.compute_human_think_clock_v46(
+            fen=fen,
+            ply=18,
+            remaining_ms=140000,
+            increment_ms=2000,
+            phase="middlegame",
+            facet="TRICKSTER",
+            kaladin_flat_timing_score=0.85,
+            kaladin_cadence_cluster_ratio=0.80,
+        )
+        self.assertFalse(base["kaladin_calibrated"])
+        self.assertEqual(base["kaladin_jitter_ms"], 0)
+        self.assertTrue(cal1["kaladin_calibrated"])
+        self.assertEqual(cal1["think_time_ms"], cal2["think_time_ms"])
+        self.assertEqual(cal1["kaladin_jitter_ms"], cal2["kaladin_jitter_ms"])
+        self.assertNotEqual(cal1["think_time_ms"], base["think_time_ms"])
+
+        scramble = hl.compute_human_think_clock_v46(
+            fen=fen,
+            ply=24,
+            remaining_ms=11000,
+            increment_ms=0,
+            phase="middlegame",
+            facet="YANDERE_BERSERK",
+            kaladin_flat_timing_score=0.95,
+            kaladin_cadence_cluster_ratio=0.95,
+        )
+        self.assertEqual(scramble["mode"], "TIME_SCRAMBLE")
+        self.assertFalse(scramble["kaladin_calibrated"])
+        self.assertEqual(scramble["kaladin_jitter_ms"], 0)
+        self.assertLessEqual(scramble["think_time_ms"], 900)
 
         forced = hl.compute_human_think_clock_v46(
             fen=fen,

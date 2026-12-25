@@ -296,6 +296,502 @@ export function generateSigmaDriftPath(
   return generateBallisticInertiaPath(sx, sy, tx, ty, rng, options).points;
 }
 
+export type StreamerCursorGestureKind =
+  | 'move'
+  | 'circle'
+  | 'point'
+  | 'drawArrow'
+  | 'hoverScan'
+  | 'celebrate';
+
+export type StreamerCursorEmotion =
+  | 'brilliant'
+  | 'excited'
+  | 'tense'
+  | 'stuck'
+  | 'yandere'
+  | 'playful'
+  | 'cold'
+  | 'sleepy';
+
+export interface StreamerCursorFrame {
+  x: number;
+  y: number;
+  tMs: number;
+  gesture: StreamerCursorGestureKind;
+  pressing: boolean;
+  clicking: boolean;
+  tiltDeg: number;
+  activeArrowIdx: number;
+  arrowProgress: number;
+  revealedArrows: number;
+  activeCircleIdx: number;
+  circleProgress: number;
+  revealedCircles: number;
+  pulseIntensity: number;
+}
+
+export interface StreamerScriptArrow {
+  from: Square;
+  to: Square;
+  side: 'shiro' | 'opponent';
+  isCapture?: boolean;
+  isCheck?: boolean;
+  curveOffset?: number;
+}
+
+export interface StreamerScriptCircle {
+  square: Square;
+  kind?: 'target' | 'king' | 'brilliant' | 'threat' | 'player';
+}
+
+export interface StreamerCursorScript {
+  frames: StreamerCursorFrame[];
+  totalDurationMs: number;
+  emotion: StreamerCursorEmotion;
+}
+
+function sqCenter(sq: Square, orientation: 'w' | 'b'): { x: number; y: number } {
+  const fIdx = sq.charCodeAt(0) - 97;
+  const rIdx = 8 - parseInt(sq[1], 10);
+  const col = orientation === 'w' ? fIdx : 7 - fIdx;
+  const row = orientation === 'w' ? rIdx : 7 - rIdx;
+  return { x: col * 100 + 50, y: row * 100 + 50 };
+}
+
+function emotionKinematics(emotion: StreamerCursorEmotion) {
+  switch (emotion) {
+    case 'brilliant':
+      return { speed: 1.55, loops: 1.75, tremor: 1.1, pauseMs: 65, arrowMs: 210, pointTaps: 2, pulse: 1.0 };
+    case 'excited':
+      return { speed: 1.48, loops: 1.5, tremor: 1.2, pauseMs: 75, arrowMs: 220, pointTaps: 2, pulse: 0.9 };
+    case 'yandere':
+      return { speed: 1.52, loops: 1.85, tremor: 2.3, pauseMs: 60, arrowMs: 205, pointTaps: 2, pulse: 1.0 };
+    case 'tense':
+      return { speed: 1.28, loops: 1.45, tremor: 2.0, pauseMs: 95, arrowMs: 255, pointTaps: 2, pulse: 0.82 };
+    case 'stuck':
+      return { speed: 1.15, loops: 1.55, tremor: 1.7, pauseMs: 120, arrowMs: 280, pointTaps: 2, pulse: 0.72 };
+    case 'cold':
+      return { speed: 1.45, loops: 1.1, tremor: 0.35, pauseMs: 70, arrowMs: 200, pointTaps: 1, pulse: 0.6 };
+    case 'sleepy':
+      return { speed: 1.08, loops: 1.15, tremor: 0.8, pauseMs: 125, arrowMs: 290, pointTaps: 1, pulse: 0.45 };
+    case 'playful':
+    default:
+      return { speed: 1.38, loops: 1.35, tremor: 1.1, pauseMs: 85, arrowMs: 230, pointTaps: 2, pulse: 0.78 };
+  }
+}
+
+/**
+ * Generates an organic hand-drawn streamer lasso/circle path ("khoanh khoanh")
+ * around a square center with natural ellipse eccentricity, wobble, and drift.
+ */
+export function buildStreamerCirclePath(
+  cx: number,
+  cy: number,
+  radiusPx = 42,
+  loops = 1.65,
+  tremor = 1.2,
+  rng: () => number = Math.random
+): Array<{ x: number; y: number; progress: number }> {
+  const safeLoops = clamp(loops, 1.0, 2.6);
+  const steps = Math.round(safeLoops * 22);
+  const startAngle = -Math.PI * 0.45 + (rng() - 0.5) * 0.7;
+  const dir = rng() < 0.8 ? 1 : -1;
+  const rx = radiusPx * (0.94 + rng() * 0.14);
+  const ry = radiusPx * (0.9 + rng() * 0.16);
+  const driftX = (rng() - 0.5) * 5;
+  const driftY = (rng() - 0.5) * 5;
+  const pts: Array<{ x: number; y: number; progress: number }> = [];
+
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const easeU = u < 0.15 ? (u / 0.15) ** 1.3 * 0.15 : u > 0.85 ? 1 - ((1 - u) / 0.15) ** 1.2 * 0.15 : u;
+    const angle = startAngle + dir * easeU * safeLoops * Math.PI * 2;
+    const wobble = Math.sin(angle * 3.1 + rng() * 0.15) * (1.2 + tremor * 0.85);
+    const spiral = (u - 0.5) * 4.5;
+    const px = clamp(cx + Math.cos(angle) * (rx + wobble + spiral) + driftX * u + gaussRand(rng) * tremor * 0.65, 8, 792);
+    const py = clamp(cy + Math.sin(angle) * (ry + wobble - spiral * 0.6) + driftY * u + gaussRand(rng) * tremor * 0.65, 8, 792);
+    pts.push({ x: px, y: py, progress: clamp(u * 1.12, 0, 1) });
+  }
+  return pts;
+}
+
+/**
+ * Generates a rhythmic pointing/tapping ("chỉ chỉ") wiggle between two points or on a square.
+ */
+export function buildStreamerPointPath(
+  cx: number,
+  cy: number,
+  taps = 2,
+  amplitude = 14,
+  targetX?: number,
+  targetY?: number,
+  rng: () => number = Math.random
+): Array<{ x: number; y: number; clicking: boolean }> {
+  const safeTaps = Math.max(1, Math.min(4, taps));
+  const stepsPerTap = 10;
+  let ux = 0.72;
+  let uy = 0.69;
+  if (targetX !== undefined && targetY !== undefined) {
+    const dx = targetX - cx;
+    const dy = targetY - cy;
+    const d = Math.hypot(dx, dy);
+    if (d > 5) {
+      ux = dx / d;
+      uy = dy / d;
+    }
+  }
+  const pts: Array<{ x: number; y: number; clicking: boolean }> = [];
+  for (let t = 0; t < safeTaps; t++) {
+    for (let i = 0; i < stepsPerTap; i++) {
+      const u = i / (stepsPerTap - 1);
+      const jab = Math.sin(u * Math.PI) * amplitude * (0.9 + rng() * 0.2);
+      pts.push({
+        x: clamp(cx - ux * jab + gaussRand(rng) * 0.9, 8, 792),
+        y: clamp(cy - uy * jab + gaussRand(rng) * 0.9, 8, 792),
+        clicking: u >= 0.42 && u <= 0.68,
+      });
+    }
+  }
+  return pts;
+}
+
+/**
+ * Builds a complete choreographed streamer mouse script synchronized with
+ * multi-ply alternating arrows (Shiro + Opponent) and target circles.
+ */
+export function buildStreamerCursorScript(opts: {
+  orientation: 'w' | 'b';
+  emotion: StreamerCursorEmotion;
+  arrows: StreamerScriptArrow[];
+  circles: StreamerScriptCircle[];
+  startPos?: { x: number; y: number };
+  rng?: () => number;
+}): StreamerCursorScript {
+  const rng = opts.rng ?? Math.random;
+  const kin = emotionKinematics(opts.emotion);
+  const frames: StreamerCursorFrame[] = [];
+
+  let curX = opts.startPos?.x ?? 400;
+  let curY = opts.startPos?.y ?? 400;
+  let curVx = 0;
+  let curVy = 0;
+  let tMs = 0;
+  let revealedArrows = 0;
+  let revealedCircles = 0;
+
+  const pushFrame = (
+    x: number,
+    y: number,
+    dtMs: number,
+    gesture: StreamerCursorGestureKind,
+    pressing: boolean,
+    clicking: boolean,
+    activeArrowIdx: number,
+    arrowProgress: number,
+    activeCircleIdx: number,
+    circleProgress: number
+  ) => {
+    const prevX = frames.length > 0 ? frames[frames.length - 1].x : curX;
+    const vx = (x - prevX) / Math.max(8, dtMs);
+    const tiltDeg = clamp(vx * 18, -14, 14);
+    tMs += Math.max(10, Math.round(dtMs));
+    frames.push({
+      x: clamp(x, 6, 794),
+      y: clamp(y, 6, 794),
+      tMs,
+      gesture,
+      pressing,
+      clicking,
+      tiltDeg,
+      activeArrowIdx,
+      arrowProgress: clamp(arrowProgress, 0, 1),
+      revealedArrows,
+      activeCircleIdx,
+      circleProgress: clamp(circleProgress, 0, 1),
+      revealedCircles,
+      pulseIntensity: kin.pulse,
+    });
+    curX = x;
+    curY = y;
+  };
+
+  const travelTo = (tx: number, ty: number, speedMult = 1.0, activeArrowIdx = -1, arrowProgress = 0) => {
+    const seg = generateBallisticInertiaPath(curX, curY, tx, ty, rng, {
+      initialVx: curVx * 0.45,
+      initialVy: curVy * 0.45,
+      urgency: kin.speed * speedMult,
+      isDrag: false,
+      allowOvershoot: true,
+    });
+    const dt = seg.durationMs / Math.max(1, seg.points.length - 1);
+    for (let i = 1; i < seg.points.length; i++) {
+      pushFrame(seg.points[i].x, seg.points[i].y, dt, 'move', false, false, activeArrowIdx, arrowProgress, -1, 0);
+    }
+    curVx = seg.endVx;
+    curVy = seg.endVy;
+  };
+
+  // Phase 1: Emotional intro hover / figure-8 scan when tense, stuck, or brilliant
+  if (opts.circles.length > 0) {
+    const heroPt = sqCenter(opts.circles[0].square, opts.orientation);
+    if (opts.emotion === 'tense' || opts.emotion === 'stuck') {
+      travelTo(heroPt.x, heroPt.y, 1.15);
+      const scanSteps = 10;
+      for (let i = 0; i < scanSteps; i++) {
+        const u = i / (scanSteps - 1);
+        const sx = heroPt.x + Math.sin(u * Math.PI * 2) * (opts.emotion === 'stuck' ? 24 : 15) + gaussRand(rng) * kin.tremor;
+        const sy = heroPt.y + Math.sin(u * Math.PI * 4) * (opts.emotion === 'stuck' ? 10 : 6) + gaussRand(rng) * kin.tremor;
+        pushFrame(sx, sy, 18, 'hoverScan', false, false, -1, 0, -1, 0);
+      }
+    }
+  }
+
+  // Phase 2: Streamer circling ("khoanh khoanh") around the primary key square
+  const maxIntroCircles = Math.min(opts.circles.length, 1);
+  for (let cIdx = 0; cIdx < maxIntroCircles; cIdx++) {
+    const c = opts.circles[cIdx];
+    const cc = sqCenter(c.square, opts.orientation);
+    travelTo(cc.x + 28, cc.y - 24, 1.25);
+    const loopPts = buildStreamerCirclePath(cc.x, cc.y, 43, kin.loops, kin.tremor, rng);
+    const stepMs = Math.round(clamp((340 / kin.speed) / Math.max(12, loopPts.length), 11, 20));
+    for (let i = 0; i < loopPts.length; i++) {
+      pushFrame(
+        loopPts[i].x,
+        loopPts[i].y,
+        stepMs,
+        'circle',
+        true,
+        i === 0,
+        -1,
+        0,
+        cIdx,
+        loopPts[i].progress
+      );
+    }
+    revealedCircles = cIdx + 1;
+    // Brief human release beat
+    pushFrame(cc.x + gaussRand(rng) * 3, cc.y + gaussRand(rng) * 3, Math.round(kin.pauseMs * 0.45), 'point', false, false, -1, 0, -1, 0);
+  }
+
+  // Phase 3: Step-by-step alternating PV drawing (Shiro -> Opponent -> Shiro -> Opponent...)
+  for (let aIdx = 0; aIdx < opts.arrows.length; aIdx++) {
+    const a = opts.arrows[aIdx];
+    const p1 = sqCenter(a.from, opts.orientation);
+    const p2 = sqCenter(a.to, opts.orientation);
+    const speedForSide = a.side === 'opponent' ? 1.18 : 1.32;
+    travelTo(p1.x, p1.y, speedForSide);
+
+    // Slight streamer pause before dragging arrow
+    const beatMs = a.side === 'opponent' ? Math.round(kin.pauseMs * 1.1) : kin.pauseMs;
+    const beatSteps = Math.max(2, Math.round(beatMs / 32));
+    for (let b = 0; b < beatSteps; b++) {
+      pushFrame(
+        p1.x + gaussRand(rng) * kin.tremor * 0.45,
+        p1.y + gaussRand(rng) * kin.tremor * 0.45,
+        Math.round(beatMs / beatSteps),
+        'move',
+        false,
+        b === beatSteps - 1,
+        aIdx,
+        0,
+        -1,
+        0
+      );
+    }
+
+    // Drag arrow smoothly from `from` -> `to` with curved hand-drawn motion
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const perpX = -dy / len;
+    const perpY = dx / len;
+    const arc = a.curveOffset ? a.curveOffset : Math.min(22, len * 0.065);
+    const drawSteps = 14;
+    const drawDur = Math.round(kin.arrowMs * (a.side === 'opponent' ? 1.06 : 0.96) * clamp(len / 240, 0.78, 1.25));
+    const dtDraw = Math.max(12, Math.round(drawDur / drawSteps));
+
+    for (let i = 0; i <= drawSteps; i++) {
+      const u = i / drawSteps;
+      // Smooth ease-in-out with slight human acceleration
+      const ease = u < 0.5 ? 2 * u * u : 1 - ((-2 * u + 2) ** 2) / 2;
+      const bump = Math.sin(Math.PI * u) * arc;
+      const x = p1.x + dx * ease + perpX * bump + gaussRand(rng) * kin.tremor * 0.4 * (1 - u * 0.4);
+      const y = p1.y + dy * ease + perpY * bump + gaussRand(rng) * kin.tremor * 0.4 * (1 - u * 0.4);
+      pushFrame(x, y, dtDraw, 'drawArrow', true, false, aIdx, ease, -1, 0);
+    }
+
+    revealedArrows = aIdx + 1;
+
+    // Emphasize checks / captures / final payoff move with expressive tap-tap ("chỉ chỉ")
+    const isLast = aIdx === opts.arrows.length - 1;
+    if (isLast || a.isCheck || (a.isCapture && aIdx === 0)) {
+      const tapPts = buildStreamerPointPath(
+        p2.x,
+        p2.y,
+        isLast ? kin.pointTaps : 1,
+        isLast ? 13 : 9,
+        p1.x,
+        p1.y,
+        rng
+      );
+      for (const tp of tapPts) {
+        pushFrame(
+          tp.x,
+          tp.y,
+          17,
+          opts.emotion === 'brilliant' && isLast ? 'celebrate' : 'point',
+          false,
+          tp.clicking,
+          -1,
+          0,
+          -1,
+          0
+        );
+      }
+    }
+  }
+
+  // Phase 4: Circle any remaining secondary target/king square ("khoanh khoanh" payoff)
+  for (let cIdx = 1; cIdx < Math.min(opts.circles.length, 2); cIdx++) {
+    const c = opts.circles[cIdx];
+    const cc = sqCenter(c.square, opts.orientation);
+    travelTo(cc.x + 26, cc.y - 22, 1.28);
+    const loopPts = buildStreamerCirclePath(cc.x, cc.y, 41, Math.max(1.05, kin.loops * 0.72), kin.tremor, rng);
+    const stepMs = Math.round(clamp((280 / kin.speed) / Math.max(12, loopPts.length), 11, 20));
+    for (let i = 0; i < loopPts.length; i++) {
+      pushFrame(loopPts[i].x, loopPts[i].y, stepMs, 'circle', true, i === 0, -1, 0, cIdx, loopPts[i].progress);
+    }
+    revealedCircles = cIdx + 1;
+  }
+
+  // Ensure all circles/arrows are marked revealed by final hold frame
+  revealedArrows = opts.arrows.length;
+  revealedCircles = opts.circles.length;
+
+  // Brief natural settle hold at the final square (no abrupt pop-out)
+  const holdSteps = 7;
+  for (let h = 0; h < holdSteps; h++) {
+    const drift = Math.sin((h / holdSteps) * Math.PI * 2) * (opts.emotion === 'tense' ? 3.5 : 1.6);
+    pushFrame(curX + drift, curY - drift * 0.6, 30, 'point', false, false, -1, 0, -1, 0);
+  }
+
+  return {
+    frames,
+    totalDurationMs: tMs,
+    emotion: opts.emotion,
+  };
+}
+
+/**
+ * Subtle idle emotion-driven cursor script when Shiro is thinking in tense/stuck positions
+ * WITHOUT cluttering the board with arrows (natural streamer fidget / hover).
+ */
+export function buildIdleEmotionCursorScript(opts: {
+  orientation: 'w' | 'b';
+  emotion: StreamerCursorEmotion;
+  focusSquare: Square;
+  altSquare?: Square;
+  startPos?: { x: number; y: number };
+  rng?: () => number;
+}): StreamerCursorScript {
+  const rng = opts.rng ?? Math.random;
+  const kin = emotionKinematics(opts.emotion);
+  const frames: StreamerCursorFrame[] = [];
+  let curX = opts.startPos?.x ?? 400;
+  let curY = opts.startPos?.y ?? 400;
+  let tMs = 0;
+
+  const focus = sqCenter(opts.focusSquare, opts.orientation);
+  const alt = opts.altSquare ? sqCenter(opts.altSquare, opts.orientation) : null;
+
+  const seg = generateBallisticInertiaPath(curX, curY, focus.x, focus.y, rng, {
+    urgency: kin.speed * 0.85,
+    allowOvershoot: true,
+  });
+  const dt = seg.durationMs / Math.max(1, seg.points.length - 1);
+  for (const pt of seg.points) {
+    tMs += Math.max(12, Math.round(dt));
+    frames.push({
+      x: pt.x,
+      y: pt.y,
+      tMs,
+      gesture: 'move',
+      pressing: false,
+      clicking: false,
+      tiltDeg: clamp(((pt.x - curX) / Math.max(8, dt)) * 14, -10, 10),
+      activeArrowIdx: -1,
+      arrowProgress: 0,
+      revealedArrows: 0,
+      activeCircleIdx: -1,
+      circleProgress: 0,
+      revealedCircles: 0,
+      pulseIntensity: kin.pulse * 0.55,
+    });
+    curX = pt.x;
+    curY = pt.y;
+  }
+
+  // Gentle fidget / circling / glance between focus and alt
+  const swirl = buildStreamerCirclePath(focus.x, focus.y, 26, 1.05, kin.tremor * 0.7, rng);
+  for (const pt of swirl) {
+    tMs += 26;
+    frames.push({
+      x: pt.x,
+      y: pt.y,
+      tMs,
+      gesture: 'hoverScan',
+      pressing: false,
+      clicking: false,
+      tiltDeg: clamp(((pt.x - curX) / 26) * 10, -8, 8),
+      activeArrowIdx: -1,
+      arrowProgress: 0,
+      revealedArrows: 0,
+      activeCircleIdx: -1,
+      circleProgress: 0,
+      revealedCircles: 0,
+      pulseIntensity: kin.pulse * 0.5,
+    });
+    curX = pt.x;
+    curY = pt.y;
+  }
+
+  if (alt) {
+    const hop = generateBallisticInertiaPath(curX, curY, alt.x, alt.y, rng, {
+      urgency: kin.speed * 0.78,
+      allowOvershoot: false,
+    });
+    const hopDt = hop.durationMs / Math.max(1, hop.points.length - 1);
+    for (const pt of hop.points) {
+      tMs += Math.max(12, Math.round(hopDt));
+      frames.push({
+        x: pt.x,
+        y: pt.y,
+        tMs,
+        gesture: 'move',
+        pressing: false,
+        clicking: false,
+        tiltDeg: clamp(((pt.x - curX) / Math.max(8, hopDt)) * 12, -9, 9),
+        activeArrowIdx: -1,
+        arrowProgress: 0,
+        revealedArrows: 0,
+        activeCircleIdx: -1,
+        circleProgress: 0,
+        revealedCircles: 0,
+        pulseIntensity: kin.pulse * 0.45,
+      });
+      curX = pt.x;
+      curY = pt.y;
+    }
+  }
+
+  return {
+    frames,
+    totalDurationMs: tMs,
+    emotion: opts.emotion,
+  };
+}
+
 /**
  * Exact side-by-side ASCII diagnostic from original chess_assistant.py (build_side_by_side_ascii)
  */

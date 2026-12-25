@@ -1096,6 +1096,7 @@ class HumanLogicEngine:
         self._current_game_id = int(self.style_profile.db_games or 0) + 1
         self._opening_bark_done = False
         self._did_opening_pivot_this_game = False
+        self.game_session_profile = create_game_session_profile(f"game-{self._current_game_id}", 2000)
 
     def _load_soul_state(self):
         if callable(self._mood_provider):
@@ -1338,6 +1339,7 @@ class HumanLogicEngine:
         self._last_bot_ep_loss = 0.0
         self._opening_bark_done = False
         self._current_game_id = int(self.style_profile.db_games or 0) + 1
+        self.game_session_profile = create_game_session_profile(f"game-{self._current_game_id}", 2000)
         self.soul.reset_for_new_game()
         # Synchronize internal 0..100 mirrors from persistent 0..10 SoulState
         self._tilt = _clamp(self.soul.tilt * 10.0, 0.0, 100.0)
@@ -1882,7 +1884,7 @@ class HumanLogicEngine:
     def choose_move(
         self, board: chess.Board, maia_logits: dict, maia_ev_white: float | None = None,
         elo: int = 2050, secs_left: float = 180.0, match_total_secs: float = 180.0,
-        book_ucis: list = None, top_p: float = 0.92,
+        book_ucis: list = None, top_p: float = 0.94,
         inc_secs: float = 0.0, opp_move_prob: float | None = None, opp_think_s: float | None = None,
         sf_eval_map: dict = None, opp_ep_loss: float = 0.0, opp_move_sym: str = "",
         sf_primary_ucis: set[str] | None = None,
@@ -2197,11 +2199,19 @@ class HumanLogicEngine:
         raw_entropy = float(-np.sum(p_raw_all * np.log(np.clip(p_raw_all, 1e-9, 1.0))))
         raw_top1_p = float(np.max(p_raw_all))
 
-        # 2. Smooth Human Error Curve (thay the buc tuong cung ep_loss<=0.058 gay 97-100% accuracy kieu bot!)
-        elo_norm = _clamp((elo + self.persona.form_elo_offset - 1200.0) / 1400.0, 0.15, 1.10)
+        # 2. Shiro Human Calibration v4.8: GameSessionProfile + WDL wp_loss + Horizon Blindness
+        sess_prof = getattr(self, "game_session_profile", None) or create_game_session_profile(
+            f"game-{self._current_game_id}", int(elo)
+        )
+        form_elo_off = float(sess_prof.get("form_elo_offset", 0.0))
+        focus_drift = str(sess_prof.get("focus_drift", "NORMAL_HUMAN"))
+        mistake_budget_mult = float(sess_prof.get("mistake_budget_mult", 1.0))
+        eff_maia_elo = compute_effective_maia_elo(elo, form_elo_off)
+        elo_norm = _clamp((eff_maia_elo - 1200.0) / 1400.0, 0.15, 1.15)
+        post50_fatigue = _clamp((board.fullmove_number * 2 - 50) / 40.0, 0.0, 1.0)
         fatigue_f = _clamp(
-            (board.fullmove_number - 28) * self.persona.fatigue_rate * 4.5 + self.soul.fatigue * 0.032,
-            0.0, 0.55,
+            post50_fatigue * 0.45 + (board.fullmove_number - 28) * self.persona.fatigue_rate * 4.5 + self.soul.fatigue * 0.032,
+            0.0, 0.70,
         )
         tilt_f = _clamp(self.soul.tilt / 10.0, 0.0, 0.95)
         recent_avg_ep = (sum(self._recent_ep_losses) / len(self._recent_ep_losses)) if self._recent_ep_losses else 0.04
@@ -2210,26 +2220,47 @@ class HumanLogicEngine:
         # [ANTI-SF LOCK 3]: Tran chinh xac & Chu quan tu nhien (Rolling 10-game Acc > 89%)
         ceiling_temp_bump = compute_accuracy_ceiling_temp_bump(self.soul.recent_accs)
 
-        # Giam sat do kho: neu vi tri don gian / doi thu treo quan / bi chieu -> danh sac hon, it lo dang hon
-        # Co dieu chinh nhe theo phase_feedback (bounded clamp, khong bao gio ep sai so ve 0!)
-        base_ep_tol = _clamp(prof.avg_ep_tolerance * (1.22 - 0.36 * elo_norm) - phase_caution, 0.072, 0.165)
+        # Win-Probability Loss budget (never forces Stockfish top moves on won/equal positions!)
+        base_ep_tol = _clamp(
+            prof.avg_ep_tolerance * (1.28 - 0.32 * elo_norm) * mistake_budget_mult - phase_caution,
+            0.085, 0.220,
+        )
         if opp_blundered:
-            human_ep_cap = 0.055 if (self._rng.random() < 0.88) else 0.115
+            human_ep_cap = 0.085 if (self._rng.random() < 0.78) else 0.165
         elif board.is_check():
-            human_ep_cap = _clamp(base_ep_tol * 0.82, 0.055, 0.110)
+            human_ep_cap = _clamp(base_ep_tol * 0.90, 0.075, 0.165)
         else:
-            comp_bonus = _clamp((raw_entropy - 1.0) * 0.025, 0.0, 0.045)
+            comp_bonus = _clamp((raw_entropy - 0.95) * 0.032, 0.0, 0.065)
+            overconf_bonus = 0.045 if best_sf_ev >= 2.50 else 0.0
             slip_roll = self._rng.random()
-            slip_p = 0.12 + 0.10 * tilt_f + 0.08 * fatigue_f + (0.08 if too_robotic else 0.0)
+            slip_p = 0.16 + 0.10 * tilt_f + 0.10 * fatigue_f + (0.08 if too_robotic else 0.0)
             if slip_roll < slip_p and board.fullmove_number >= 7 and best_sf_ev > -3.5:
-                human_ep_cap = _clamp(base_ep_tol + 0.075 + comp_bonus, 0.125, 0.215)
+                human_ep_cap = _clamp(base_ep_tol + 0.085 + comp_bonus + overconf_bonus, 0.155, 0.240)
             else:
-                human_ep_cap = _clamp(base_ep_tol + comp_bonus + 0.032 * tilt_f + 0.026 * fatigue_f, 0.080, 0.175)
+                human_ep_cap = _clamp(base_ep_tol + comp_bonus + overconf_bonus + 0.032 * tilt_f + 0.028 * fatigue_f, 0.095, 0.220)
 
         if secs_left < 20.0:
-            human_ep_cap = max(human_ep_cap, 0.145)
+            human_ep_cap = max(human_ep_cap, 0.185)
         if secs_left < 8.0:
-            human_ep_cap = max(human_ep_cap, 0.220)
+            human_ep_cap = max(human_ep_cap, 0.260)
+
+        # Tactical Horizon Blindness check (engine-only tactic gap >= 140cp while P_maia(1) < 0.15)
+        # Never blind ourselves to a winning mate or when clearly winning (>= +300cp)
+        sf_sorted_ev_pairs = sorted(sf_eval_map.items(), key=lambda kv: kv[1][0], reverse=True) if has_sf_map else []
+        sf_top1_uci = sf_sorted_ev_pairs[0][0] if sf_sorted_ev_pairs else ""
+        horizon_blind_active = False
+        if (
+            len(sf_sorted_ev_pairs) >= 2
+            and sf_top1_uci in p_raw_map
+            and best_sf_ev < 3.0
+            and (best_sf_mate is None or best_sf_mate <= 0)
+        ):
+            ev1_cp = float(sf_sorted_ev_pairs[0][1][0]) * 100.0
+            ev2_cp = float(sf_sorted_ev_pairs[1][1][0]) * 100.0
+            hb_res = should_apply_horizon_blindness(
+                ev1_cp, ev2_cp, float(p_raw_map.get(sf_top1_uci, 0.0)), eff_maia_elo, self._rng.random()
+            )
+            horizon_blind_active = bool(hb_res["triggered"])
 
         # Maia Top-4 / Top-5 set de rang buoc human_fix_move va Gambit & King-Hunt Bias
         sorted_maia_ucis = [u for u, _p in sorted(p_raw_map.items(), key=lambda x: x[1], reverse=True)]
@@ -2364,29 +2395,39 @@ class HumanLogicEngine:
             ):
                 al -= 0.42
 
-            # Smooth EP Penalty (thay vi hard cliff giet sach nuoc di nguoi!)
+            # v4.8 Win-Probability Loss (WDL) penalty — never erases natural human inaccuracies!
+            wp_l = compute_wp_loss(best_sf_ev * 100.0, my_ev * 100.0) if has_sf_map else ep_loss
+            veto_res = evaluate_stockfish_veto_v48(
+                best_sf_ev * 100.0, my_ev * 100.0, p_h, is_time_scramble=(secs_left < 10.0)
+            )
+            if horizon_blind_active and u == sf_top1_uci and not board.is_check():
+                al -= 2.40
             if not is_sf_verified:
-                if leaves_h:
+                if veto_res["decision"] == "HARD_VETO":
                     al -= 9.5
                 else:
-                    al -= (1.15 - min(0.75, p_h * 2.2))
+                    al -= (0.85 - min(0.65, p_h * 2.1))
             else:
                 if opp_blundered:
-                    pen_mult = 6.5
+                    pen_mult = 4.2
                 elif prof.style_mode == "intuition":
-                    pen_mult = 2.05
+                    pen_mult = 1.45
                 elif prof.style_mode == "solid":
-                    pen_mult = 3.65
+                    pen_mult = 2.65
                 else:
-                    pen_mult = 2.65 if allow_soft_inacc else 3.40
-                al -= ep_loss * pen_mult
-                if ep_loss > human_ep_cap and (my_mate is None or my_mate <= 0):
-                    # Giam muot thay vi xoa so hoan toan
-                    al -= 2.25 + (ep_loss - human_ep_cap) * 11.0
+                    pen_mult = 1.85 if allow_soft_inacc else 2.40
+                if veto_res["decision"] == "ALLOW_NATURAL":
+                    # Preserve natural human inaccuracies (P_maia >= 0.08 and 0.05 <= wp_loss <= 0.22)
+                    al -= wp_l * (pen_mult * 0.55)
+                else:
+                    al -= wp_l * pen_mult
+                if veto_res["decision"] == "HARD_VETO" and (my_mate is None or my_mate <= 0):
+                    al -= 9.5
+                elif wp_l > human_ep_cap and p_h < WP_NATURAL_MAIA_PROB and (my_mate is None or my_mate <= 0):
+                    al -= 1.65 + (wp_l - human_ep_cap) * 7.5
 
-            if leaves_h and not is_sound_sac:
-                # Chi cho phep bo sot nuoc treo nho khi cuc ky can gio (<7s), con lai tranh
-                al -= (4.8 if secs_left < 7.0 else 9.5)
+            if leaves_h and not is_sound_sac and veto_res["decision"] == "HARD_VETO":
+                al -= (4.5 if secs_left < 7.0 else 9.5)
 
             if my_mate is not None and my_mate > 0:
                 al += 4.2 / max(1, my_mate)
@@ -2409,23 +2450,25 @@ class HumanLogicEngine:
         entropy = float(-np.sum(p_raw * np.log(np.clip(p_raw, 1e-9, 1.0))))
         top1_prob = float(np.max(p_raw))
 
-        # Nhiet do co tinh cach, cam xuc, met moi & [ANTI-SF LOCK 3] Tran chinh xac ~89-90%!
-        temp_bump = (0.14 if too_robotic else 0.0) + 0.14 * tilt_f + 0.10 * fatigue_f + ceiling_temp_bump
-        if self.soul.tilt >= 6.0:
-            temp_bump += 0.06
-        if opp_blundered:
-            eff_temp = _clamp(0.72 + self.persona.temp_offset * 0.45 + ceiling_temp_bump * 0.5, 0.58, 0.96)
-            eff_top_p = 0.85
-        elif board.fullmove_number <= 6:
-            eff_temp = _clamp(1.06 + self.persona.temp_offset * 0.65 + ceiling_temp_bump * 0.6, 0.90, 1.32)
-            eff_top_p = 0.96
-        elif is_autopilot:
-            # Autopilot khi duoc xoa dau khen nhieu (confidence >= 8): giam temp, thien Top-1 Maia nhanh chu quan
-            eff_temp = _clamp(0.56 + ceiling_temp_bump * 0.5, 0.48, 0.78)
-            eff_top_p = 0.72
-        else:
-            eff_temp = _clamp(0.96 + self.persona.temp_offset * 0.80 + temp_bump, 0.78, 1.44)
-            eff_top_p = 0.95
+        # v4.8.1 Dynamic rating-calibrated temperature + elementary endgame conversion taper (<=7 pieces & |eval|>=400cp -> 0.32)
+        total_pieces_now = len(board.piece_map())
+        is_winning_endgame_taper = (total_pieces_now <= 7) and (abs(float(best_sf_ev) * 100.0) >= 400.0)
+        norm_ent = _clamp(entropy / 2.2, 0.0, 1.0)
+        eff_temp = compute_calibrated_maia_temp(
+            target_elo=elo,
+            normalized_entropy=norm_ent,
+            secs_left=float(secs_left),
+            total_secs=float(match_total_secs),
+            focus_drift=focus_drift,
+            tilt=float(self.soul.tilt),
+            ply=int(board.fullmove_number * 2),
+            my_cp=float(best_sf_ev * 100.0),
+            form_elo_offset=form_elo_off,
+            total_pieces=total_pieces_now,
+        )
+        if not is_winning_endgame_taper:
+            eff_temp = _clamp(eff_temp + ceiling_temp_bump * 0.45 + (0.08 if too_robotic else 0.0), 0.88, 1.38)
+        eff_top_p = max(float(top_p or MAIA_TOP_P), MAIA_TOP_P) if not opp_blundered else 0.90
 
         p_adj = self._softmax_np(np.asarray(adj_vec, dtype=np.float64) / eff_temp)
 
@@ -2441,15 +2484,43 @@ class HumanLogicEngine:
         best_has_neg_mate = (meta_list[best_idx][4] is not None and meta_list[best_idx][4] < 0)
 
         if has_sf_map:
-            # Giu luoi an toan chong treo quan/bi chieu het, NHUNG mo rong bien EP cho dung chat nguoi!
-            sane_human = [
-                idx for idx in order
-                if idx == best_idx or (
-                    (best_has_neg_mate or meta_list[idx][4] is None or meta_list[idx][4] > 0)
-                    and (not meta_list[idx][6] or meta_list[idx][7] or secs_left < 6.5)
-                    and (meta_list[idx][8] <= human_ep_cap or (not meta_list[idx][5] and p_raw[idx] >= 0.08))
+            # v4.8.1 Hard veto for unprovoked gross hangs AND winning-position draw/mate-throw guard
+            is_scramble_now = secs_left < 10.0
+            is_clearly_winning = (best_sf_ev >= 3.0) or (meta_list[best_idx][4] is not None and meta_list[best_idx][4] > 0)
+            sane_human = []
+            for idx in order:
+                if idx == best_idx:
+                    if not (horizon_blind_active and moves_list[idx].uci() == sf_top1_uci and len(order) > 1):
+                        sane_human.append(idx)
+                    continue
+                if not (best_has_neg_mate or meta_list[idx][4] is None or meta_list[idx][4] > 0):
+                    continue
+                causes_sm = False
+                causes_3f = False
+                causes_50 = False
+                allows_m2 = bool(meta_list[idx][4] is not None and meta_list[idx][4] in (-1, -2))
+                if is_clearly_winning:
+                    b_chk = board.copy()
+                    b_chk.push(moves_list[idx])
+                    causes_sm = bool(b_chk.is_stalemate())
+                    causes_3f = bool(b_chk.is_repetition(3) or (hasattr(b_chk, "can_claim_threefold_repetition") and b_chk.can_claim_threefold_repetition()))
+                    causes_50 = bool(b_chk.is_fifty_moves())
+                wp_c = compute_wp_loss(best_sf_ev * 100.0, meta_list[idx][3] * 100.0)
+                pm_c = float(p_raw[idx])
+                v_c = evaluate_stockfish_veto_v48(
+                    best_sf_ev * 100.0,
+                    meta_list[idx][3] * 100.0,
+                    pm_c,
+                    is_scramble_now,
+                    causes_stalemate=causes_sm,
+                    causes_threefold=causes_3f,
+                    causes_fifty_move=causes_50,
+                    allows_mate_in_2=allows_m2,
                 )
-            ]
+                if v_c["decision"] == "HARD_VETO":
+                    continue
+                if v_c["decision"] == "ALLOW_NATURAL" or wp_c <= max(human_ep_cap, WP_NATURAL_MISTAKE_MAX) or pm_c >= WP_NATURAL_MAIA_PROB:
+                    sane_human.append(idx)
             if sane_human:
                 order = sane_human
 
@@ -4262,6 +4333,10 @@ THINK_CLOCK_DEFAULT_SIGMA = 0.28
 THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN = 8.0
 THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX = 18.0
 THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX = 0.35
+THINK_CLOCK_KALADIN_FLAT_THRESHOLD = 0.45
+THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = 0.50
+THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = 0.28
+THINK_CLOCK_KALADIN_JITTER_MS_MAX = 950
 
 WEAKNESS_MOTIFS: tuple[str, ...] = (
     "HUNG_PIECE",
@@ -4377,21 +4452,51 @@ def compute_human_think_clock_v46(
     fatigue: float = 0.0,
     is_trap_sacrifice: bool = False,
     is_quiet_position: bool = False,
+    kaladin_flat_timing_score: float = 0.0,
+    kaladin_cadence_cluster_ratio: float = 0.0,
 ) -> dict:
     """HumanThinkClock v4.6 — 4-tier Log-Normal + Deterministic PRNG, 100% parity with TS."""
-    is_untimed = bool(untimed) or remaining_ms is None or not math.isfinite(float(remaining_ms))
-    rem_ms = float(THINK_CLOCK_DEFAULT_REMAINING_MS) if is_untimed else max(0.0, float(remaining_ms))
-    if is_untimed or increment_ms is None or not math.isfinite(float(increment_ms)):
+    try:
+        _rem_raw = float(remaining_ms) if remaining_ms is not None else float("nan")
+    except (TypeError, ValueError):
+        _rem_raw = float("nan")
+    is_untimed = bool(untimed) or (not math.isfinite(_rem_raw))
+    rem_ms = float(THINK_CLOCK_DEFAULT_REMAINING_MS) if is_untimed else max(0.0, _rem_raw)
+    try:
+        _inc_raw = float(increment_ms) if increment_ms is not None else float("nan")
+    except (TypeError, ValueError):
+        _inc_raw = float("nan")
+    if is_untimed or (not math.isfinite(_inc_raw)):
         inc_ms = float(THINK_CLOCK_DEFAULT_INCREMENT_MS) if is_untimed else 0.0
     else:
-        inc_ms = max(0.0, float(increment_ms))
-    ply_i = max(0, int(ply or 0))
-    legal_cnt = max(1, int(legal_move_count if legal_move_count is not None else 20))
-    top1_p = float(top1_prob or 0.0)
+        inc_ms = max(0.0, _inc_raw)
+    try:
+        _ply_raw = float(ply) if ply is not None else 0.0
+        ply_i = max(0, int(_ply_raw)) if math.isfinite(_ply_raw) else 0
+    except (TypeError, ValueError):
+        ply_i = 0
+    try:
+        _lc_raw = float(legal_move_count) if legal_move_count is not None else 20.0
+        legal_cnt = max(1, int(_lc_raw)) if math.isfinite(_lc_raw) else 20
+    except (TypeError, ValueError):
+        legal_cnt = 20
+    try:
+        _t1_raw = float(top1_prob) if top1_prob is not None else 0.0
+        top1_p = _t1_raw if math.isfinite(_t1_raw) else 0.0
+    except (TypeError, ValueError):
+        top1_p = 0.0
     phase_s = str(phase or "middlegame").strip().lower()
     facet_u = str(facet or "TRICKSTER").strip().upper()
-    tilt_f = float(tilt or 0.0)
-    fatigue_f = float(fatigue or 0.0)
+    try:
+        _tilt_raw = float(tilt) if tilt is not None else 0.0
+        tilt_f = _tilt_raw if math.isfinite(_tilt_raw) else 0.0
+    except (TypeError, ValueError):
+        tilt_f = 0.0
+    try:
+        _fat_raw = float(fatigue) if fatigue is not None else 0.0
+        fatigue_f = _fat_raw if math.isfinite(_fat_raw) else 0.0
+    except (TypeError, ValueError):
+        fatigue_f = 0.0
 
     seed_u32 = hash_seed_uint32(fen, ply_i, rem_ms)
     rng = mulberry32(seed_u32)
@@ -4400,6 +4505,29 @@ def compute_human_think_clock_v46(
     u_tank = rng()
     u_daydream = rng()
     u_daydream_amt = rng()
+    u_kaladin = rng()
+
+    try:
+        _kf_raw = float(kaladin_flat_timing_score) if kaladin_flat_timing_score is not None else 0.0
+        k_flat = _clamp(_kf_raw, 0.0, 1.0) if math.isfinite(_kf_raw) else 0.0
+    except (TypeError, ValueError):
+        k_flat = 0.0
+    try:
+        _kc_raw = float(kaladin_cadence_cluster_ratio) if kaladin_cadence_cluster_ratio is not None else 0.0
+        k_cluster = _clamp(_kc_raw, 0.0, 1.0) if math.isfinite(_kc_raw) else 0.0
+    except (TypeError, ValueError):
+        k_cluster = 0.0
+    flat_ex = _clamp(
+        (k_flat - THINK_CLOCK_KALADIN_FLAT_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_FLAT_THRESHOLD),
+        0.0,
+        1.0,
+    )
+    cluster_ex = _clamp(
+        (k_cluster - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD),
+        0.0,
+        1.0,
+    )
+    kaladin_pressure = _clamp(max(flat_ex, cluster_ex), 0.0, 1.0)
 
     base_ms = _clamp(
         rem_ms / THINK_CLOCK_BASE_DIVISOR + THINK_CLOCK_INC_WEIGHT * inc_ms,
@@ -4450,6 +4578,9 @@ def compute_human_think_clock_v46(
         and gap_cp <= THINK_CLOCK_DEEP_TANK_EVAL_GAP_MAX_CP
     )
 
+    kaladin_calibrated = False
+    kaladin_jitter_ms = 0
+
     mode = "LOG_NORMAL"
     tier_ms = base_ms
     if is_snap:
@@ -4466,7 +4597,12 @@ def compute_human_think_clock_v46(
             THINK_CLOCK_OPENING_MAX_MS - THINK_CLOCK_OPENING_MIN_MS
         )
     else:
-        sigma = THINK_CLOCK_COLD_PRODIGY_SIGMA if facet_u == "COLD_PRODIGY" else THINK_CLOCK_DEFAULT_SIGMA
+        base_sigma = THINK_CLOCK_COLD_PRODIGY_SIGMA if facet_u == "COLD_PRODIGY" else THINK_CLOCK_DEFAULT_SIGMA
+        sigma = (
+            base_sigma + kaladin_pressure * THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX
+            if ((not time_scramble) and kaladin_pressure > 0.0)
+            else base_sigma
+        )
         if is_deep_tank:
             mode = "CRITICAL_DEEP_TANK"
             tank_mult = THINK_CLOCK_DEEP_TANK_MULT_MIN + u_tank * (
@@ -4506,6 +4642,22 @@ def compute_human_think_clock_v46(
 
     ms = tier_ms * soul_mult + daydream_added_ms
 
+    if (
+        (not time_scramble)
+        and (not is_snap)
+        and (not is_first_move)
+        and kaladin_pressure > 0.0
+        and rem_ms >= THINK_CLOCK_TIME_SCRAMBLE_MS
+    ):
+        kaladin_calibrated = True
+        kaladin_jitter_ms = int(math.floor((u_kaladin * 2.0 - 1.0) * kaladin_pressure * THINK_CLOCK_KALADIN_JITTER_MS_MAX + 0.5))
+        min_floor_ms = (
+            THINK_CLOCK_OPENING_MIN_MS
+            if is_opening_book_move
+            else int(math.floor(THINK_CLOCK_NORMAL_MIN_MS * 0.72 + 0.5))
+        )
+        ms = max(float(min_floor_ms), ms + float(kaladin_jitter_ms))
+
     if rem_ms > THINK_CLOCK_NORMAL_CLOCK_MIN_MS and is_deep_tank:
         ms = _clamp(ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS)
 
@@ -4537,6 +4689,8 @@ def compute_human_think_clock_v46(
         "time_scramble": time_scramble,
         "accuracy_penalty_pct": accuracy_penalty_pct,
         "maia_temp_bump": maia_temp_bump,
+        "kaladin_calibrated": kaladin_calibrated,
+        "kaladin_jitter_ms": kaladin_jitter_ms,
     }
 
 
@@ -4699,5 +4853,366 @@ def compute_weakness_exploit_bias_v46(
             best_bonus = val
             best_motif = key
     return round(best_bonus, 3), best_motif
+
+
+# ====================================================================
+# SHIRO HUMAN CALIBRATION v4.8 (100% Parity with src/engine/humanMimicry.ts)
+# ====================================================================
+
+MAIA_CALIB_VERSION = "4.8.0"
+MAIA_MIN_HISTORY_PLIES = 7
+MAIA_MIN_MULTIPV = 8
+MAIA_BASE_TEMP = 1.05
+MAIA_COMPLEX_TEMP_MIN = 1.18
+MAIA_COMPLEX_TEMP_MAX = 1.30
+MAIA_TOP_P = 0.94
+WP_CP_SCALE = 0.00368208
+WP_NATURAL_MISTAKE_MIN = 0.05
+WP_NATURAL_MISTAKE_MAX = 0.22
+WP_HARD_VETO_LOSS = 0.38
+WP_HARD_VETO_MAIA_PROB = 0.04
+WP_NATURAL_MAIA_PROB = 0.08
+HORIZON_BLIND_EVAL_GAP_CP = 140
+HORIZON_BLIND_MAIA_P1_MAX = 0.15
+GAME_FORM_ELO_STD = 165
+GAME_FORM_ELO_MIN = -280
+GAME_FORM_ELO_MAX = 160
+
+
+def _fnv1a_uint32(text: str) -> int:
+    h = 2166136261
+    for b in str(text or "").encode("utf-8"):
+        h ^= b
+        h = _imul32(h, 16777619)
+    return _u32(h)
+
+
+def cp_to_win_prob(cp: float) -> float:
+    safe_cp = _clamp(float(cp or 0.0), -2500.0, 2500.0)
+    return 1.0 / (1.0 + math.exp(-WP_CP_SCALE * safe_cp))
+
+
+def compute_wp_loss(best_cp: float, cand_cp: float) -> float:
+    return max(0.0, cp_to_win_prob(best_cp) - cp_to_win_prob(cand_cp))
+
+
+def compute_effective_maia_elo(target_elo: float, form_elo_offset: float = 0.0) -> int:
+    t = _clamp(float(target_elo or 2000.0), 800.0, 2600.0)
+    if t < 2200.0:
+        ramp = _clamp((2200.0 - t) / 1000.0, 0.0, 1.0)
+        shift = 150.0 + 100.0 * ramp
+    else:
+        shift = max(0.0, 150.0 * (1.0 - (t - 2200.0) / 400.0))
+    return int(round(_clamp(t + shift + float(form_elo_offset or 0.0), 1100.0, 2600.0)))
+
+
+def _is_valid_uci_move_token(token: str) -> bool:
+    s = str(token or "").strip()
+    if len(s) not in (4, 5):
+        return False
+    if s[0] not in "abcdefgh" or s[2] not in "abcdefgh":
+        return False
+    if s[1] not in "12345678" or s[3] not in "12345678":
+        return False
+    if len(s) == 5 and s[4].lower() not in "qrbn":
+        return False
+    return True
+
+
+def build_uci_history_position_cmd(initial_fen: str, moves_uci: list[str] | tuple[str, ...]) -> str:
+    clean_fen = str(initial_fen or "startpos").replace("\r", " ").replace("\n", " ").strip()
+    moves = [str(m).strip().lower() for m in (moves_uci or []) if _is_valid_uci_move_token(str(m))]
+    base = "position startpos" if clean_fen.lower() in ("", "startpos", "rnbqkbnr/pppppppp/8/8/8/8/pppppppp/rnbqkbnr w kqkq - 0 1") else f"position fen {clean_fen}"
+    if moves:
+        return f"{base} moves {' '.join(moves)}"
+    return base
+
+
+def create_game_session_profile(game_id: str, target_elo: float = 2000.0) -> dict:
+    seed_u32 = _fnv1a_uint32(f"shiro-v48-form|{game_id}|{int(target_elo)}")
+    rng = mulberry32(seed_u32)
+    z = box_muller_normal(rng(), rng())
+    form_elo_offset = int(round(_clamp(z * float(GAME_FORM_ELO_STD), float(GAME_FORM_ELO_MIN), float(GAME_FORM_ELO_MAX))))
+    u_focus = rng()
+    if u_focus < 0.20:
+        focus_drift = "SHARP_FOCUS"
+        temp_mult = 0.90
+        mistake_budget_mult = 0.72
+    elif u_focus < 0.75:
+        focus_drift = "NORMAL_HUMAN"
+        temp_mult = 1.00
+        mistake_budget_mult = 1.00
+    else:
+        focus_drift = "SLOPPY_FATIGUED"
+        temp_mult = 1.22
+        mistake_budget_mult = 1.65
+    return {
+        "game_id": str(game_id),
+        "seed_uint32": seed_u32,
+        "form_elo_offset": form_elo_offset,
+        "focus_drift": focus_drift,
+        "temp_mult": temp_mult,
+        "mistake_budget_mult": mistake_budget_mult,
+        "effective_maia_elo": compute_effective_maia_elo(target_elo, form_elo_offset),
+    }
+
+
+def compute_calibrated_maia_temp(
+    target_elo: float = 2000.0,
+    normalized_entropy: float = 0.5,
+    secs_left: float = 180.0,
+    total_secs: float = 180.0,
+    focus_drift: str = "NORMAL_HUMAN",
+    tilt: float = 0.0,
+    ply: int = 16,
+    my_cp: float = 0.0,
+    form_elo_offset: float = 0.0,
+    total_pieces: int = 32,
+) -> float:
+    pieces_n = int(total_pieces) if total_pieces is not None else 32
+    cp_val = float(my_cp or 0.0)
+    if pieces_n <= 7 and abs(cp_val) >= 400.0:
+        # Clean conversion taper for elementary winning/decided endgames (0.30-0.35)
+        ent_eg = _clamp(float(normalized_entropy or 0.0), 0.0, 1.0)
+        return round(_clamp(0.30 + 0.05 * ent_eg, 0.30, 0.35), 6)
+    ent = _clamp(float(normalized_entropy or 0.0), 0.0, 1.0)
+    tot = max(10.0, float(total_secs or 180.0))
+    left = max(0.0, float(secs_left or 0.0))
+    low_clock = left < 25.0 or (left / tot) < 0.14
+    fatigue = _clamp((float(ply or 0) - 50.0) / 40.0, 0.0, 1.0)
+    overconf = 1.0 if cp_val > 250.0 else 0.0
+    tilt_n = _clamp(float(tilt or 0.0) / 10.0, 0.0, 1.0)
+    drift_mult = 0.90 if focus_drift == "SHARP_FOCUS" else (1.22 if focus_drift == "SLOPPY_FATIGUED" else 1.00)
+    elo_shift = _clamp((2150.0 - float(compute_effective_maia_elo(target_elo, form_elo_offset))) / 2600.0, -0.05, 0.12)
+    t_eff = (
+        MAIA_BASE_TEMP
+        + elo_shift
+        + 0.18 * max(0.0, ent - 0.50)
+        + 0.12 * tilt_n
+        + 0.09 * fatigue
+        + 0.06 * overconf
+        + (0.11 if low_clock else 0.0)
+    )
+    if ent >= 0.72 or low_clock:
+        t_eff = max(t_eff, MAIA_COMPLEX_TEMP_MIN)
+    return _clamp(t_eff * drift_mult, 0.88, 1.38)
+
+
+def evaluate_stockfish_veto_v48(
+    best_cp: float,
+    cand_cp: float,
+    maia_prob: float,
+    is_time_scramble: bool = False,
+    causes_stalemate: bool = False,
+    causes_threefold: bool = False,
+    causes_fifty_move: bool = False,
+    allows_mate_in_2: bool = False,
+) -> dict:
+    wpl = compute_wp_loss(best_cp, cand_cp)
+    mp = max(0.0, float(maia_prob or 0.0))
+    if float(best_cp or 0.0) >= 300.0 and (causes_stalemate or causes_threefold or causes_fifty_move or allows_mate_in_2):
+        return {"decision": "HARD_VETO", "wp_loss": wpl, "vetoed": True}
+    if (not is_time_scramble) and wpl > WP_HARD_VETO_LOSS and mp < WP_HARD_VETO_MAIA_PROB:
+        return {"decision": "HARD_VETO", "wp_loss": wpl, "vetoed": True}
+    if mp >= WP_NATURAL_MAIA_PROB and WP_NATURAL_MISTAKE_MIN <= wpl <= WP_NATURAL_MISTAKE_MAX:
+        return {"decision": "ALLOW_NATURAL", "wp_loss": wpl, "vetoed": False}
+    return {"decision": "ALLOW_SOFT", "wp_loss": wpl, "vetoed": False}
+
+
+def should_apply_horizon_blindness(
+    eval1_cp: float,
+    eval2_cp: float,
+    maia_p1: float,
+    effective_elo: float,
+    rng_u: float,
+) -> dict:
+    gap = abs(float(eval1_cp or 0.0) - float(eval2_cp or 0.0))
+    if gap < float(HORIZON_BLIND_EVAL_GAP_CP) or float(maia_p1 or 0.0) >= HORIZON_BLIND_MAIA_P1_MAX:
+        return {"triggered": False, "miss_prob": 0.0, "gap_cp": gap}
+    miss_prob = _clamp(0.72 - (float(effective_elo or 2000.0) - 1400.0) / 2200.0, 0.22, 0.68)
+    return {"triggered": float(rng_u) < miss_prob, "miss_prob": miss_prob, "gap_cp": gap}
+
+
+def select_calibrated_move_v48(
+    candidates: list[dict],
+    target_elo: float = 2000.0,
+    game_id: str = "g-1",
+    ply: int = 16,
+    secs_left: float = 180.0,
+    total_secs: float = 180.0,
+    normalized_entropy: float = 0.70,
+    tilt: float = 0.0,
+    my_cp: float = 0.0,
+    form_profile: dict | None = None,
+    rng_fn=None,
+) -> dict:
+    prof = form_profile if isinstance(form_profile, dict) else create_game_session_profile(game_id, target_elo)
+    rng = rng_fn if callable(rng_fn) else mulberry32(_fnv1a_uint32(f"shiro-v48-mv|{game_id}|{int(ply)}"))
+    focus_drift = str(prof.get("focus_drift", "NORMAL_HUMAN"))
+    form_off = float(prof.get("form_elo_offset", 0.0))
+    elo_eff = compute_effective_maia_elo(target_elo, form_off)
+    is_scramble = float(secs_left or 0.0) < 10.0
+    temp_eff = compute_calibrated_maia_temp(
+        target_elo=target_elo,
+        normalized_entropy=normalized_entropy,
+        secs_left=secs_left,
+        total_secs=total_secs,
+        focus_drift=focus_drift,
+        tilt=tilt,
+        ply=ply,
+        my_cp=my_cp,
+        form_elo_offset=form_off,
+    )
+    best_cp = max((float(c.get("cp", 0.0)) for c in candidates), default=0.0)
+    sorted_by_cp = sorted(range(len(candidates)), key=lambda i: float(candidates[i].get("cp", 0.0)), reverse=True)
+    top1_i = sorted_by_cp[0]
+    top2_i = sorted_by_cp[1] if len(sorted_by_cp) > 1 else top1_i
+    hb_res = should_apply_horizon_blindness(
+        float(candidates[top1_i].get("cp", 0.0)),
+        float(candidates[top2_i].get("cp", 0.0)),
+        float(candidates[top1_i].get("maia_prob", 0.0)),
+        elo_eff,
+        rng(),
+    )
+    skill_n = _clamp((float(elo_eff) - 1400.0) / 1100.0, 0.0, 1.1)
+    drift_pen = 6.4 if focus_drift == "SHARP_FOCUS" else (0.0 if focus_drift == "SLOPPY_FATIGUED" else 1.2)
+    pen = max(0.0, (0.30 + 1.20 * skill_n) * drift_pen * 6.0)
+
+    kept = []
+    vetoed_count = 0
+    for i, c in enumerate(candidates):
+        cp_i = float(c.get("cp", 0.0))
+        mp_i = max(1e-6, float(c.get("maia_prob", 0.0)))
+        v = evaluate_stockfish_veto_v48(best_cp, cp_i, mp_i, is_scramble)
+        if i != top1_i and v["vetoed"]:
+            vetoed_count += 1
+            continue
+        if hb_res["triggered"] and i == top1_i and len(candidates) > 1:
+            continue
+        wpl = float(v["wp_loss"])
+        score = math.log(mp_i) - wpl * pen
+        kept.append((i, cp_i, wpl, math.exp(_clamp(score / temp_eff, -30.0, 30.0))))
+    if not kept:
+        kept = [(top1_i, float(candidates[top1_i].get("cp", 0.0)), 0.0, 1.0)]
+    kept.sort(key=lambda x: x[3], reverse=True)
+    z = sum(x[3] for x in kept) or 1.0
+    nuc = []
+    cum = 0.0
+    for item in kept:
+        pr = item[3] / z
+        nuc.append((item[0], item[1], item[2], pr))
+        cum += pr
+        if cum >= MAIA_TOP_P:
+            break
+    nz = sum(x[3] for x in nuc) or 1.0
+    r = rng() * nz
+    picked = nuc[0]
+    for item in nuc:
+        r -= item[3]
+        if r <= 0.0:
+            picked = item
+            break
+    p_idx, p_cp, p_wpl, _ = picked
+    rank_by_cp = sorted_by_cp.index(p_idx)
+    return {
+        "uci": str(candidates[p_idx].get("uci", "")),
+        "index": p_idx,
+        "wp_loss": p_wpl,
+        "acpl_cp": max(0.0, best_cp - p_cp),
+        "is_top1": rank_by_cp == 0,
+        "is_top2": rank_by_cp <= 1,
+        "is_top3": rank_by_cp <= 2,
+        "temp_eff": temp_eff,
+        "top_p": MAIA_TOP_P,
+        "vetoed_count": vetoed_count,
+        "horizon_blind_triggered": bool(hb_res["triggered"]),
+        "effective_maia_elo": elo_eff,
+        "form_elo_offset": int(prof.get("form_elo_offset", 0)),
+        "focus_drift": focus_drift,
+    }
+
+
+def run_human_likeness_benchmark_v48(
+    num_games: int = 20,
+    target_elo: float = 2000.0,
+    moves_per_game: int = 20,
+) -> dict:
+    templates = (
+        ([0, -10, -22, -40, -64, -95, -135, -205], [0.34, 0.19, 0.13, 0.10, 0.08, 0.06, 0.05, 0.05], 0.68, 16, 15),
+        ([0, -16, -34, -58, -88, -125, -172, -255], [0.27, 0.17, 0.14, 0.12, 0.10, 0.08, 0.06, 0.06], 0.78, 22, -10),
+        ([0, -145, -165, -190, -220, -255, -305, -430], [0.12, 0.25, 0.19, 0.14, 0.10, 0.08, 0.06, 0.06], 0.86, 28, 35),
+        ([0, -6, -15, -30, -50, -78, -118, -180], [0.38, 0.18, 0.13, 0.10, 0.08, 0.05, 0.04, 0.04], 0.58, 12, 20),
+        ([310, 282, 245, 208, 172, 130, 82, -25], [0.29, 0.17, 0.14, 0.12, 0.10, 0.08, 0.06, 0.04], 0.74, 36, 310),
+        ([0, -18, -38, -65, -98, -138, -190, -290], [0.26, 0.17, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06], 0.85, 54, -15),
+        ([0, -14, -30, -52, -78, -110, -155, -225], [0.21, 0.20, 0.16, 0.13, 0.11, 0.08, 0.06, 0.05], 0.76, 24, 0),
+        ([0, -12, -25, -45, -72, -108, -150, -230], [0.31, 0.18, 0.14, 0.11, 0.09, 0.07, 0.05, 0.05], 0.70, 30, 25),
+    )
+    t1 = 0
+    t2 = 0
+    t3 = 0
+    total_moves = 0
+    acpl_sum_cp = 0.0
+    game_accs: list[float] = []
+    profile_counts = {"SHARP_FOCUS": 0, "NORMAL_HUMAN": 0, "SLOPPY_FATIGUED": 0}
+    n_games = max(1, int(num_games))
+    n_moves = max(1, int(moves_per_game))
+    for g in range(1, n_games + 1):
+        gid = f"shiro-g-{g}"
+        prof = create_game_session_profile(gid, target_elo)
+        profile_counts[prof["focus_drift"]] = profile_counts.get(prof["focus_drift"], 0) + 1
+        rng = mulberry32(_fnv1a_uint32(f"shiro-bench-mv|{g}|{int(target_elo)}"))
+        tilt = 5.0 if prof["focus_drift"] == "SLOPPY_FATIGUED" else 0.0
+        g_wpls: list[float] = []
+        for m in range(n_moves):
+            evals, probs, ent, ply, my_cp = templates[(m * 3 + g * 5) % len(templates)]
+            adj_evals = [evals[0]] + [evals[0] + int(round((e - evals[0]) * 0.80)) for e in evals[1:]]
+            adj_probs = [p if i <= 2 else p * 1.40 for i, p in enumerate(probs)]
+            cands = [{"uci": f"m{i}", "cp": adj_evals[i], "maia_prob": adj_probs[i]} for i in range(len(adj_evals))]
+            res = select_calibrated_move_v48(
+                candidates=cands,
+                target_elo=target_elo,
+                game_id=gid,
+                ply=ply,
+                secs_left=180.0,
+                total_secs=180.0,
+                normalized_entropy=ent,
+                tilt=tilt,
+                my_cp=my_cp,
+                form_profile=prof,
+                rng_fn=rng,
+            )
+            if res["is_top1"]:
+                t1 += 1
+            if res["is_top2"]:
+                t2 += 1
+            if res["is_top3"]:
+                t3 += 1
+            total_moves += 1
+            acpl_sum_cp += float(res["acpl_cp"])
+            g_wpls.append(float(res["wp_loss"]))
+            if res["wp_loss"] >= 0.08:
+                tilt = _clamp(tilt + 1.5, 0.0, 10.0)
+        accs = [_clamp(103.1668 * math.exp(-0.04354 * (w * 100.0)) - 3.1669, 0.0, 100.0) for w in g_wpls]
+        game_accs.append(round(sum(accs) / len(accs), 6))
+    mean_acc = round(sum(game_accs) / len(game_accs), 6)
+    var_acc = sum((a - mean_acc) ** 2 for a in game_accs) / len(game_accs)
+    consistency_std = round(math.sqrt(var_acc), 6)
+    return {
+        "version": MAIA_CALIB_VERSION,
+        "num_games": n_games,
+        "moves_per_game": n_moves,
+        "target_elo": int(target_elo),
+        "top1_pct": (100.0 * t1) / total_moves,
+        "top2_pct": (100.0 * t2) / total_moves,
+        "top3_pct": (100.0 * t3) / total_moves,
+        "avg_acpl_pawns": (acpl_sum_cp / total_moves) / 100.0,
+        "mean_game_accuracy": mean_acc,
+        "consistency_std": consistency_std,
+        "min_game_accuracy": min(game_accs),
+        "max_game_accuracy": max(game_accs),
+        "game_accuracies": game_accs,
+        "profile_counts": profile_counts,
+    }
+
 
 

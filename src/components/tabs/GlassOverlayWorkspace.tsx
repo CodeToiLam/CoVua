@@ -67,6 +67,7 @@ interface GlassOverlayWorkspaceProps {
   mate: number | null;
   arrows: BoardArrow[];
   circles?: BoardCircle[];
+  intentTrigger?: string;
   arrowCursorOverlay?: React.ReactNode;
   hangingSquares: Square[];
   analysis: PositionAnalysis | null;
@@ -127,6 +128,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
   mate,
   arrows,
   circles = [],
+  intentTrigger = 'none',
   arrowCursorOverlay = null,
   hangingSquares,
   analysis,
@@ -606,6 +608,7 @@ export const GlassOverlayWorkspace: React.FC<GlassOverlayWorkspaceProps> = ({
             mate={mate}
             arrows={arrows}
             circles={circles}
+            intentTrigger={intentTrigger}
             hangingSquares={hangingSquares}
             onPlayerMove={onPlayerMove}
             overlayChildren={overlaySvg}

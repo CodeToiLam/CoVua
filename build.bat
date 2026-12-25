@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 setlocal enabledelayedexpansion
-title Dong Goi Shiro v4.7 (Commentary v4.7 + DiceBear SVG + Dark Zinc + qwebp/qsvg)
+title Dong Goi Shiro v4.8.1 (Stickers + Calibration v4.8 + Dark Zinc + qwebp/qsvg)
 
 cd /d "%~dp0"
 
 echo ======================================================================
-echo   DONG GOI SHIRO v4.7 (MAIA3-79M + BRAIN/SOUL/ARM + QWEBP/QSVG AVATAR)
+echo   DONG GOI SHIRO v4.8.1 (MAIA3-79M + STICKERS + QWEBP/QSVG AVATAR)
 echo ======================================================================
 echo.
 
@@ -57,6 +57,12 @@ if not exist "human_logic.py" (
     exit /b 1
 )
 
+if not exist "fair_play_monitor.py" (
+    echo [LOI] Khong tim thay fair_play_monitor.py!
+    pause
+    exit /b 1
+)
+
 :: 3. Tu dong tao file icon phantom_chess.ico da do phan giai (16..256px) neu chua co!
 if not exist "phantom_chess.ico" (
     if exist "generate_phantom_icon.py" (
@@ -89,6 +95,19 @@ if exist "public\assets\shiro_clips" (
 if exist "public\assets\shiro_portraits" (
     echo [OK] Da tim thay thu muc chan dung SVG: public\assets\shiro_portraits
     set "AVATAR_ARGS=!AVATAR_ARGS! --add-data "%~dp0public\assets\shiro_portraits;public\assets\shiro_portraits""
+)
+if exist "public\assets\shiro_stickers" (
+    echo [OK] Da tim thay thu muc sticker bieu cam: public\assets\shiro_stickers
+    set "AVATAR_ARGS=!AVATAR_ARGS! --add-data "%~dp0public\assets\shiro_stickers;public\assets\shiro_stickers""
+)
+if exist "public\assets\aistudio\goat_b93bd0ac.png" (
+    echo [OK] Da tim thay anh chan dung mac dinh: public\assets\aistudio\goat_b93bd0ac.png
+    set "AVATAR_ARGS=!AVATAR_ARGS! --add-data "%~dp0public\assets\aistudio\goat_b93bd0ac.png;public\assets\aistudio""
+)
+
+set "OUT_DIR=."
+for %%I in ("%CD%") do (
+    if /i "%%~nxI"=="build" set "OUT_DIR=.."
 )
 
 set "SHARED_JSON_ARGS="
@@ -123,7 +142,7 @@ for /f "usebackq delims=" %%I in (`%PY_CMD% -c "import os, PyQt6.QtCore as c; d 
 )
 
 echo.
-echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.7 + qwebp/qsvg + Safety Locks)...
+echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.8.1 + Stickers + qwebp/qsvg + Safety Locks)...
 %PY_CMD% -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -134,7 +153,7 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.7 + qwebp/qsvg + Saf
     %AVATAR_ARGS% ^
     %SHARED_JSON_ARGS% ^
     %IMG_PLUGIN_ARGS% ^
-    --distpath "." ^
+    --distpath "%OUT_DIR%" ^
     --workpath "build_tmp" ^
     --specpath "build_tmp" ^
     --hidden-import "PyQt6.sip" ^
@@ -155,6 +174,7 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.7 + qwebp/qsvg + Saf
     --hidden-import "shiro_avatar_director" ^
     --hidden-import "shiro_commentary_director" ^
     --hidden-import "shiro_lichess_gate" ^
+    --hidden-import "fair_play_monitor" ^
     --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
     --exclude-module "torch" ^
@@ -179,9 +199,9 @@ if exist "build_tmp" rmdir /s /q "build_tmp"
 ie4uinit.exe -show >nul 2>nul
 echo.
 echo ======================================================================
-echo   [THANH CONG] Da tao ChessAssistant.exe (Shiro v4.7 + Maia3-79M + qwebp/qsvg!)
+echo   [THANH CONG] Da tao %OUT_DIR%\ChessAssistant.exe (Shiro v4.8.1 + Maia3-79M + Stickers + qwebp/qsvg!)
 echo   Meo: Neu Windows chua doi icon ngay, hay F5 hoac copy exe ra thu muc khac
 echo ======================================================================
 set /p RUN_NOW="Chay thu ChessAssistant.exe ngay bay gio? (Y/N): "
-if /i "%RUN_NOW%"=="Y" start "" "%~dp0ChessAssistant.exe"
+if /i "%RUN_NOW%"=="Y" start "" "%OUT_DIR%\ChessAssistant.exe"
 exit /b 0

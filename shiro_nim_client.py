@@ -1424,7 +1424,7 @@ def build_shiro_payload(
             parts.append(f"[IF-PLAN]:{str(if_line).strip()[:96]}")
         elif mv_en:
             parts.append(f"Mv:{mv_en}")
-        u_msg = str(user_message or "").strip()[:140]
+        u_msg = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(user_message or "")).strip()[:140]
         if u_msg:
             parts.append(f'U:"{u_msg}"')
         angle_en = str(style_angle or "").strip() or pick_next_dialogue_angle(lang="en")
@@ -1494,7 +1494,7 @@ def build_shiro_payload(
             parts.append(f"[IF-PLAN]: {str(if_line).strip()[:96]}")
         if decided_move_desc:
             parts.append(f"Nước em đã chốt cứng sắp đi: {decided_move_desc} (không đổi nước, không đọc mã tọa độ robot).")
-        u_msg = str(user_message or "").strip()[:240]
+        u_msg = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(user_message or "")).strip()[:240]
         if u_msg:
             parts.append(f"Anh vừa nhắn: \"{u_msg}\"")
         if bond_memory_line and str(bond_memory_line).strip():
@@ -2127,6 +2127,28 @@ def _is_lm_studio_url(base_url: str) -> bool:
     return ":1234" in low or low.endswith("/v1")
 
 
+def _validate_local_llm_url(base_url: str) -> tuple[bool, str]:
+    url_clean = str(base_url or LOCAL_LLM_DEFAULT_URL).strip().rstrip("/")
+    parsed = urlparse(url_clean)
+    if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+        return False, "invalid_local_url"
+    host = (parsed.hostname or "").lower().strip("[]")
+    if not host:
+        return False, "invalid_local_url"
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    env_u = str(os.environ.get("SHIRO_LOCAL_LLM_URL", "") or "").strip()
+    if env_u:
+        try:
+            env_host = (urlparse(env_u).hostname or "").lower().strip("[]")
+            if env_host:
+                allowed.add(env_host)
+        except Exception:
+            pass
+    if host not in allowed:
+        return False, "invalid_local_url"
+    return True, url_clean
+
+
 def _pick_lightweight_local_model(available: list[str], preferred: str) -> str:
     if not available:
         return preferred
@@ -2152,7 +2174,17 @@ def probe_local_llm(
     Fast 250ms probe for local Ollama (/api/tags) or LM Studio (/v1/models).
     Never hangs if local daemon is off.
     """
-    url_clean = str(base_url or LOCAL_LLM_DEFAULT_URL).strip().rstrip("/")
+    ok_url, url_or_err = _validate_local_llm_url(base_url)
+    if not ok_url:
+        return {
+            "ok": False,
+            "engine": "ollama",
+            "url": "",
+            "model": "",
+            "latency_ms": 0.0,
+            "reason": url_or_err,
+        }
+    url_clean = url_or_err
     is_lm = _is_lm_studio_url(url_clean)
     parsed = urlparse(url_clean)
     host = parsed.hostname or "127.0.0.1"
@@ -2276,7 +2308,20 @@ def stream_local_llm_thought(
 ) -> dict:
     """Stream from local Ollama (/api/chat) or LM Studio (/v1/chat/completions) with cool laptop options."""
     t0 = time.monotonic()
-    url_clean = str(base_url or LOCAL_LLM_DEFAULT_URL).strip().rstrip("/")
+    ok_url, url_or_err = _validate_local_llm_url(base_url)
+    if not ok_url:
+        fb_clean, fb_hes = extract_hesitate_marker(strip_thinking_blocks(offline_fallback_text))
+        if _shiro_fp is not None:
+            fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
+        return {
+            "ok": False,
+            "text": fb_clean,
+            "fallback": True,
+            "reason": url_or_err,
+            "hesitate": fb_hes,
+            "latency_ms": 0.0,
+        }
+    url_clean = url_or_err
     is_lm = _is_lm_studio_url(url_clean)
     parsed = urlparse(url_clean)
     host = parsed.hostname or "127.0.0.1"

@@ -22,7 +22,7 @@ type KnownTag = (typeof KNOWN_OPEN_TAGS)[number];
 
 const KATANA_TOKEN_RE = /(\[(?:\/)?(?:shake|wave|glitch|whisper|accent|fast|slow)\]|\[pause\])/gi;
 const UNKNOWN_TAG_RE = /\[(?:\/)?[a-z_][a-z0-9_=#\-\s]{0,24}\]/gi;
-const TRAILING_PARTIAL_TAG_RE = /\[[^\]]{0,24}$/;
+const TRAILING_PARTIAL_TAG_RE = /\[[^\]]*$/;
 
 /**
  * Guard against local LLM (Ollama / llama.cpp) streaming partial brackets or
@@ -45,6 +45,14 @@ export function sanitizeLocalAiDialogue(input: string, isStreaming = false): str
   // Cap runaway [shake] or [glitch] spans (> 36 chars) emitted by local LLMs
   out = out.replace(/\[(shake|glitch)\]([\s\S]*?)\[\/\1\]/gi, (full, tag: string, body: string) => {
     if (body.length <= 36) return full;
+    const splitAt = body.search(/[.!?,;—\-]/);
+    if (splitAt >= 4 && splitAt <= 32) {
+      return `[${tag}]${body.slice(0, splitAt + 1)}[/${tag}]${body.slice(splitAt + 1)}`;
+    }
+    return `[${tag}]${body.slice(0, 28)}[/${tag}]${body.slice(28)}`;
+  });
+  // Also cap unclosed [shake] or [glitch] spans so a missing closing tag never shakes an entire message
+  out = out.replace(/\[(shake|glitch)\]((?![\s\S]*\[\/\1\])[\s\S]{37,})$/i, (_full, tag: string, body: string) => {
     const splitAt = body.search(/[.!?,;—\-]/);
     if (splitAt >= 4 && splitAt <= 32) {
       return `[${tag}]${body.slice(0, splitAt + 1)}[/${tag}]${body.slice(splitAt + 1)}`;

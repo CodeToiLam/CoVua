@@ -8,11 +8,18 @@ export interface BoardArrow {
   to: Square;
   color: string;
   dashed?: boolean;
+  step?: number;
+  side?: 'shiro' | 'opponent';
+  label?: string;
+  curveOffset?: number;
+  drawProgress?: number; // 0..1 progressive reveal synchronized with cursor
 }
 
 export interface BoardCircle {
   square: Square;
   color: string;
+  kind?: 'target' | 'king' | 'brilliant' | 'threat' | 'player';
+  sketchProgress?: number; // 0..1 progressive lasso reveal synchronized with cursor
 }
 
 interface ChessBoardViewProps {
@@ -27,6 +34,7 @@ interface ChessBoardViewProps {
   mate: number | null;
   arrows: BoardArrow[];
   circles?: BoardCircle[];
+  intentTrigger?: string;
   hangingSquares: Square[];
   onPlayerMove: (from: Square, to: Square, promotion?: PieceSymbol) => void;
   overlayChildren?: React.ReactNode;
@@ -55,6 +63,7 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   mate,
   arrows,
   circles = [],
+  intentTrigger = 'none',
   hangingSquares,
   onPlayerMove,
   overlayChildren,
@@ -145,15 +154,19 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   // Vertical Eval Bar height calculation (from bottom perspective)
   const whitePct =
     mate !== null
-      ? mate > 0
-        ? 98
-        : 2
+      ? mate === 0
+        ? 50
+        : mate > 0
+          ? 98
+          : 2
       : Math.max(4, Math.min(96, 50 + (100 / Math.PI) * Math.atan(evalWhite / 2.8)));
 
   const bottomPct = orientation === 'w' ? whitePct : 100 - whitePct;
   const evalLabel =
     mate !== null
-      ? `${mate > 0 ? '+' : '-'}M${Math.abs(mate)}`
+      ? mate === 0
+        ? '#'
+        : `${mate > 0 ? '+' : '-'}M${Math.abs(mate)}`
       : `${evalWhite >= 0 ? '+' : ''}${evalWhite.toFixed(1)}`;
 
   const displayRows = orientation === 'w' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
@@ -318,66 +331,190 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
           )}
         </div>
 
-        {/* SVG Tactical / Intent Arrows & Target Circles (Chess.com style) */}
-        {(arrows.length > 0 || playerArrows.length > 0 || circles.length > 0 || playerCircles.length > 0) && (
-          <svg viewBox="0 0 800 800" className="pointer-events-none absolute inset-0 w-full h-full z-20" data-testid="board-arrows-svg">
+        {/* SVG Tactical / Intent Arrows & Target Circles (Streamer multi-ply style) */}
+        {(arrows.length > 0 || playerArrows.length > 0 || circles.length > 0 || playerCircles.length > 0) && (() => {
+          const allArrows = [...arrows, ...playerArrows];
+          const uniqueColors = Array.from(new Set(allArrows.map((a) => a.color)));
+          const markerIdForColor = (color: string) => `arrow-head-${color.replace(/[^a-zA-Z0-9]/g, '')}`;
+          return (
+          <svg
+            viewBox="0 0 800 800"
+            className="pointer-events-none absolute inset-0 w-full h-full z-20"
+            data-testid="board-arrows-svg"
+            data-intent-trigger={intentTrigger}
+          >
             <defs>
-              {[...arrows, ...playerArrows].map((a, idx) => (
+              {uniqueColors.map((col) => (
                 <marker
-                  key={`m-${idx}`}
-                  id={`arrow-head-${idx}`}
-                  markerWidth="3.8"
-                  markerHeight="3.8"
+                  key={col}
+                  id={markerIdForColor(col)}
+                  markerWidth="3.6"
+                  markerHeight="3.6"
                   refX="2.3"
-                  refY="1.9"
+                  refY="1.8"
                   orient="auto"
                 >
-                  <path d="M0,0 L3.8,1.9 L0,3.8 Z" fill={a.color} />
+                  <path d="M0,0.15 L3.6,1.8 L0,3.45 L0.7,1.8 Z" fill={col} />
                 </marker>
               ))}
             </defs>
             {[...circles, ...playerCircles].map((c, idx) => {
               const p = squareToCoord(c.square, orientation);
+              const r = c.kind === 'king' ? 44 : 42;
+              const circ = 2 * Math.PI * r;
+              const prog = c.sketchProgress ?? 1;
+              if (prog <= 0.02) return null;
+              const dashOffset = circ * (1 - Math.min(1, prog));
               return (
-                <circle
-                  key={`c-${idx}-${c.square}`}
-                  cx={p.x}
-                  cy={p.y}
-                  r={42}
-                  fill="none"
-                  stroke={c.color}
-                  strokeWidth={6}
-                  strokeOpacity={0.82}
-                />
+                <g key={`c-${idx}-${c.square}`}>
+                  <circle
+                    cx={p.x}
+                    cy={p.y}
+                    r={r}
+                    fill="none"
+                    stroke={c.color}
+                    strokeWidth={c.kind === 'brilliant' ? 6.8 : 6}
+                    strokeOpacity={c.kind === 'player' ? 0.85 : 0.86}
+                    strokeLinecap="round"
+                    strokeDasharray={prog < 0.99 ? `${circ.toFixed(1)} ${circ.toFixed(1)}` : undefined}
+                    strokeDashoffset={prog < 0.99 ? dashOffset.toFixed(1) : undefined}
+                    transform={`rotate(-82 ${p.x} ${p.y})`}
+                  />
+                  {c.kind === 'king' && prog >= 0.98 && (
+                    <circle
+                      cx={p.x}
+                      cy={p.y}
+                      r={r + 5}
+                      fill="none"
+                      stroke={c.color}
+                      strokeWidth={2.5}
+                      strokeOpacity={0.35}
+                      strokeDasharray="10 8"
+                    />
+                  )}
+                </g>
               );
             })}
-            {[...arrows, ...playerArrows].map((a, idx) => {
+            {allArrows.map((a, idx) => {
+              const prog = a.drawProgress ?? 1;
+              if (prog <= 0.02) return null;
               const p1 = squareToCoord(a.from, orientation);
               const p2 = squareToCoord(a.to, orientation);
               const dx = p2.x - p1.x;
               const dy = p2.y - p1.y;
+              const df = Math.abs(a.from.charCodeAt(0) - a.to.charCodeAt(0));
+              const dr = Math.abs(parseInt(a.from[1], 10) - parseInt(a.to[1], 10));
+              const isKnightMove = (df === 1 && dr === 2) || (df === 2 && dr === 1);
               const len = Math.hypot(dx, dy) || 1;
               const shrink = 18;
-              const x2 = p2.x - (dx / len) * shrink;
-              const y2 = p2.y - (dy / len) * shrink;
+              let endX = p2.x - (dx / len) * shrink;
+              let endY = p2.y - (dy / len) * shrink;
+              let cx: number;
+              let cy: number;
+              let d: string;
+              let lx: number;
+              let ly: number;
+              const t = Math.max(0.05, Math.min(1, prog));
+
+              if (isKnightMove && !a.dashed && !a.curveOffset) {
+                // Crisp L-bend curve matching desktop BoardCanvasOverlay knight arrows
+                const cornerX = dr === 2 ? p1.x : p2.x;
+                const cornerY = dr === 2 ? p2.y : p1.y;
+                const v2x = p2.x - cornerX;
+                const v2y = p2.y - cornerY;
+                const l2 = Math.hypot(v2x, v2y) || 1;
+                endX = p2.x - (v2x / l2) * shrink;
+                endY = p2.y - (v2y / l2) * shrink;
+                cx = cornerX;
+                cy = cornerY;
+                const q1x = p1.x + (cx - p1.x) * t;
+                const q1y = p1.y + (cy - p1.y) * t;
+                const c2x = cx + (endX - cx) * t;
+                const c2y = cy + (endY - cy) * t;
+                const tipX = q1x + (c2x - q1x) * t;
+                const tipY = q1y + (c2y - q1y) * t;
+                d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${q1x.toFixed(1)} ${q1y.toFixed(1)} ${tipX.toFixed(1)} ${tipY.toFixed(1)}`;
+                lx = cornerX * 0.56 + endX * 0.44;
+                ly = cornerY * 0.56 + endY * 0.44;
+              } else {
+                const perpX = -dy / len;
+                const perpY = dx / len;
+                const curve = a.curveOffset ?? Math.min(18, len * 0.045);
+                cx = (p1.x + endX) / 2 + perpX * curve;
+                cy = (p1.y + endY) / 2 + perpY * curve;
+
+                const q1x = p1.x + (cx - p1.x) * t;
+                const q1y = p1.y + (cy - p1.y) * t;
+                const c2x = cx + (endX - cx) * t;
+                const c2y = cy + (endY - cy) * t;
+                const tipX = q1x + (c2x - q1x) * t;
+                const tipY = q1y + (c2y - q1y) * t;
+                d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${q1x.toFixed(1)} ${q1y.toFixed(1)} ${tipX.toFixed(1)} ${tipY.toFixed(1)}`;
+
+                // Stagger badge positions slightly along curve so consecutive steps never overlap
+                const lt = Math.min(0.72, Math.max(0.36, 0.48 + ((idx % 2) * 0.14 - 0.07)));
+                lx = (1 - lt) * (1 - lt) * p1.x + 2 * (1 - lt) * lt * cx + lt * lt * endX;
+                ly = (1 - lt) * (1 - lt) * p1.y + 2 * (1 - lt) * lt * cy + lt * lt * endY;
+              }
+
+              // Later plies slightly thinner so multi-ply sequences stay crisp & readable
+              const stepIdx = a.step ?? 1;
+              const isOpponent = a.side === 'opponent';
+              const strokeW = isOpponent
+                ? Math.max(5.8, 7.4 - (stepIdx - 1) * 0.35)
+                : Math.max(7, 9.2 - (stepIdx - 1) * 0.4);
+              const baseOpacity = Math.max(0.58, 0.9 - (stepIdx - 1) * 0.07);
+
               return (
-                <line
-                  key={`a-${idx}-${a.from}-${a.to}`}
-                  x1={p1.x}
-                  y1={p1.y}
-                  x2={x2}
-                  y2={y2}
-                  stroke={a.color}
-                  strokeWidth={a.dashed ? 7.5 : 10}
-                  strokeDasharray={a.dashed ? '14 10' : undefined}
-                  strokeLinecap="round"
-                  strokeOpacity={0.78}
-                  markerEnd={`url(#arrow-head-${idx})`}
-                />
+                <g key={`a-${a.from}-${a.to}-${a.step ?? 'p'}-${idx}`}>
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="#09090B"
+                    strokeWidth={strokeW + 2.8}
+                    strokeLinecap="round"
+                    strokeOpacity={a.dashed ? 0.2 : 0.32}
+                  />
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={a.color}
+                    strokeWidth={strokeW}
+                    strokeDasharray={a.dashed ? '14 10' : undefined}
+                    strokeLinecap="round"
+                    strokeOpacity={baseOpacity}
+                    markerEnd={`url(#${markerIdForColor(a.color)})`}
+                  />
+                  {a.label && prog >= 0.72 && (
+                    <g transform={`translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`}>
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r="13"
+                        fill={isOpponent ? '#181113' : '#09090B'}
+                        fillOpacity="0.94"
+                        stroke={a.color}
+                        strokeWidth="2.6"
+                      />
+                      <text
+                        x="0"
+                        y="4.5"
+                        textAnchor="middle"
+                        fill="#FAFAFA"
+                        fontSize="12.5"
+                        fontWeight="800"
+                        fontFamily="JetBrains Mono, monospace"
+                      >
+                        {a.label}
+                      </text>
+                    </g>
+                  )}
+                </g>
               );
             })}
           </svg>
-        )}
+          );
+        })()}
 
         {/* Custom Overlay Slot (Calibration Grid / SigmaDrift Auto-Click Cursor) */}
         {overlayChildren}

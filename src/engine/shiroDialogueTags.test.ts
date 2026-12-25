@@ -64,6 +64,13 @@ describe('Katana ZERO Dialogue Tags & Stripper', () => {
     const runaway = parseDialogueTags('[shake]This is way too long to violently shake every single letter across the whole box.[/shake]');
     assert.ok(runaway[0].effect === 'shake' && runaway[0].text.length <= 36);
     assert.ok(runaway.length >= 2 && runaway[1].effect === 'none');
+
+    const unclosedRunaway = parseDialogueTags('[shake]Whoa wait a minute, why did this unclosed shake tag keep running forever across the entire chat bubble!');
+    assert.ok(unclosedRunaway[0].effect === 'shake' && unclosedRunaway[0].text.length <= 36);
+    assert.ok(unclosedRunaway.length >= 2 && unclosedRunaway[1].effect === 'none');
+
+    const longPartial = parseDialogueTags('Check out this move [unclosed_super_long_hallucinated_tag_from_local_llm', true);
+    assert.equal(longPartial.map((s) => s.text).join(''), 'Check out this move ');
   });
 
   it('supports [fast], [slow], [whisper], [accent] and punctuation pacing', () => {

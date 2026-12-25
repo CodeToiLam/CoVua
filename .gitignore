@@ -9,6 +9,8 @@ coverage/
 !.env.example
 *.exe
 *.db
+*.db-shm
+*.db-wal
 *.pyc
 *.bak_*
 __pycache__/

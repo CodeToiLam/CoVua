@@ -73,8 +73,17 @@
   animation: shiro-talk-pop 0.48s ease-in-out infinite;
 }
 
+@keyframes shiro-sticker-swap {
+  0% { opacity: 0.35; transform: scale(0.94); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
 .shiro-soft-shake {
   animation: shiro-soft-shake 0.3s ease-in-out 1;
+}
+
+.shiro-sticker-swap {
+  animation: shiro-sticker-swap 0.22s cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 
 /* Katana ZERO inspired dialogue box — Dark Zinc slate, subtle scanlines, calm kinetic text */

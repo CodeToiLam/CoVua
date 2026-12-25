@@ -48,6 +48,37 @@ function isLmStudioUrl(url: string): boolean {
   return low.includes(':1234') || low.endsWith('/v1');
 }
 
+function validateLocalLlmUrl(raw: unknown): { ok: true; url: string } | { ok: false; reason: string } {
+  const text = String(raw || LOCAL_LLM_DEFAULT_URL).trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return { ok: false, reason: 'invalid_local_url' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'invalid_local_url' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'invalid_local_url' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1']);
+  const envBase = (process.env.SHIRO_LOCAL_LLM_URL || '').trim();
+  if (envBase) {
+    try {
+      const envHost = new URL(envBase).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (envHost) allowedHosts.add(envHost);
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  if (!allowedHosts.has(host)) {
+    return { ok: false, reason: 'invalid_local_url' };
+  }
+  return { ok: true, url: text };
+}
+
 function pickLightweightLocalModel(names: string[], preferred: string): string {
   if (names.length === 0) return '';
   const prefLow = preferred.toLowerCase();
@@ -72,7 +103,11 @@ async function probeLocalLlm(
   latencyMs: number;
   reason: string;
 }> {
-  const cleanUrl = (baseUrl || LOCAL_LLM_DEFAULT_URL).trim().replace(/\/+$/, '');
+  const validated = validateLocalLlmUrl(baseUrl);
+  if (!validated.ok) {
+    return { ok: false, engine: 'ollama', model: '', latencyMs: 0, reason: validated.reason };
+  }
+  const cleanUrl = validated.url;
   const isLm = isLmStudioUrl(cleanUrl);
   const probeUrl = isLm
     ? cleanUrl.endsWith('/v1')
@@ -268,6 +303,8 @@ function sanitizeErrorSnippet(raw: string, apiKey = ''): string {
   let txt = String(raw || '').replace(/\s+/g, ' ').trim();
   if (apiKey) txt = txt.replaceAll(apiKey, '[REDACTED]');
   txt = txt.replace(/nvapi-[A-Za-z0-9_\-]+/g, '[REDACTED]');
+  txt = txt.replace(/lip_[A-Za-z0-9_\-]+/g, '[REDACTED]');
+  txt = txt.replace(/AIza[A-Za-z0-9_\-]+/g, '[REDACTED]');
   txt = txt.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
   return txt.slice(0, 180);
 }
@@ -503,7 +540,23 @@ function extractRecentHistory(raw: unknown): Array<{ role: 'user' | 'assistant';
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   app.use(express.json({ limit: '32kb' }));
+  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError || (typeof err === 'object' && err !== null && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed')) {
+      res.status(400).json({ error: 'invalid_json' });
+      return;
+    }
+    if (typeof err === 'object' && err !== null && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+      res.status(413).json({ error: 'payload_too_large' });
+      return;
+    }
+    next(err);
+  });
 
   // Lightweight sliding window guard to stay safely beneath NVIDIA NIM ~40 req/min
   const hitTimestamps: number[] = [];
@@ -542,7 +595,19 @@ async function createServer() {
       return;
     }
 
-    const localProbe = await probeLocalLlm(localUrl, localModel, LOCAL_PROBE_TIMEOUT_MS);
+    const validated = validateLocalLlmUrl(localUrl);
+    if (!validated.ok) {
+      res.status(400).json({
+        ok: false,
+        activeRoute: 'offline',
+        localReady: false,
+        latencyMs: 0,
+        localEngine: 'ollama',
+        reason: validated.reason,
+      });
+      return;
+    }
+    const localProbe = await probeLocalLlm(validated.url, localModel, LOCAL_PROBE_TIMEOUT_MS);
     res.json({
       ok: localProbe.ok,
       activeRoute: localProbe.ok ? 'local' : 'offline',
@@ -562,7 +627,12 @@ async function createServer() {
 
     const localUrl = cleanText(bodyEarly.localLlmUrl, 160) || process.env.SHIRO_LOCAL_LLM_URL || LOCAL_LLM_DEFAULT_URL;
     const localModel = process.env.SHIRO_LOCAL_LLM_MODEL || DEFAULT_LOCAL_MODEL;
-    const probe = await probeLocalLlm(localUrl, localModel, LOCAL_PROBE_TIMEOUT_MS);
+    const validatedLocal = validateLocalLlmUrl(localUrl);
+    if (!validatedLocal.ok) {
+      res.status(400).json({ fallback: true, reason: validatedLocal.reason });
+      return;
+    }
+    const probe = await probeLocalLlm(validatedLocal.url, localModel, LOCAL_PROBE_TIMEOUT_MS);
     if (!probe.ok || !probe.model) {
       res.status(200).json({ fallback: true, reason: probe.reason || 'local_unreachable' });
       return;
@@ -578,7 +648,7 @@ async function createServer() {
       { role: 'user', content: promptLoc },
     ];
     trimMessagesToTokenCeiling(msgLoc, LOCAL_TOKEN_CEILING);
-    const cleanLocalBase = localUrl.trim().replace(/\/+$/, '');
+    const cleanLocalBase = validatedLocal.url;
     const isLm = isLmStudioUrl(cleanLocalBase);
     const chatEndpoint = isLm
       ? cleanLocalBase.endsWith('/v1')
@@ -710,6 +780,11 @@ async function createServer() {
     console.log(`Phantom Chess server listening on http://localhost:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  console.error('Unhandled promise rejection:', sanitizeErrorSnippet(msg));
+});
 
 createServer().catch((err) => {
   console.error('Failed to start server:', err);

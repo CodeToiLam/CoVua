@@ -13,6 +13,7 @@ const tsFacets = fs.readFileSync('src/engine/shiroFacetsPlan.ts', 'utf8');
 const tsMimicry = fs.readFileSync('src/engine/humanMimicry.ts', 'utf8');
 const tsAvatar = fs.readFileSync('src/engine/shiroAvatarDirector.ts', 'utf8');
 const tsComm = fs.readFileSync('src/engine/shiroCommentaryDirector.ts', 'utf8');
+const tsFairPlay = fs.readFileSync('src/engine/fairPlayMonitor.ts', 'utf8');
 const pyBrain = fs.readFileSync('human_logic.py', 'utf8');
 const pyNim = fs.readFileSync('shiro_nim_client.py', 'utf8');
 const pyBridge = fs.readFileSync('local_upgrade_bridge.py', 'utf8');
@@ -22,6 +23,7 @@ const pyFacets = fs.readFileSync('shiro_facets_plan.py', 'utf8');
 const pyLichess = fs.readFileSync('shiro_lichess_gate.py', 'utf8');
 const pyAvatar = fs.readFileSync('shiro_avatar_director.py', 'utf8');
 const pyComm = fs.readFileSync('shiro_commentary_director.py', 'utf8');
+const pyFairPlay = fs.readFileSync('fair_play_monitor.py', 'utf8');
 const buildBat = fs.readFileSync('build.bat', 'utf8');
 
 function assertMatch(label, reTs, srcTs, rePy, srcPy, transformTs = (x) => x, transformPy = (x) => x) {
@@ -219,6 +221,10 @@ assertMatch('THINK_CLOCK_FIRST_MOVE_MAX_MS', /export const THINK_CLOCK_FIRST_MOV
 assertMatch('THINK_CLOCK_SAFETY_RESERVE_MS', /export const THINK_CLOCK_SAFETY_RESERVE_MS = (\d+)/, tsMimicry, /^THINK_CLOCK_SAFETY_RESERVE_MS = (\d+)/m, pyBrain, Number, Number);
 assertMatch('THINK_CLOCK_YANDERE_MULT', /export const THINK_CLOCK_YANDERE_MULT = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_YANDERE_MULT = ([\d.]+)/m, pyBrain, Number, Number);
 assertMatch('THINK_CLOCK_COLD_PRODIGY_MULT', /export const THINK_CLOCK_COLD_PRODIGY_MULT = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_COLD_PRODIGY_MULT = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_KALADIN_FLAT_THRESHOLD', /export const THINK_CLOCK_KALADIN_FLAT_THRESHOLD = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_KALADIN_FLAT_THRESHOLD = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD', /export const THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX', /export const THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = ([\d.]+)/, tsMimicry, /^THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('THINK_CLOCK_KALADIN_JITTER_MS_MAX', /export const THINK_CLOCK_KALADIN_JITTER_MS_MAX = (\d+)/, tsMimicry, /^THINK_CLOCK_KALADIN_JITTER_MS_MAX = (\d+)/m, pyBrain, Number, Number);
 assertMatch('WEAKNESS_EVAL_DROP_MIN_CP', /export const WEAKNESS_EVAL_DROP_MIN_CP = (\d+)/, tsMimicry, /^WEAKNESS_EVAL_DROP_MIN_CP = (\d+)/m, pyBrain, Number, Number);
 assertMatch('WEAKNESS_PUZZLES_MAX_LRU', /export const WEAKNESS_PUZZLES_MAX_LRU = (\d+)/, tsMimicry, /^WEAKNESS_PUZZLES_MAX_LRU = (\d+)/m, pyBrain, Number, Number);
 assertMatch('AVATAR_TALK_HOLD_MS', /export const AVATAR_TALK_HOLD_MS = (\d+)/, tsAvatar, /^AVATAR_TALK_HOLD_MS = (\d+)/m, pyAvatar, Number, Number);
@@ -242,7 +248,7 @@ for (const [label, src, markers] of [
   ['shiro_avatar_director.py', pyAvatar, ['ShiroAvatarDirector', 'compute_blink_interval_ms', 'resolve_reaction_clip_id', 'idle_trickster.webp', 'react_yandere_jumpscare.webp', 'react_defeat_glitch.webp']],
   ['shiro_lichess_gate.py', pyLichess, ['ShiroLichessGate', 'ShiroLichessHomemade', 'LichessChatRateLimiter', 'sanitize_lichess_chat', 'upgrade_bot_account', 'run_uci_loop', 'LICHESS_BOT_TOKEN', 'ShiroBot/1.0', 'mirror_callback', 'filter_online_bots', 'matchmaker_tick']],
   ['chess_assistant.py', pyMain, ['SCHEMA_VERSION = 5', 'PRAGMA journal_mode=WAL', 'PRAGMA user_version', 'opponent_weakness_profile', 'gambit_branch_stats', 'milestone_tag', 'neural_state', 'consolidate_sleep_memory', 'btn_chat_lang_tab', 'chat_language', 'voice_enabled', 'lbl_shiro_facet', 'move_history_uci', 'active_plan', 'btn_lichess_gate_tab', 'btn_open_lichess', 'lichess_gate_enabled', 'on_toggle_lichess_gate', 'update_lichess_spectator', 'detect_king_resign_or_flag_ex', 'detect_game_over_overlay', 'player_relationships', 'episodic_memories', 'weakness_puzzles', 'weakness_profile_json', 'btn_grudge_puzzle', 'ShiroAvatarWidget', 'CacheMode.CacheAll', 'setWindowTitle("Shiro")']],
-  ['build.bat', buildBat, ['qwebp.dll', 'shiro_avatar_director', 'public\\assets\\shiro_clips']],
+  ['build.bat', buildBat, ['qwebp.dll', 'shiro_avatar_director', 'fair_play_monitor', 'public\\assets\\shiro_clips']],
 ]) {
   for (const mk of markers) {
     if (!src.includes(mk)) {
@@ -338,6 +344,8 @@ const clockCases = [
   { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 14, remainingMs: 180000, incrementMs: 0, phase: 'middlegame', facet: 'COLD_PRODIGY', maiaProbsTop5: [0.23, 0.21, 0.2, 0.19, 0.17], multiPvEvalsCp: [35, 18, 12, 8, 2] },
   { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 22, remainingMs: 11000, incrementMs: 0, phase: 'middlegame', facet: 'YANDERE_BERSERK', tilt: 8 },
   { fen: '4r1k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 30', ply: 60, remainingMs: 90000, incrementMs: 3000, phase: 'endgame', facet: 'SLEEPY_DEREDERE', fatigue: 7, isQuietPosition: true },
+  { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 18, remainingMs: 140000, incrementMs: 2000, phase: 'middlegame', facet: 'TRICKSTER', maiaProbsTop5: [0.32, 0.25, 0.20, 0.13, 0.10], kaladinFlatTimingScore: 0.82, kaladinCadenceClusterRatio: 0.78 },
+  { fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7', ply: 24, remainingMs: 11000, incrementMs: 0, phase: 'middlegame', facet: 'YANDERE_BERSERK', tilt: 8, kaladinFlatTimingScore: 0.95, kaladinCadenceClusterRatio: 0.95 },
 ];
 const pyClockOut = execFileSync(pyBinEarly, ['-c', `
 import ast, json, math, sys
@@ -371,6 +379,8 @@ except ModuleNotFoundError:
         "THINK_CLOCK_COLD_PRODIGY_MULT", "THINK_CLOCK_COLD_PRODIGY_SIGMA",
         "THINK_CLOCK_DEFAULT_SIGMA", "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MIN",
         "THINK_CLOCK_SCRAMBLE_ACC_PENALTY_MAX", "THINK_CLOCK_SCRAMBLE_TEMP_BUMP_MAX",
+        "THINK_CLOCK_KALADIN_FLAT_THRESHOLD", "THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD",
+        "THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX", "THINK_CLOCK_KALADIN_JITTER_MS_MAX",
         "_u32", "_imul32", "normalize_fen_for_seed", "compute_clock_bucket",
         "hash_seed_uint32", "mulberry32", "box_muller_normal",
         "compute_normalized_entropy", "compute_human_think_clock_v46",
@@ -402,6 +412,8 @@ for c in cases:
         tilt=c.get("tilt", 0),
         fatigue=c.get("fatigue", 0),
         is_quiet_position=c.get("isQuietPosition", False),
+        kaladin_flat_timing_score=c.get("kaladinFlatTimingScore", 0.0),
+        kaladin_cadence_cluster_ratio=c.get("kaladinCadenceClusterRatio", 0.0),
     ))
 print(json.dumps(out))
 `], { encoding: 'utf8' });
@@ -457,7 +469,24 @@ snaps.append(d.step(700, 0.0).__dict__)
 d.set_facet("COLD_PRODIGY", 2000)
 snaps.append(d.step(2000, 0.0).__dict__)
 blinks = [sad.compute_blink_interval_ms(i * 97) for i in range(1, 15)]
-print(json.dumps({"clips": list(sad.ALL_AVATAR_CLIP_FILENAMES), "snaps": snaps, "blinks": blinks}))
+sticker_cases = [
+    {"facet": "SLEEPY_DEREDERE"},
+    {"facet": "SLEEPY_DEREDERE", "is_blinking": True},
+    {"facet": "TRICKSTER", "is_thinking": True},
+    {"facet": "TRICKSTER"},
+    {"facet": "TRICKSTER", "is_talking": True},
+    {"facet": "TRICKSTER", "mood": "shocked"},
+    {"facet": "TRICKSTER", "is_talking": True, "text": "Wait, really?"},
+    {"facet": "TRICKSTER", "is_talking": True, "text": "[HESITATE] Hmm"},
+    {"facet": "SLEEPY_DEREDERE", "is_talking": True},
+    {"facet": "YANDERE_BERSERK"},
+    {"facet": "TRICKSTER", "active_reaction": "react_defeat_glitch"},
+    {"facet": "COLD_PRODIGY"},
+    {"facet": "TRICKSTER", "active_reaction": "react_gambit_brilliant"},
+    {"facet": "TRICKSTER", "mood": "impressed"},
+]
+stickers = [sad.resolve_expression_sticker(**c) for c in sticker_cases]
+print(json.dumps({"clips": list(sad.ALL_AVATAR_CLIP_FILENAMES), "stickerMap": sad.SHIRO_STICKER_FILENAMES, "stickers": stickers, "snaps": snaps, "blinks": blinks}))
 `], { encoding: 'utf8' });
 const _avTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-av-'));
 let tsAvOut;
@@ -465,7 +494,7 @@ try {
   const avUrl = pathToFileURL(path.resolve('src/engine/shiroAvatarDirector.ts')).href;
   const avScriptPath = path.join(_avTmpDir, '_av.mjs');
   fs.writeFileSync(avScriptPath, `
-import { ALL_AVATAR_CLIP_FILENAMES, computeBlinkIntervalMs, ShiroAvatarDirector } from ${JSON.stringify(avUrl)};
+import { ALL_AVATAR_CLIP_FILENAMES, SHIRO_STICKER_FILENAMES, computeBlinkIntervalMs, resolveExpressionSticker, ShiroAvatarDirector } from ${JSON.stringify(avUrl)};
 const d = new ShiroAvatarDirector('TRICKSTER');
 const snaps = [];
 snaps.push(d.step(0));
@@ -479,7 +508,24 @@ snaps.push(d.step(700, 0.0));
 d.setFacet('COLD_PRODIGY', 2000);
 snaps.push(d.step(2000, 0.0));
 const blinks = Array.from({ length: 14 }, (_, idx) => computeBlinkIntervalMs((idx + 1) * 97));
-console.log(JSON.stringify({ clips: [...ALL_AVATAR_CLIP_FILENAMES], snaps, blinks }));
+const stickerCases = [
+  { facet: 'SLEEPY_DEREDERE' },
+  { facet: 'SLEEPY_DEREDERE', isBlinking: true },
+  { facet: 'TRICKSTER', isThinking: true },
+  { facet: 'TRICKSTER' },
+  { facet: 'TRICKSTER', isTalking: true },
+  { facet: 'TRICKSTER', mood: 'shocked' },
+  { facet: 'TRICKSTER', isTalking: true, text: 'Wait, really?' },
+  { facet: 'TRICKSTER', isTalking: true, text: '[HESITATE] Hmm' },
+  { facet: 'SLEEPY_DEREDERE', isTalking: true },
+  { facet: 'YANDERE_BERSERK' },
+  { facet: 'TRICKSTER', activeReaction: 'react_defeat_glitch' },
+  { facet: 'COLD_PRODIGY' },
+  { facet: 'TRICKSTER', activeReaction: 'react_gambit_brilliant' },
+  { facet: 'TRICKSTER', mood: 'impressed' },
+];
+const stickers = stickerCases.map((c) => resolveExpressionSticker(c));
+console.log(JSON.stringify({ clips: [...ALL_AVATAR_CLIP_FILENAMES], stickerMap: SHIRO_STICKER_FILENAMES, stickers, snaps, blinks }));
 `, 'utf8');
   const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
   tsAvOut = fs.existsSync(_tsxCli)
@@ -493,6 +539,18 @@ const tsAv = JSON.parse(tsAvOut);
 if (JSON.stringify(pyAv.clips) !== JSON.stringify(tsAv.clips)) {
   throw new Error('[PARITY] ShiroAvatarDirector clip list mismatch!');
 }
+if (JSON.stringify(pyAv.stickerMap) !== JSON.stringify(tsAv.stickerMap)) {
+  throw new Error('[PARITY] ShiroAvatarDirector sticker map mismatch!');
+}
+if (JSON.stringify(pyAv.stickers) !== JSON.stringify(tsAv.stickers)) {
+  throw new Error(`[PARITY] ShiroAvatarDirector sticker resolution mismatch:\nPY=${JSON.stringify(pyAv.stickers)}\nTS=${JSON.stringify(tsAv.stickers)}`);
+}
+for (const fn of Object.values(tsAv.stickerMap)) {
+  const full = path.resolve('public/assets/shiro_stickers', String(fn));
+  if (!fs.existsSync(full)) {
+    throw new Error(`[PARITY] Missing sticker PNG on disk: ${full}`);
+  }
+}
 let maxAvErr = 0;
 for (let i = 0; i < pyAv.blinks.length; i++) {
   maxAvErr = Math.max(maxAvErr, Math.abs(pyAv.blinks[i] - tsAv.blinks[i]));
@@ -503,7 +561,7 @@ for (let i = 0; i < pyAv.snaps.length; i++) {
   }
 }
 if (maxAvErr > 0) throw new Error(`[PARITY] Blink interval mismatch maxErr=${maxAvErr}`);
-console.log(`  OK  Python <-> TS ShiroAvatarDirector parity (14 clips, maxErr=${maxAvErr.toExponential(2)})`);
+console.log(`  OK  Python <-> TS ShiroAvatarDirector parity (14 clips, 12 stickers, maxErr=${maxAvErr.toExponential(2)})`);
 
 // 2.9) Live Python <-> TypeScript ShiroCommentaryDirector v4.7 parity
 console.log('Checking live Python <-> TypeScript ShiroCommentaryDirector v4.7 parity...');
@@ -586,6 +644,304 @@ for (let i = 0; i < pyCommJson.seq.length; i++) {
 }
 if (maxCommErr > 0) throw new Error(`[PARITY] Commentary cooldown/count error maxErr=${maxCommErr}`);
 console.log(`  OK  Python <-> TS ShiroCommentaryDirector v4.7 parity (${pyCommJson.totalLines} lines, maxErr=${maxCommErr.toExponential(2)})`);
+
+// 2.10) Shiro Human Calibration v4.8 constant + live Python <-> TypeScript parity
+console.log('Checking Shiro Human Calibration v4.8 constant & live Python <-> TS parity...');
+assertMatch('MAIA_CALIB_VERSION', /export const MAIA_CALIB_VERSION = '([^']+)'/, tsMimicry, /^MAIA_CALIB_VERSION = "([^"]+)"/m, pyBrain);
+assertMatch('MAIA_MIN_HISTORY_PLIES', /export const MAIA_MIN_HISTORY_PLIES = (\d+)/, tsMimicry, /^MAIA_MIN_HISTORY_PLIES = (\d+)/m, pyBrain, Number, Number);
+assertMatch('MAIA_MIN_MULTIPV', /export const MAIA_MIN_MULTIPV = (\d+)/, tsMimicry, /^MAIA_MIN_MULTIPV = (\d+)/m, pyBrain, Number, Number);
+assertMatch('MAIA_BASE_TEMP', /export const MAIA_BASE_TEMP = ([\d.]+)/, tsMimicry, /^MAIA_BASE_TEMP = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('MAIA_COMPLEX_TEMP_MIN', /export const MAIA_COMPLEX_TEMP_MIN = ([\d.]+)/, tsMimicry, /^MAIA_COMPLEX_TEMP_MIN = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('MAIA_COMPLEX_TEMP_MAX', /export const MAIA_COMPLEX_TEMP_MAX = ([\d.]+)/, tsMimicry, /^MAIA_COMPLEX_TEMP_MAX = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('MAIA_TOP_P', /export const MAIA_TOP_P = ([\d.]+)/, tsMimicry, /^MAIA_TOP_P = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_CP_SCALE', /export const WP_CP_SCALE = ([\d.]+)/, tsMimicry, /^WP_CP_SCALE = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_NATURAL_MISTAKE_MIN', /export const WP_NATURAL_MISTAKE_MIN = ([\d.]+)/, tsMimicry, /^WP_NATURAL_MISTAKE_MIN = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_NATURAL_MISTAKE_MAX', /export const WP_NATURAL_MISTAKE_MAX = ([\d.]+)/, tsMimicry, /^WP_NATURAL_MISTAKE_MAX = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_HARD_VETO_LOSS', /export const WP_HARD_VETO_LOSS = ([\d.]+)/, tsMimicry, /^WP_HARD_VETO_LOSS = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_HARD_VETO_MAIA_PROB', /export const WP_HARD_VETO_MAIA_PROB = ([\d.]+)/, tsMimicry, /^WP_HARD_VETO_MAIA_PROB = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('WP_NATURAL_MAIA_PROB', /export const WP_NATURAL_MAIA_PROB = ([\d.]+)/, tsMimicry, /^WP_NATURAL_MAIA_PROB = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('HORIZON_BLIND_EVAL_GAP_CP', /export const HORIZON_BLIND_EVAL_GAP_CP = (\d+)/, tsMimicry, /^HORIZON_BLIND_EVAL_GAP_CP = (\d+)/m, pyBrain, Number, Number);
+assertMatch('HORIZON_BLIND_MAIA_P1_MAX', /export const HORIZON_BLIND_MAIA_P1_MAX = ([\d.]+)/, tsMimicry, /^HORIZON_BLIND_MAIA_P1_MAX = ([\d.]+)/m, pyBrain, Number, Number);
+assertMatch('GAME_FORM_ELO_STD', /export const GAME_FORM_ELO_STD = (\d+)/, tsMimicry, /^GAME_FORM_ELO_STD = (\d+)/m, pyBrain, Number, Number);
+assertMatch('GAME_FORM_ELO_MIN', /export const GAME_FORM_ELO_MIN = (-?\d+)/, tsMimicry, /^GAME_FORM_ELO_MIN = (-?\d+)/m, pyBrain, Number, Number);
+assertMatch('GAME_FORM_ELO_MAX', /export const GAME_FORM_ELO_MAX = (\d+)/, tsMimicry, /^GAME_FORM_ELO_MAX = (\d+)/m, pyBrain, Number, Number);
+
+const pyCalibOut = execFileSync(pyBinEarly, ['-c', `
+import ast, json, math, re
+with open("human_logic.py", "r", encoding="utf-8") as f:
+    tree = ast.parse(f.read(), filename="human_logic.py")
+keep = {
+    "_clamp", "_u32", "_imul32", "mulberry32", "box_muller_normal",
+    "MAIA_CALIB_VERSION", "MAIA_MIN_HISTORY_PLIES", "MAIA_MIN_MULTIPV",
+    "MAIA_BASE_TEMP", "MAIA_COMPLEX_TEMP_MIN", "MAIA_COMPLEX_TEMP_MAX",
+    "MAIA_TOP_P", "WP_CP_SCALE", "WP_NATURAL_MISTAKE_MIN", "WP_NATURAL_MISTAKE_MAX",
+    "WP_HARD_VETO_LOSS", "WP_HARD_VETO_MAIA_PROB", "WP_NATURAL_MAIA_PROB",
+    "HORIZON_BLIND_EVAL_GAP_CP", "HORIZON_BLIND_MAIA_P1_MAX",
+    "GAME_FORM_ELO_STD", "GAME_FORM_ELO_MIN", "GAME_FORM_ELO_MAX",
+    "_fnv1a_uint32", "cp_to_win_prob", "compute_wp_loss",
+    "compute_effective_maia_elo", "_is_valid_uci_move_token", "build_uci_history_position_cmd",
+    "create_game_session_profile", "compute_calibrated_maia_temp",
+    "evaluate_stockfish_veto_v48", "should_apply_horizon_blindness",
+    "select_calibrated_move_v48", "run_human_likeness_benchmark_v48",
+}
+body = []
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in keep:
+        body.append(node)
+    elif isinstance(node, ast.Assign):
+        if any(isinstance(t, ast.Name) and t.id in keep for t in node.targets):
+            body.append(node)
+ns = {"math": math, "re": re}
+exec(compile(ast.Module(body=body, type_ignores=[]), "human_logic.py", "exec"), ns)
+out = {
+    "wps": [ns["cp_to_win_prob"](c) for c in (-550, -120, 0, 120, 550)],
+    "wpLosses": [ns["compute_wp_loss"](550, 430), ns["compute_wp_loss"](0, -120), ns["compute_wp_loss"](-50, 100)],
+    "elos": [ns["compute_effective_maia_elo"](e, 0) for e in (1200, 1600, 1900, 2000, 2200, 2400)],
+    "cmds": [
+        ns["build_uci_history_position_cmd"]("startpos", ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6"]),
+        ns["build_uci_history_position_cmd"]("8/8/4k3/8/8/4K3/4P3/8 w - - 0 1", ["e3d4", "e6d6"]),
+    ],
+    "profiles": [ns["create_game_session_profile"](f"shiro-g-{i}", 2000) for i in range(1, 6)],
+    "temps": [
+        ns["compute_calibrated_maia_temp"](2000, 0.50, 180.0, 180.0, "NORMAL_HUMAN", 0.0, 16, 0.0, 0.0),
+        ns["compute_calibrated_maia_temp"](2000, 0.85, 180.0, 180.0, "NORMAL_HUMAN", 3.0, 58, 300.0, -120.0),
+        ns["compute_calibrated_maia_temp"](2000, 0.78, 18.0, 180.0, "SLOPPY_FATIGUED", 5.0, 40, -50.0, 0.0),
+        ns["compute_calibrated_maia_temp"](2000, 0.45, 180.0, 180.0, "SHARP_FOCUS", 0.0, 12, 0.0, 110.0),
+    ],
+    "vetos": [
+        ns["evaluate_stockfish_veto_v48"](0, -120, 0.14, False),
+        ns["evaluate_stockfish_veto_v48"](0, -600, 0.01, False),
+        ns["evaluate_stockfish_veto_v48"](0, -600, 0.01, True),
+        ns["evaluate_stockfish_veto_v48"](550, 430, 0.10, False),
+    ],
+    "hb": [
+        ns["should_apply_horizon_blindness"](180, 0, 0.08, 2000, 0.10),
+        ns["should_apply_horizon_blindness"](180, 0, 0.25, 2000, 0.10),
+    ],
+    "bench": ns["run_human_likeness_benchmark_v48"](20, 2000, 20),
+}
+print(json.dumps(out))
+`], { encoding: 'utf8' });
+
+const _calibTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-calib-'));
+let tsCalibOut = '';
+try {
+  const hmUrl = pathToFileURL(path.resolve('src/engine/humanMimicry.ts')).href;
+  const calibScript = `
+    import {
+      cpToWinProb, computeWpLoss, computeEffectiveMaiaElo,
+      buildUciHistoryPositionCmd, createGameSessionProfile,
+      computeCalibratedMaiaTemp, evaluateStockfishVetoV48,
+      shouldApplyHorizonBlindness, runHumanLikenessBenchmarkV48,
+    } from ${JSON.stringify(hmUrl)};
+    console.log(JSON.stringify({
+      wps: [-550, -120, 0, 120, 550].map(cpToWinProb),
+      wpLosses: [computeWpLoss(550, 430), computeWpLoss(0, -120), computeWpLoss(-50, 100)],
+      elos: [1200, 1600, 1900, 2000, 2200, 2400].map((e) => computeEffectiveMaiaElo(e, 0)),
+      cmds: [
+        buildUciHistoryPositionCmd('startpos', ['e2e4', 'e7e5', 'g1f3', 'b8c6', 'f1b5', 'a7a6', 'b5a4', 'g8f6']),
+        buildUciHistoryPositionCmd('8/8/4k3/8/8/4K3/4P3/8 w - - 0 1', ['e3d4', 'e6d6']),
+      ],
+      profiles: [1, 2, 3, 4, 5].map((i) => createGameSessionProfile('shiro-g-' + i, 2000)),
+      temps: [
+        computeCalibratedMaiaTemp({ targetElo: 2000, normalizedEntropy: 0.50, secsLeft: 180, totalSecs: 180, focusDrift: 'NORMAL_HUMAN', tilt: 0, ply: 16, myCp: 0, formEloOffset: 0 }),
+        computeCalibratedMaiaTemp({ targetElo: 2000, normalizedEntropy: 0.85, secsLeft: 180, totalSecs: 180, focusDrift: 'NORMAL_HUMAN', tilt: 3, ply: 58, myCp: 300, formEloOffset: -120 }),
+        computeCalibratedMaiaTemp({ targetElo: 2000, normalizedEntropy: 0.78, secsLeft: 18, totalSecs: 180, focusDrift: 'SLOPPY_FATIGUED', tilt: 5, ply: 40, myCp: -50, formEloOffset: 0 }),
+        computeCalibratedMaiaTemp({ targetElo: 2000, normalizedEntropy: 0.45, secsLeft: 180, totalSecs: 180, focusDrift: 'SHARP_FOCUS', tilt: 0, ply: 12, myCp: 0, formEloOffset: 110 }),
+      ],
+      vetos: [
+        evaluateStockfishVetoV48(0, -120, 0.14, false),
+        evaluateStockfishVetoV48(0, -600, 0.01, false),
+        evaluateStockfishVetoV48(0, -600, 0.01, true),
+        evaluateStockfishVetoV48(550, 430, 0.10, false),
+      ],
+      hb: [
+        shouldApplyHorizonBlindness(180, 0, 0.08, 2000, 0.10),
+        shouldApplyHorizonBlindness(180, 0, 0.25, 2000, 0.10),
+      ],
+      bench: runHumanLikenessBenchmarkV48({ numGames: 20, targetElo: 2000, movesPerGame: 20 }),
+    }));
+  `;
+  const calibPath = path.join(_calibTmpDir, '_calib.mjs');
+  fs.writeFileSync(calibPath, calibScript, 'utf8');
+  const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsCalibOut = fs.existsSync(_tsxCli)
+    ? execFileSync(process.execPath, [_tsxCli, calibPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', calibPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_calibTmpDir, { recursive: true, force: true });
+}
+const pyCal = JSON.parse(pyCalibOut);
+const tsCal = JSON.parse(tsCalibOut);
+let maxCalibErr = 0;
+for (let i = 0; i < pyCal.wps.length; i++) maxCalibErr = Math.max(maxCalibErr, Math.abs(pyCal.wps[i] - tsCal.wps[i]));
+for (let i = 0; i < pyCal.wpLosses.length; i++) maxCalibErr = Math.max(maxCalibErr, Math.abs(pyCal.wpLosses[i] - tsCal.wpLosses[i]));
+for (let i = 0; i < pyCal.elos.length; i++) maxCalibErr = Math.max(maxCalibErr, Math.abs(pyCal.elos[i] - tsCal.elos[i]));
+for (let i = 0; i < pyCal.temps.length; i++) maxCalibErr = Math.max(maxCalibErr, Math.abs(pyCal.temps[i] - tsCal.temps[i]));
+for (let i = 0; i < pyCal.cmds.length; i++) {
+  if (pyCal.cmds[i] !== tsCal.cmds[i]) throw new Error(`[PARITY] UCI history cmd ${i} mismatch: PY=${pyCal.cmds[i]} TS=${tsCal.cmds[i]}`);
+}
+for (let i = 0; i < pyCal.profiles.length; i++) {
+  const a = pyCal.profiles[i], b = tsCal.profiles[i];
+  if (a.seed_uint32 !== b.seedUint32 || a.form_elo_offset !== b.formEloOffset || a.focus_drift !== b.focusDrift || a.effective_maia_elo !== b.effectiveMaiaElo) {
+    throw new Error(`[PARITY] GameSessionProfile ${i} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+  }
+}
+for (let i = 0; i < pyCal.vetos.length; i++) {
+  const a = pyCal.vetos[i], b = tsCal.vetos[i];
+  maxCalibErr = Math.max(maxCalibErr, Math.abs(a.wp_loss - b.wpLoss));
+  if (a.decision !== b.decision || a.vetoed !== b.vetoed) throw new Error(`[PARITY] Veto ${i} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+}
+for (let i = 0; i < pyCal.hb.length; i++) {
+  const a = pyCal.hb[i], b = tsCal.hb[i];
+  maxCalibErr = Math.max(maxCalibErr, Math.abs(a.miss_prob - b.missProb));
+  if (a.triggered !== b.triggered) throw new Error(`[PARITY] HorizonBlindness ${i} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+}
+maxCalibErr = Math.max(
+  maxCalibErr,
+  Math.abs(pyCal.bench.top1_pct - tsCal.bench.top1Pct),
+  Math.abs(pyCal.bench.top2_pct - tsCal.bench.top2Pct),
+  Math.abs(pyCal.bench.top3_pct - tsCal.bench.top3Pct),
+  Math.abs(pyCal.bench.avg_acpl_pawns - tsCal.bench.avgAcplPawns),
+  Math.abs(pyCal.bench.consistency_std - tsCal.bench.consistencyStd),
+  Math.abs(pyCal.bench.mean_game_accuracy - tsCal.bench.meanGameAccuracy),
+);
+for (let i = 0; i < pyCal.bench.game_accuracies.length; i++) {
+  maxCalibErr = Math.max(maxCalibErr, Math.abs(pyCal.bench.game_accuracies[i] - tsCal.bench.gameAccuracies[i]));
+}
+if (maxCalibErr > 0) {
+  throw new Error(`[PARITY] Shiro Human Calibration v4.8 mismatch maxErr=${maxCalibErr.toExponential(2)}`);
+}
+console.log(
+  `  OK  Python <-> TS Shiro Human Calibration v4.8 parity (Top1=${tsCal.bench.top1Pct.toFixed(1)}% Top2=${tsCal.bench.top2Pct.toFixed(1)}% ACPL=${tsCal.bench.avgAcplPawns.toFixed(3)} std=${tsCal.bench.consistencyStd.toFixed(2)}, maxErr=${maxCalibErr.toExponential(2)})`
+);
+
+// 2.11) FairPlayMonitor (Irwin + Kaladin) constants & live Python <-> TS numerical parity
+console.log('Checking FairPlayMonitor (Irwin + Kaladin) constant & live Python <-> TS parity...');
+for (const [label, reTs, rePy] of [
+  ['FP_MIN_SAMPLES_FOR_VERDICT', /export const MIN_SAMPLES_FOR_VERDICT = (\d+)/, /^MIN_SAMPLES_FOR_VERDICT = (\d+)/m],
+  ['FP_FULL_CONFIDENCE_SAMPLES', /export const FULL_CONFIDENCE_SAMPLES = (\d+)/, /^FULL_CONFIDENCE_SAMPLES = (\d+)/m],
+  ['FP_MAX_CPL_CLAMP', /export const MAX_CPL_CLAMP = (\d+)/, /^MAX_CPL_CLAMP = (\d+)/m],
+  ['FP_IRWIN_BIAS', /export const IRWIN_BIAS = (-?[\d.]+)/, /^IRWIN_BIAS = (-?[\d.]+)/m],
+  ['FP_IRWIN_W_TOP1', /export const IRWIN_W_TOP1 = ([\d.]+)/, /^IRWIN_W_TOP1 = ([\d.]+)/m],
+  ['FP_IRWIN_W_TOP3', /export const IRWIN_W_TOP3 = ([\d.]+)/, /^IRWIN_W_TOP3 = ([\d.]+)/m],
+  ['FP_IRWIN_W_ACPL', /export const IRWIN_W_ACPL = ([\d.]+)/, /^IRWIN_W_ACPL = ([\d.]+)/m],
+  ['FP_IRWIN_W_ZERO_LOSS', /export const IRWIN_W_ZERO_LOSS = ([\d.]+)/, /^IRWIN_W_ZERO_LOSS = ([\d.]+)/m],
+  ['FP_IRWIN_W_CRITICAL', /export const IRWIN_W_CRITICAL = ([\d.]+)/, /^IRWIN_W_CRITICAL = ([\d.]+)/m],
+  ['FP_IRWIN_W_STREAK', /export const IRWIN_W_STREAK = ([\d.]+)/, /^IRWIN_W_STREAK = ([\d.]+)/m],
+  ['FP_IRWIN_W_LOW_CLOCK', /export const IRWIN_W_LOW_CLOCK = ([\d.]+)/, /^IRWIN_W_LOW_CLOCK = ([\d.]+)/m],
+  ['FP_KALADIN_BIAS', /export const KALADIN_BIAS = (-?[\d.]+)/, /^KALADIN_BIAS = (-?[\d.]+)/m],
+  ['FP_KALADIN_W_FLAT', /export const KALADIN_W_FLAT = ([\d.]+)/, /^KALADIN_W_FLAT = ([\d.]+)/m],
+  ['FP_KALADIN_W_CADENCE', /export const KALADIN_W_CADENCE = ([\d.]+)/, /^KALADIN_W_CADENCE = ([\d.]+)/m],
+  ['FP_KALADIN_W_ENTROPY', /export const KALADIN_W_ENTROPY = ([\d.]+)/, /^KALADIN_W_ENTROPY = ([\d.]+)/m],
+  ['FP_KALADIN_W_SHIFT', /export const KALADIN_W_SHIFT = ([\d.]+)/, /^KALADIN_W_SHIFT = ([\d.]+)/m],
+  ['FP_FUSION_IRWIN_WEIGHT', /export const FUSION_IRWIN_WEIGHT = ([\d.]+)/, /^FUSION_IRWIN_WEIGHT = ([\d.]+)/m],
+  ['FP_FUSION_KALADIN_WEIGHT', /export const FUSION_KALADIN_WEIGHT = ([\d.]+)/, /^FUSION_KALADIN_WEIGHT = ([\d.]+)/m],
+  ['FP_RISK_HIGH_THRESHOLD', /export const RISK_HIGH_THRESHOLD = (\d+)/, /^RISK_HIGH_THRESHOLD = (\d+)/m],
+  ['FP_RISK_ELEVATED_THRESHOLD', /export const RISK_ELEVATED_THRESHOLD = (\d+)/, /^RISK_ELEVATED_THRESHOLD = (\d+)/m],
+  ['FP_RISK_MODERATE_THRESHOLD', /export const RISK_MODERATE_THRESHOLD = (\d+)/, /^RISK_MODERATE_THRESHOLD = (\d+)/m],
+]) {
+  assertMatch(label, reTs, tsFairPlay, rePy, pyFairPlay, Number, Number);
+}
+
+const fpSamplesHuman = [
+  { ply: 1, moveNumber: 1, side: 'player', san: 'Nf3', uci: 'g1f3', thinkTimeMs: 1100, clockSecsLeft: 175, phase: 'MIDDLEGAME', legalMoveCount: 18, tension: 0.25, pvRank: 2, cpLoss: 48, epLoss: 0.04, pv1GapCp: 25, isBook: false, isRecapture: true, inCheck: false },
+  { ply: 3, moveNumber: 2, side: 'player', san: 'd4', uci: 'd2d4', thinkTimeMs: 7400, clockSecsLeft: 168, phase: 'MIDDLEGAME', legalMoveCount: 34, tension: 0.65, pvRank: 1, cpLoss: 18, epLoss: 0.015, pv1GapCp: 60, isBook: false, isRecapture: false, inCheck: false },
+  { ply: 5, moveNumber: 3, side: 'player', san: 'Be2', uci: 'f1e2', thinkTimeMs: 2300, clockSecsLeft: 165, phase: 'MIDDLEGAME', legalMoveCount: 20, tension: 0.30, pvRank: 3, cpLoss: 62, epLoss: 0.052, pv1GapCp: 20, isBook: false, isRecapture: false, inCheck: false },
+  { ply: 7, moveNumber: 4, side: 'player', san: 'O-O', uci: 'e1g1', thinkTimeMs: 12200, clockSecsLeft: 153, phase: 'MIDDLEGAME', legalMoveCount: 38, tension: 0.78, pvRank: 2, cpLoss: 35, epLoss: 0.029, pv1GapCp: 85, isBook: false, isRecapture: false, inCheck: false },
+  { ply: 9, moveNumber: 5, side: 'player', san: 'c4', uci: 'c2c4', thinkTimeMs: 850, clockSecsLeft: 152, phase: 'MIDDLEGAME', legalMoveCount: 12, tension: 0.20, pvRank: 1, cpLoss: 5, epLoss: 0.004, pv1GapCp: 15, isBook: false, isRecapture: true, inCheck: false },
+  { ply: 11, moveNumber: 6, side: 'player', san: 'Nc3', uci: 'b1c3', thinkTimeMs: 5400, clockSecsLeft: 147, phase: 'MIDDLEGAME', legalMoveCount: 31, tension: 0.55, pvRank: 4, cpLoss: 95, epLoss: 0.079, pv1GapCp: 55, isBook: false, isRecapture: false, inCheck: false },
+  { ply: 13, moveNumber: 7, side: 'player', san: 'Re1', uci: 'f1e1', thinkTimeMs: 9800, clockSecsLeft: 137, phase: 'MIDDLEGAME', legalMoveCount: 36, tension: 0.72, pvRank: 2, cpLoss: 28, epLoss: 0.023, pv1GapCp: 90, isBook: false, isRecapture: false, inCheck: false },
+  { ply: 15, moveNumber: 8, side: 'player', san: 'h3', uci: 'h2h3', thinkTimeMs: 1900, clockSecsLeft: 135, phase: 'MIDDLEGAME', legalMoveCount: 21, tension: 0.32, pvRank: 3, cpLoss: 40, epLoss: 0.033, pv1GapCp: 18, isBook: false, isRecapture: false, inCheck: false },
+];
+const fpSamplesEngine = Array.from({ length: 12 }, (_, i) => ({
+  ply: i * 2 + 2,
+  moveNumber: i + 1,
+  side: 'bot',
+  san: 'Nf6',
+  uci: 'g8f6',
+  thinkTimeMs: 2400 + (i % 3) * 120,
+  clockSecsLeft: 160 - i * 3,
+  phase: i < 4 ? 'OPENING' : 'MIDDLEGAME',
+  legalMoveCount: i % 2 === 0 ? 14 : 38,
+  tension: i % 2 === 0 ? 0.25 : 0.85,
+  pvRank: 1,
+  cpLoss: i % 5 === 0 ? 4 : 0,
+  epLoss: 0.002,
+  pv1GapCp: i % 2 === 0 ? 45 : 130,
+  isBook: false,
+  isRecapture: false,
+  inCheck: false,
+}));
+const fpSamplesAll = [...fpSamplesHuman, ...fpSamplesEngine];
+const pyFpOut = execFileSync(pyBinEarly, ['-c', `
+import json, fair_play_monitor as fpm
+mon = fpm.FairPlayMonitor("parity-fp-1")
+for s in json.loads(${JSON.stringify(JSON.stringify(fpSamplesAll))}):
+    mon.record_move(s)
+full = mon.snapshot()
+popped = mon.pop_moves(2)
+print(json.dumps({"full": full, "popped": popped}))
+`], { encoding: 'utf8' });
+const _fpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-fp-'));
+let tsFpOut = '';
+try {
+  const fpUrl = pathToFileURL(path.resolve('src/engine/fairPlayMonitor.ts')).href;
+  const fpScript = `
+    import { FairPlayMonitor } from ${JSON.stringify(fpUrl)};
+    const mon = new FairPlayMonitor('parity-fp-1');
+    for (const s of ${JSON.stringify(fpSamplesAll)}) mon.recordMove(s);
+    const full = mon.snapshot();
+    const popped = mon.popMoves(2);
+    console.log(JSON.stringify({ full, popped }));
+  `;
+  const fpPath = path.join(_fpTmpDir, '_fp.mjs');
+  fs.writeFileSync(fpPath, fpScript, 'utf8');
+  const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsFpOut = fs.existsSync(_tsxCli)
+    ? execFileSync(process.execPath, [_tsxCli, fpPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', fpPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_fpTmpDir, { recursive: true, force: true });
+}
+const pyFp = JSON.parse(pyFpOut);
+const tsFp = JSON.parse(tsFpOut);
+let maxFpErr = 0;
+for (const stage of ['full', 'popped']) {
+  for (const side of ['player', 'bot']) {
+    const a = pyFp[stage][side];
+    const b = tsFp[stage][side];
+    if (a.riskLevel !== b.riskLevel || a.totalMoves !== b.totalMoves || a.effectiveSamples !== b.effectiveSamples) {
+      throw new Error(`[PARITY] FairPlayMonitor ${stage}.${side} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+    }
+    maxFpErr = Math.max(
+      maxFpErr,
+      Math.abs(a.confidence - b.confidence),
+      Math.abs(a.suspicionScore - b.suspicionScore),
+      Math.abs(a.humanLikenessScore - b.humanLikenessScore),
+      Math.abs(a.irwin.score - b.irwin.score),
+      Math.abs(a.irwin.top1Rate - b.irwin.top1Rate),
+      Math.abs(a.irwin.acplCp - b.irwin.acplCp),
+      Math.abs(a.kaladin.score - b.kaladin.score),
+      Math.abs(a.kaladin.timeCv - b.kaladin.timeCv),
+      Math.abs(a.kaladin.complexityCorrelation - b.kaladin.complexityCorrelation),
+      Math.abs(a.kaladin.flatTimingScore - b.kaladin.flatTimingScore),
+      Math.abs(a.kaladin.cadenceClusterRatio - b.kaladin.cadenceClusterRatio),
+      Math.abs(a.kaladin.timeEntropy - b.kaladin.timeEntropy),
+    );
+    const aCodes = a.flags.map((f) => f.code).join(',');
+    const bCodes = b.flags.map((f) => f.code).join(',');
+    if (aCodes !== bCodes) {
+      throw new Error(`[PARITY] FairPlayMonitor ${stage}.${side} flags mismatch: PY=[${aCodes}] TS=[${bCodes}]`);
+    }
+  }
+}
+if (maxFpErr > 0) {
+  throw new Error(`[PARITY] FairPlayMonitor numerical mismatch maxErr=${maxFpErr.toExponential(2)}`);
+}
+console.log(
+  `  OK  Python <-> TS FairPlayMonitor (Irwin + Kaladin) parity (P=${tsFp.full.player.riskLevel}/${tsFp.full.player.suspicionScore}%, B=${tsFp.full.bot.riskLevel}/${tsFp.full.bot.suspicionScore}%, maxErr=${maxFpErr.toExponential(2)})`
+);
 
 // 3) Verify every generated .py file from pythonSuiteGenerator.ts passes ast.parse
 console.log('Checking generated Python suite AST validity...');

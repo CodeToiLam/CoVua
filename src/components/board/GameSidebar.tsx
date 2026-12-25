@@ -38,6 +38,9 @@ interface GameSidebarProps {
   onUndo: () => void;
   onToggleHints: () => void;
   onStartGrudgePuzzle: () => void;
+  dynamicAvatarMood?: string;
+  dynamicAvatarReaction?: string;
+  dynamicAvatarContextKey?: string;
 }
 
 export const GameSidebar: React.FC<GameSidebarProps> = ({
@@ -72,6 +75,9 @@ export const GameSidebar: React.FC<GameSidebarProps> = ({
   onUndo,
   onToggleHints,
   onStartGrudgePuzzle,
+  dynamicAvatarMood,
+  dynamicAvatarReaction,
+  dynamicAvatarContextKey,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -113,6 +119,10 @@ export const GameSidebar: React.FC<GameSidebarProps> = ({
         customPortraitUrl={customPortraitUrl}
         onUploadCustomPortrait={onUploadCustomPortrait}
         avatarSize={68}
+        isThinking={isBotThinking}
+        dynamicMood={dynamicAvatarMood}
+        dynamicReactionClipId={dynamicAvatarReaction}
+        avatarContextKey={dynamicAvatarContextKey}
       />
 
       {/* BLOCK 2: Clocks & Move List */}

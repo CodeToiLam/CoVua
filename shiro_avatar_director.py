@@ -13,12 +13,30 @@ import re
 from dataclasses import dataclass
 
 AVATAR_CLIP_BASE_PATH = "/assets/shiro_clips/"
+AVATAR_STICKER_BASE_PATH = "/assets/shiro_stickers/"
+DEFAULT_GOAT_PORTRAIT_URL = "/assets/aistudio/goat_b93bd0ac.png"
 AVATAR_TALK_HOLD_MS = 220
 AVATAR_BLINK_MIN_MS = 3200
 AVATAR_BLINK_MAX_MS = 5500
 AVATAR_BLINK_DURATION_MS = 120
 AVATAR_SQUASH_IMPULSE_MS = 260
 AVATAR_CLIP_COUNT = 14
+AVATAR_STICKER_COUNT = 12
+
+SHIRO_STICKER_FILENAMES: dict[str, str] = {
+    "sleepy_rest": "01_sleepy_rest.png",
+    "thinking": "02_thinking.png",
+    "warm_smile": "03_warm_smile.png",
+    "giggle": "04_giggle.png",
+    "shocked": "05_shocked.png",
+    "confused": "06_confused.png",
+    "dozing": "07_dozing.png",
+    "shy_blush": "08_shy_blush.png",
+    "pout": "09_pout.png",
+    "teary_sad": "10_teary_sad.png",
+    "focused": "11_focused.png",
+    "smug_thumbs_up": "12_smug_thumbs_up.png",
+}
 
 TIER_IDLE = 1
 TIER_TALK = 2
@@ -106,6 +124,79 @@ def resolve_reaction_clip_id(
     if ev in ("brilliant", "gambit_brilliant", "great_move", "player_brilliant", "grudge_solve"):
         return "react_gambit_brilliant"
     return ""
+
+
+def resolve_expression_sticker(
+    facet: str = "TRICKSTER",
+    mood: str = "",
+    is_talking: bool = False,
+    is_thinking: bool = False,
+    is_blinking: bool = False,
+    active_reaction: str = "",
+    text: str = "",
+) -> str:
+    """Map Shiro's live mood, thinking, talking, blinking, and reaction state to one of 12 PNG stickers."""
+    nf = normalize_avatar_facet(facet)
+    m = str(mood or "").strip().lower()
+    rx = str(active_reaction or "").strip().lower()
+    t = str(text or "").strip().lower()
+
+    if rx in ("react_victory_smug", "react_gambit_brilliant"):
+        return SHIRO_STICKER_FILENAMES["smug_thumbs_up"]
+    if rx == "react_player_blunder_taunt":
+        return SHIRO_STICKER_FILENAMES["giggle"]
+    if rx == "react_yandere_jumpscare":
+        return SHIRO_STICKER_FILENAMES["pout"]
+    if rx == "react_time_scramble_panic":
+        return SHIRO_STICKER_FILENAMES["shocked"]
+    if rx == "react_defeat_glitch":
+        return SHIRO_STICKER_FILENAMES["teary_sad"]
+
+    if m == "shocked":
+        return SHIRO_STICKER_FILENAMES["shocked"]
+    if m in ("teary", "sad"):
+        return SHIRO_STICKER_FILENAMES["teary_sad"]
+    if m in ("shy", "blush"):
+        return SHIRO_STICKER_FILENAMES["shy_blush"]
+    if m == "confused":
+        return SHIRO_STICKER_FILENAMES["confused"]
+    if m == "pout":
+        return SHIRO_STICKER_FILENAMES["pout"]
+
+    if is_thinking:
+        return SHIRO_STICKER_FILENAMES["thinking"]
+
+    if is_talking:
+        if "[hesitate]" in t or t.endswith("?"):
+            return SHIRO_STICKER_FILENAMES["confused"]
+        if m in ("impressed", "smug"):
+            return SHIRO_STICKER_FILENAMES["smug_thumbs_up"]
+        if m == "yandere" or nf == "YANDERE_BERSERK":
+            return SHIRO_STICKER_FILENAMES["pout"]
+        if m == "focused" or nf == "COLD_PRODIGY":
+            return SHIRO_STICKER_FILENAMES["focused"]
+        if m == "sleepy" or nf == "SLEEPY_DEREDERE":
+            return SHIRO_STICKER_FILENAMES["shy_blush"]
+        return SHIRO_STICKER_FILENAMES["giggle"]
+
+    if m in ("impressed", "smug"):
+        return SHIRO_STICKER_FILENAMES["smug_thumbs_up"]
+    if m == "excited":
+        return SHIRO_STICKER_FILENAMES["giggle"]
+    if m == "yandere":
+        return SHIRO_STICKER_FILENAMES["pout"]
+    if m == "focused":
+        return SHIRO_STICKER_FILENAMES["focused"]
+    if m == "sleepy":
+        return SHIRO_STICKER_FILENAMES["dozing"] if is_blinking else SHIRO_STICKER_FILENAMES["sleepy_rest"]
+
+    if nf == "SLEEPY_DEREDERE":
+        return SHIRO_STICKER_FILENAMES["dozing"] if is_blinking else SHIRO_STICKER_FILENAMES["sleepy_rest"]
+    if nf == "COLD_PRODIGY":
+        return SHIRO_STICKER_FILENAMES["focused"]
+    if nf == "YANDERE_BERSERK":
+        return SHIRO_STICKER_FILENAMES["pout"]
+    return SHIRO_STICKER_FILENAMES["warm_smile"]
 
 
 def resolve_mouth_shape(is_talking: bool, blip_pulse: float = 0.0, elapsed_ms: int = 0) -> str:
