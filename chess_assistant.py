@@ -3757,6 +3757,7 @@ class ShiroAvatarWidget(QWidget):
 class LogDrawerWindow(QWidget):
     request_user_chat = pyqtSignal(str)
     request_toggle_ai_chat = pyqtSignal()
+    request_toggle_comment_manual = pyqtSignal()
     request_player_reaction = pyqtSignal(str)
     request_toggle_chat_lang = pyqtSignal()
     request_toggle_lichess_gate = pyqtSignal()
@@ -4164,6 +4165,11 @@ class LogDrawerWindow(QWidget):
         self.btn_ai_chat_tab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_ai_chat_tab.setToolTip("Bật/Tắt chat Shiro AI local (Ollama; tự fallback Offline nếu server tắt)")
         self.btn_ai_chat_tab.clicked.connect(self.request_toggle_ai_chat.emit)
+        self.btn_comment_manual = QPushButton("Tay: ON")
+        self.btn_comment_manual.setFixedHeight(30)
+        self.btn_comment_manual.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_comment_manual.setToolTip("Bật/Tắt Shiro tự bình luận ngay cả khi tắt Auto (đánh tay)")
+        self.btn_comment_manual.clicked.connect(self.request_toggle_comment_manual.emit)
         self.btn_chat_lang_tab = QPushButton("EN")
         self.btn_chat_lang_tab.setFixedHeight(30)
         self.btn_chat_lang_tab.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4171,6 +4177,7 @@ class LogDrawerWindow(QWidget):
         self.btn_chat_lang_tab.clicked.connect(self.request_toggle_chat_lang.emit)
         api_row.addWidget(self.lbl_shiro_state, stretch=1)
         api_row.addWidget(self.btn_ai_chat_tab)
+        api_row.addWidget(self.btn_comment_manual)
         api_row.addWidget(self.btn_chat_lang_tab)
         gc_lay.addLayout(api_row)
         vl_gate.addWidget(gate_card)
@@ -4473,6 +4480,9 @@ class LogDrawerWindow(QWidget):
         fp_hdr.addStretch(1)
         fp_hdr.addWidget(self.lbl_fp_match)
         fp_lay.addLayout(fp_hdr)
+        self.lbl_fp_cohort = QLabel("Cohort: đang tải...")
+        self.lbl_fp_cohort.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9.5px; border: none; background: transparent;")
+        fp_lay.addWidget(self.lbl_fp_cohort)
 
         def _make_fp_side_box(title_txt: str):
             box = QFrame()
@@ -4741,6 +4751,7 @@ class LogDrawerWindow(QWidget):
         self._neural_readout_provider = None
         _init_cfg = load_config()
         self.set_ai_chat_enabled(bool(_init_cfg.get("ai_chat_enabled", True)))
+        self.set_comment_when_auto_off(bool(_init_cfg.get("comment_when_auto_off", True)))
         self.set_chat_language(str(_init_cfg.get("chat_language", "en") or "en"))
         self._switch_rail_tab(3)
         self._render_shiro_chat()
@@ -4938,6 +4949,21 @@ class LogDrawerWindow(QWidget):
         else:
             self.set_shiro_status("Sẵn sàng", "idle")
 
+    def set_comment_when_auto_off(self, enabled: bool):
+        if not hasattr(self, "btn_comment_manual"):
+            return
+        on = bool(enabled)
+        _set_text_if_changed(self.btn_comment_manual, "Tay: ON" if on else "Tay: OFF")
+        _set_style_if_changed(
+            self.btn_comment_manual,
+            on,
+            "QPushButton { background-color: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; "
+            "border-radius: 8px; padding: 3px 9px; font-size: 11px; font-weight: 600; color: #6ee7b7; }"
+            if on
+            else "QPushButton { background-color: #18181b; border: 1px solid #27272a; "
+                 "border-radius: 8px; padding: 3px 9px; font-size: 11px; font-weight: 500; color: #71717a; }",
+        )
+
     def set_local_ai_status(self, info: dict):
         if not hasattr(self, "lbl_local_ai_status") or not isinstance(info, dict):
             return
@@ -5008,10 +5034,18 @@ class LogDrawerWindow(QWidget):
         if hasattr(self, "lbl_shiro_mood") and str(mood_label or "").strip():
             _set_text_if_changed(self.lbl_shiro_mood, str(mood_label).strip())
 
-    def update_fair_play_card(self, snap: dict):
+    def update_fair_play_card(self, snap: dict, cohort_info: dict | None = None):
         if not isinstance(snap, dict) or not hasattr(self, "lbl_fp_match"):
             return
         _set_text_if_changed(self.lbl_fp_match, str(snap.get("matchId", "match")))
+        if hasattr(self, "lbl_fp_cohort") and isinstance(cohort_info, dict) and cohort_info.get("label"):
+            _c_txt = (
+                f"vs {cohort_info['label']} ({cohort_info.get('samples', 0)} ván) · "
+                f"ACPL {float(cohort_info.get('medianAcplCp', 0.0)):.0f}cp · "
+                f"CV {float(cohort_info.get('medianTimeCv', 0.0)):.2f} · "
+                f"flat {float(cohort_info.get('medianFlatTiming', 0.0)):.2f}"
+            )
+            _set_text_if_changed(self.lbl_fp_cohort, _c_txt)
         risk_palette = {
             "HIGH": ("#fca5a5", "#2a1219", "#ef4444"),
             "ELEVATED": ("#fdba74", "#2a1d12", "#f97316"),
@@ -6063,6 +6097,8 @@ class GlassFrameWindow(QWidget):
                     else "QPushButton { background-color: transparent; border: 1px solid transparent; "
                          "border-radius: 7px; padding: 0px 9px; font-size: 11px; font-weight: 500; color: #71717a; }",
                 )
+        if "comment_when_auto_off" in data and hasattr(self.log_drawer, "set_comment_when_auto_off"):
+            self.log_drawer.set_comment_when_auto_off(bool(data["comment_when_auto_off"]))
         if "chat_language" in data and hasattr(self.log_drawer, "set_chat_language"):
             self.log_drawer.set_chat_language(str(data["chat_language"] or "en"))
         if "shiro_facet" in data and hasattr(self.log_drawer, "set_shiro_facet"):
@@ -6085,7 +6121,7 @@ class GlassFrameWindow(QWidget):
                 if av_st.get("reaction"):
                     self.log_drawer.shiro_avatar.trigger_reaction(str(av_st["reaction"]))
         if "fair_play_snapshot" in data and hasattr(self.log_drawer, "update_fair_play_card"):
-            self.log_drawer.update_fair_play_card(data["fair_play_snapshot"])
+            self.log_drawer.update_fair_play_card(data["fair_play_snapshot"], data.get("fair_play_cohort"))
         if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
             lg = data["lichess_gate_state"]
             if isinstance(lg, dict):
@@ -6256,6 +6292,7 @@ class AssistantController:
         self.frame.request_select_elo.connect(self.on_select_elo_idx)
         self.log_drawer.request_player_reaction.connect(self.on_player_reaction)
         self.log_drawer.request_toggle_ai_chat.connect(self.on_toggle_ai_chat)
+        self.log_drawer.request_toggle_comment_manual.connect(self.on_toggle_comment_manual)
         self.log_drawer.request_toggle_chat_lang.connect(self.on_toggle_chat_lang)
         self.log_drawer.request_user_chat.connect(self.on_user_chat_send)
         self.log_drawer.request_toggle_lichess_gate.connect(self.on_toggle_lichess_gate)
@@ -6265,6 +6302,8 @@ class AssistantController:
 
         cfg = load_config()
         self.ai_chat_enabled = bool(cfg.get("ai_chat_enabled", True))
+        self.comment_when_auto_off = bool(cfg.get("comment_when_auto_off", True))
+        self._last_manual_comment_ply = -1
         self.chat_language = (
             _shiro_nim.normalize_chat_language(cfg.get("chat_language", "en"))
             if _shiro_nim is not None
@@ -6283,6 +6322,7 @@ class AssistantController:
         self.facet_controller = _shiro_fp.FacetController("TRICKSTER") if _shiro_fp is not None else None
         self.frame.update_ui_data({
             "ai_chat_enabled": self.ai_chat_enabled,
+            "comment_when_auto_off": self.comment_when_auto_off,
             "chat_language": self.chat_language,
             "lichess_gate_state": {"enabled": False, "status_text": "OFF · Auto-Click độc lập", "opponent_username": ""},
         })
@@ -7008,6 +7048,136 @@ class AssistantController:
         st = "BẬT (Trực tuyến)" if self.ai_chat_enabled else "TẮT (Offline)"
         self.log("AI-CHAT", f"Chế độ thoại Shiro: {st}")
         self.signals.update_ui.emit({"ai_chat_enabled": self.ai_chat_enabled, "status_text": f"☁️ AI Chat: {st}"})
+
+    def on_toggle_comment_manual(self):
+        self.comment_when_auto_off = not bool(getattr(self, "comment_when_auto_off", True))
+        save_config({"comment_when_auto_off": self.comment_when_auto_off})
+        st = "BẬT" if self.comment_when_auto_off else "TẮT"
+        self.log("AI-CHAT", f"Bình luận khi tắt Auto (đánh tay): {st}")
+        self.signals.update_ui.emit({"comment_when_auto_off": self.comment_when_auto_off, "status_text": f"Shiro đánh tay: {st}"})
+
+    def _get_live_fair_play_cohort(self) -> dict | None:
+        base = getattr(self, "fair_play_baseline", None)
+        if base is None or not hasattr(base, "get_cohort_entry"):
+            return None
+        try:
+            elo = int((load_config() or {}).get("personal_elo", 1800) or 1800)
+            return base.get_cohort_entry(elo, float(getattr(self, "match_total_secs", 180.0) or 180.0))
+        except Exception:
+            return None
+
+    def _apply_cohort_pacing(
+        self,
+        target_s: float,
+        secs_left: float,
+        match_total_secs: float,
+        *,
+        is_fast_reflex: bool = False,
+        is_forced_or_recap: bool = False,
+    ) -> float:
+        """Widen Shiro's think-time spread toward the real Lichess cohort with safe time-trouble decay."""
+        if secs_left < 15.0:
+            return 0.0
+        if is_forced_or_recap:
+            return random.uniform(0.35, 0.75)
+        cohort = self._get_live_fair_play_cohort()
+        base_tot = max(30.0, float(match_total_secs or 180.0))
+        time_ratio = _clamp((float(secs_left) - 18.0) / max(15.0, base_tot * 0.55), 0.20, 1.0)
+        t_out = float(target_s)
+        if cohort is not None and not is_fast_reflex:
+            coh_mean = _clamp(float(cohort.get("medianMeanThinkSec", 4.5) or 4.5), 1.2, 12.0)
+            if t_out >= 3.0:
+                scale = _clamp(coh_mean / 4.2, 0.85, 1.80)
+                t_out = t_out * (1.0 + (scale - 1.0) * time_ratio)
+            elif t_out >= 1.2 and random.random() < 0.28:
+                t_out = t_out * random.uniform(0.45, 0.72)
+        if is_fast_reflex:
+            t_out = min(t_out, random.uniform(0.42, 0.90))
+        cap = 14.0 if secs_left >= 90.0 else (5.5 if secs_left >= 45.0 else (2.2 if secs_left >= 28.0 else 0.55))
+        return _clamp(t_out, 0.35, cap)
+
+    def _maybe_comment_manual_mode(
+        self,
+        board_obj: chess.Board,
+        mv_obj: chess.Move | None,
+        *,
+        eval_now: float,
+        opp_drop: float = 0.0,
+        sym: str = "",
+        is_opp_move: bool = False,
+    ) -> None:
+        """Async Local AI commentary while Auto-Play is OFF (zero mouse actions)."""
+        if (
+            self.auto_play
+            or (not getattr(self, "comment_when_auto_off", True))
+            or (not getattr(self, "ai_chat_enabled", True))
+            or bool(getattr(self, "lichess_gate_enabled", False))
+            or getattr(self, "game_finished_reported", False)
+            or _shiro_nim is None
+            or mv_obj is None
+        ):
+            return
+        ply_now = len(board_obj.move_stack)
+        if ply_now <= 0 or ply_now == getattr(self, "_last_manual_comment_ply", -1):
+            return
+        if self._shiro_talk_inflight.locked():
+            return
+        cfg_m = load_config()
+        prov_m = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg_m.get("llm_provider") or "local").strip().lower()
+        loc_ok = (prov_m != "offline") and ((getattr(self, "_local_ai_info", {}) or {}).get("state") == "online")
+        if not loc_ok:
+            return
+        wall_ok = (time.monotonic() - float(getattr(self, "_last_shiro_talk_wall_ts", 0.0) or 0.0)) >= 10.0
+        prev_ev = getattr(self, "_last_shiro_eval", None)
+        ev_swing = (float(eval_now) - float(prev_ev)) if prev_ev is not None else 0.0
+        is_peak = bool(sym in ("!!", "!", "?", "??", "✖") or abs(opp_drop) >= 1.5 or abs(ev_swing) >= 1.5)
+        quiet_n = int(getattr(self, "_quiet_moves_since_shiro_talk", 0) or 0)
+        self._last_manual_comment_ply = ply_now
+        self._last_shiro_eval = float(eval_now)
+        if (not is_peak) and ((not wall_ok) or quiet_n < 4):
+            self._quiet_moves_since_shiro_talk = quiet_n + 1
+            return
+        self._quiet_moves_since_shiro_talk = 0
+        secs_left = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
+        ai_sl = secs_left if self._is_clock_verified() else max(secs_left, 30.0)
+        lang_m = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", cfg_m.get("chat_language", "en")))
+        try:
+            mv_desc = _shiro_nim.extract_caissa_lite_fact(board_obj, mv_obj, lang=lang_m)
+        except Exception:
+            mv_desc = mv_obj.uci()
+        ev_desc = (
+            ("Player just played a sharp/blunder move" if is_peak else "Observing the game position")
+            if lang_m == "en"
+            else ("Đối thủ vừa đi nước đáng chú ý" if is_peak else "Quan sát thế cờ hiện tại")
+        )
+        facet_now = str(getattr(self, "_last_shiro_facet", "TRICKSTER") or "TRICKSTER")
+
+        def _manual_talk(ev_t=ev_desc, bf=mv_desc, sl=ai_sl, fc=facet_now, sp=ply_now):
+            acquired = False
+            try:
+                acquired = self._shiro_talk_inflight.acquire(blocking=False)
+                if not acquired:
+                    return
+                self._last_shiro_talk_wall_ts = time.monotonic()
+                self._run_shiro_talk_stream(
+                    event_desc=ev_t,
+                    decided_move_desc="",
+                    user_message="",
+                    offline_fallback="",
+                    allow_offline_fallback=False,
+                    secs_left=sl,
+                    board_fact=bf,
+                    facet=fc,
+                    timeout_override=float(getattr(_shiro_nim, "LOCAL_LLM_WARM_TIMEOUT_SEC", 10.0)),
+                    abort_check=lambda: not self.running or self.game_finished_reported or abs(len(self.board.move_stack) - sp) > 2,
+                )
+            except Exception as _mt_err:
+                log_suppressed("shiro.desktop", "manual_comment", _mt_err)
+            finally:
+                if acquired:
+                    self._shiro_talk_inflight.release()
+
+        threading.Thread(target=_manual_talk, daemon=True).start()
 
     def on_toggle_chat_lang(self):
         cur = str(getattr(self, "chat_language", "en") or "en").strip().lower()
@@ -8737,8 +8907,18 @@ class AssistantController:
                 "threat_text": (f"⚠️ Dọa: {th_s}" if th_s else ""),
                 "avatar_state": {"thinking": not my_turn, "mood": _av_mood, "reaction": _av_rx},
                 "fair_play_snapshot": self.fair_play_monitor.snapshot() if self.fair_play_monitor is not None else None,
+                "fair_play_cohort": self._get_live_fair_play_cohort(),
                 "status_text": short_txt
             })
+            if (not self.auto_play) and (not b_an.is_game_over()) and (not self.game_finished_reported):
+                self._maybe_comment_manual_mode(
+                    b_an,
+                    opp_mv_obj if opp_mv_obj is not None else bm,
+                    eval_now=float(bar_ev),
+                    opp_drop=float(getattr(self.analyzer, "_last_opp_eval_drop", 0.0) or 0.0),
+                    sym=(opp_sym if opp_mv_obj is not None else m_sym),
+                    is_opp_move=(opp_mv_obj is not None),
+                )
             if (not my_turn) and (not b_an.is_game_over()) and res.candidates:
                 self.analyzer.prefetch_responses(
                     b_an, res.candidates[:2],
@@ -8884,13 +9064,26 @@ class AssistantController:
                     except Exception as _clk_exc:
                         log_suppressed("shiro.desktop", "human_think_clock_v46", _clk_exc)
                         _target_s = w_s
+                    _is_forced_or_recap_d = (b_an.legal_moves.count() <= 1) or bool(
+                        b_an.move_stack and b_an.is_capture(bm) and bm.to_square == b_an.move_stack[-1].to_square
+                    )
+                    _target_s = self._apply_cohort_pacing(
+                        _target_s,
+                        float(s_left),
+                        float(getattr(self, "match_total_secs", 180.0) or 180.0),
+                        is_fast_reflex=is_fast_reflex,
+                        is_forced_or_recap=_is_forced_or_recap_d,
+                    )
                     if s_left < 15.0:
                         rem = 0.0
-                    elif is_fast_reflex or is_bullet_1p_mode:
-                        _floor_rem = random.uniform(0.08, 0.22) if is_bullet_1p_mode else random.uniform(0.45, 0.85)
+                    elif is_bullet_1p_mode:
+                        _floor_rem = random.uniform(0.08, 0.22)
+                        rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
+                    elif is_fast_reflex or _is_forced_or_recap_d:
+                        _floor_rem = random.uniform(0.32, 0.65)
                         rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
                     else:
-                        _floor_rem = random.uniform(0.95, 1.45)
+                        _floor_rem = random.uniform(0.35, 0.75)
                         rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
                     if not is_bullet_1p_mode:
                         self.log("CLOCK", f"HumanThinkClock v4.6: target={_target_s:.2f}s, engine={el_s:.2f}s, wait={rem:.2f}s ({_clk_reason})")
@@ -9245,18 +9438,15 @@ class AssistantController:
                                     if secs_left_now >= 28.0 and float(sync_plan["wait_budget_sec"]) > 0.0:
                                         done_ev.wait(timeout=float(sync_plan["wait_budget_sec"]))
                                     stream_elapsed_s = max(0.0, time.monotonic() - t_mono_start)
+                                    _cap_now = 14.0 if secs_left_now >= 90.0 else (5.5 if secs_left_now >= 45.0 else (2.2 if secs_left_now >= 28.0 else 0.35))
                                     rem_after_stream = _shiro_nim.compute_post_stream_wait_sec(
-                                        rw, stream_elapsed_s, min_natural_s=(0.0 if secs_left_now < 28.0 else _shiro_nim.MIN_NATURAL_TIME_SEC)
+                                        rw,
+                                        stream_elapsed_s,
+                                        min_natural_s=(0.0 if secs_left_now < 28.0 else _shiro_nim.MIN_NATURAL_TIME_SEC),
+                                        max_cap_s=_cap_now,
                                     )
                                     t_start = time.perf_counter()
-                                    if secs_left_now < 28.0:
-                                        rw = min(rem_after_stream, 0.35)
-                                    elif secs_left_now < 45.0:
-                                        rw = min(rem_after_stream, 2.2)
-                                    elif secs_left_now < 90.0:
-                                        rw = min(rem_after_stream, 5.5)
-                                    else:
-                                        rw = min(rem_after_stream, 14.0)
+                                    rw = min(rem_after_stream, _cap_now)
                         te = t_start + (0.0 if secs_left_now < 15.0 else rw)
                         did_dbl_hover = False
                         did_mem_dt = False

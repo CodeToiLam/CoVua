@@ -33,10 +33,18 @@ def _std(vals: list[float], mu: float) -> float:
 class FairPlayBaselineStore:
     def __init__(self, path: str):
         self.path = os.path.abspath(str(path))
+        self._cache_mtime_ns: int = -1
+        self._cache_raw: dict[str, Any] | None = None
 
     def _load_raw_unlocked(self) -> dict[str, Any]:
         if not os.path.isfile(self.path):
             return {"player": [], "bot": []}
+        try:
+            mtime_ns = os.stat(self.path).st_mtime_ns
+            if self._cache_raw is not None and self._cache_mtime_ns == mtime_ns:
+                return dict(self._cache_raw)
+        except OSError:
+            mtime_ns = -1
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -44,6 +52,8 @@ class FairPlayBaselineStore:
                 out = dict(raw)
                 out["player"] = [x for x in raw.get("player", []) if isinstance(x, dict)][-MAX_BASELINE_GAMES:]
                 out["bot"] = [x for x in raw.get("bot", []) if isinstance(x, dict)][-MAX_BASELINE_GAMES:]
+                self._cache_raw = dict(out)
+                self._cache_mtime_ns = mtime_ns
                 return out
         except Exception:
             pass
@@ -62,6 +72,12 @@ class FairPlayBaselineStore:
                 json.dump(data, fh, indent=2, ensure_ascii=False)
                 fh.flush()
             os.replace(tmp_path, self.path)
+            try:
+                self._cache_mtime_ns = os.stat(self.path).st_mtime_ns
+                self._cache_raw = dict(data)
+            except OSError:
+                self._cache_mtime_ns = -1
+                self._cache_raw = None
             return True
         except Exception:
             try:
@@ -163,10 +179,8 @@ class FairPlayBaselineStore:
             ),
         }
 
-    def compare_with_cohort(self, elo: int, base_secs: float, side_report: dict[str, Any]) -> dict[str, Any]:
-        """Cold-start comparison against Lichess Elo x TimeControl robust cohort baseline."""
-        if not isinstance(side_report, dict):
-            return {"ready": False, "cohort": "", "anomaly": False, "summary": ""}
+    def get_cohort_entry(self, elo: int, base_secs: float) -> dict[str, Any] | None:
+        """Return cached Lichess Elo x TimeControl cohort stats for pacing/UI (O(1) via mtime cache)."""
         if base_secs < 180.0:
             tc_name = "bullet"
         elif base_secs < 480.0:
@@ -188,8 +202,35 @@ class FairPlayBaselineStore:
             full_raw = self._load_raw_unlocked()
         cohorts = (full_raw.get("cohorts") or {}).get("buckets") if isinstance(full_raw.get("cohorts"), dict) else None
         if not isinstance(cohorts, dict) or key not in cohorts:
-            return {"ready": False, "cohort": key, "anomaly": False, "summary": ""}
-        c_entry = cohorts[key]
+            return None
+        entry = cohorts[key]
+        metrics = entry.get("metrics") or {}
+        ac_m = metrics.get("acplCp") or {}
+        cv_m = metrics.get("timeCv") or {}
+        fl_m = metrics.get("flatTimingScore") or {}
+        mt_m = metrics.get("meanThinkSec") or {}
+        return {
+            "cohort": key,
+            "label": f"{tc_name.title()} {band}",
+            "samples": int(entry.get("samples", 0) or 0),
+            "medianAcplCp": float(ac_m.get("median", 60.0) or 60.0),
+            "madAcplCp": float(ac_m.get("madStd", 20.0) or 20.0),
+            "medianTimeCv": float(cv_m.get("median", 0.95) or 0.95),
+            "medianFlatTiming": float(fl_m.get("median", 0.26) or 0.26),
+            "madFlatTiming": float(fl_m.get("madStd", 0.12) or 0.12),
+            "medianMeanThinkSec": float(mt_m.get("median", 4.5) or 4.5),
+            "metrics": metrics,
+        }
+
+    def compare_with_cohort(self, elo: int, base_secs: float, side_report: dict[str, Any]) -> dict[str, Any]:
+        """Cold-start comparison against Lichess Elo x TimeControl robust cohort baseline."""
+        if not isinstance(side_report, dict):
+            return {"ready": False, "cohort": "", "anomaly": False, "summary": ""}
+        c_info = self.get_cohort_entry(elo, base_secs)
+        if c_info is None:
+            return {"ready": False, "cohort": "", "anomaly": False, "summary": ""}
+        key = c_info["cohort"]
+        c_entry = {"samples": c_info["samples"], "metrics": c_info["metrics"]}
         metrics = c_entry.get("metrics") or {}
         ac_m = metrics.get("acplCp") or {}
         fl_m = metrics.get("flatTimingScore") or {}

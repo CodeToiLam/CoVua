@@ -185,6 +185,9 @@ export const KALADIN_W_SHIFT = 1.35;
 
 export const FUSION_IRWIN_WEIGHT = 0.85;
 export const FUSION_KALADIN_WEIGHT = 0.15;
+export const FUSION_KALADIN_WEIGHT_MAX = 0.30;
+export const KALADIN_GATE_LOW = 65;
+export const KALADIN_GATE_HIGH = 85;
 export const SYNERGY_MIN_COMPLEXITY = 0.42;
 export const SYNERGY_MIN_GAP_CP = 35;
 export const SYNERGY_GAP_SCALE_CP = 120;
@@ -647,8 +650,12 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
       ? Math.min(18, ((irwinScore - 50) * (kaladinScore - 45)) / 140)
       : 0;
   const crossTerm = hasSnapshotData ? (irwinKaladinSynergyScore / 100) * (SYNERGY_FUSION_WEIGHT * 100) : 0;
+  // Smooth linear ramp: Kaladin 65 -> 85 slides weight 0.15 -> 0.30 (catches flat Alt-Tab bots without dragging humans)
+  const kalRamp = clamp((kaladinScore - KALADIN_GATE_LOW) / (KALADIN_GATE_HIGH - KALADIN_GATE_LOW), 0, 1);
+  const wKal = FUSION_KALADIN_WEIGHT + (FUSION_KALADIN_WEIGHT_MAX - FUSION_KALADIN_WEIGHT) * kalRamp;
+  const wIrw = 1 - wKal;
   const rawComposite =
-    irwinScore * FUSION_IRWIN_WEIGHT + kaladinScore * FUSION_KALADIN_WEIGHT + synergyBonus + crossTerm;
+    irwinScore * wIrw + kaladinScore * wKal + synergyBonus + crossTerm;
 
   // Smooth sample-size confidence ramp so 2-3 lucky moves never trigger a false accusation
   const dampened = rawComposite * (0.35 + 0.65 * confidence);

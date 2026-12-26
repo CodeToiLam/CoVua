@@ -18,6 +18,7 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
     "local_llm_model": "qwen3.5:4b",
     "sketch_arrows_enabled": True,
     "idle_chatter_enabled": True,
+    "comment_when_auto_off": True,
     "lichess_gate_enabled": False,
     "lichess_bot_token": "",
     "lichess_auto_matchmaking": False,

@@ -23,7 +23,7 @@
   "mem_root_fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
   "mem_moves_uci": [],
   "mem_fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-  "mem_ts": 1798277116.7145193,
+  "mem_ts": 1798277958.7163591,
   "auto_chat": true,
   "ai_chat_enabled": true,
   "nvidia_api_key": "",
@@ -44,5 +44,6 @@
   "sketch_arrows_enabled": true,
   "idle_chatter_enabled": true,
   "drawer_width": 680,
-  "drawer_height": 560
+  "drawer_height": 560,
+  "comment_when_auto_off": true
 }

@@ -534,6 +534,13 @@ class TestShiroUpgradesV49(unittest.TestCase):
         self.assertEqual(ctrl.tc_presets[ctrl.tc_idx], 900.0)
         self.assertTrue(ctrl._is_clock_verified())
 
+        # 5) compute_post_stream_wait_sec allows deep tanks up to max_cap_s (no longer hard-clamped to 4.5s)
+        self.assertAlmostEqual(snc.compute_post_stream_wait_sec(11.0, 0.35, min_natural_s=0.8, max_cap_s=14.0), 10.65, places=2)
+        self.assertAlmostEqual(snc.compute_post_stream_wait_sec(11.0, 0.35, min_natural_s=0.0, max_cap_s=2.2), 1.85, places=2)
+        # 6) Anti-echo blocks literal few-shot bank replies
+        self.assertTrue(snc.is_near_duplicate_reply("Trading queens keeps this way simpler, my brain appreciates it.", []))
+        self.assertEqual(snc.LOCAL_PROMPT_RECENT_LINES_MAX, 8)
+
 
 if __name__ == "__main__":
     unittest.main()

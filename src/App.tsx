@@ -4840,6 +4840,7 @@ export default function App() {
           }}
           onOpenLocalExport={() => setLocalExportOpen(true)}
           fairPlaySnapshot={fairPlaySnapshot}
+          fairPlayCohortLabel={`${timeControlMins < 3 ? 'Bullet' : timeControlMins < 8 ? 'Blitz' : 'Rapid'} ${botElo < 1200 ? '<1200' : botElo < 1500 ? '1200-1499' : botElo < 1800 ? '1500-1799' : botElo < 2100 ? '1800-2099' : '2100+'}`}
         />
       )}
 

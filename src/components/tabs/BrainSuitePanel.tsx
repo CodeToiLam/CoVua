@@ -68,6 +68,7 @@ interface BrainSuitePanelProps {
   onClearAllMemory: () => void;
   onOpenLocalExport: () => void;
   fairPlaySnapshot?: MatchFairPlaySnapshot | null;
+  fairPlayCohortLabel?: string;
 }
 
 export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
@@ -92,6 +93,7 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
   onClearAllMemory,
   onOpenLocalExport,
   fairPlaySnapshot = null,
+  fairPlayCohortLabel = '',
 }) => {
   const moodDisplay = getCuteMoodDisplay(brainSoulState.soul, {
     isGambitHunt: Boolean(activeOpeningLine?.toLowerCase().includes('gambit')),
@@ -809,7 +811,7 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
                         Fair-Play &amp; Suspicion Engine (Irwin + Kaladin)
                       </div>
                       <div className="text-[10px] font-mono-num text-[#8E99AD] truncate">
-                        Match: {fairPlaySnapshot.matchId} · Conf P:{Math.round(fairPlaySnapshot.player.confidence * 100)}% / B:{Math.round(fairPlaySnapshot.bot.confidence * 100)}%
+                        Match: {fairPlaySnapshot.matchId} · Conf P:{Math.round(fairPlaySnapshot.player.confidence * 100)}% / B:{Math.round(fairPlaySnapshot.bot.confidence * 100)}%{fairPlayCohortLabel ? ` · vs ${fairPlayCohortLabel}` : ''}
                       </div>
                     </div>
                   </div>

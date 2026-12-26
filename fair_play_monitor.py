@@ -41,6 +41,9 @@ KALADIN_W_SHIFT = 1.35
 
 FUSION_IRWIN_WEIGHT = 0.85
 FUSION_KALADIN_WEIGHT = 0.15
+FUSION_KALADIN_WEIGHT_MAX = 0.30
+KALADIN_GATE_LOW = 65
+KALADIN_GATE_HIGH = 85
 SYNERGY_MIN_COMPLEXITY = 0.42
 SYNERGY_MIN_GAP_CP = 35
 SYNERGY_GAP_SCALE_CP = 120
@@ -542,7 +545,11 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         else 0.0
     )
     cross_term = (synergy_score / 100.0) * (SYNERGY_FUSION_WEIGHT * 100.0) if has_snapshot_data else 0.0
-    raw_composite = irwin_score * FUSION_IRWIN_WEIGHT + kaladin_score * FUSION_KALADIN_WEIGHT + synergy_bonus + cross_term
+    # Smooth linear ramp: Kaladin 65 -> 85 slides weight 0.15 -> 0.30 (catches flat Alt-Tab bots without dragging humans)
+    kal_ramp = _clamp((kaladin_score - KALADIN_GATE_LOW) / float(KALADIN_GATE_HIGH - KALADIN_GATE_LOW), 0.0, 1.0)
+    w_kal = FUSION_KALADIN_WEIGHT + (FUSION_KALADIN_WEIGHT_MAX - FUSION_KALADIN_WEIGHT) * kal_ramp
+    w_irw = 1.0 - w_kal
+    raw_composite = irwin_score * w_irw + kaladin_score * w_kal + synergy_bonus + cross_term
     dampened = raw_composite * (0.35 + 0.65 * confidence)
     suspicion_score = _js_round(_clamp(dampened, 0.0, 100.0))
     human_likeness_score = 100 - suspicion_score

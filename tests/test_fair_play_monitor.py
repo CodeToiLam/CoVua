@@ -486,6 +486,55 @@ class TestFairPlayMonitor(unittest.TestCase):
         auc_fb = _eval_auc(False)
         self.assertGreaterEqual(auc_fb, 0.70, f"Expected no-MultiPV fallback Irwin AUC >= 0.70, got {auc_fb:.4f}")
 
+    def test_kaladin_high_confidence_linear_ramp_and_cohort_store(self):
+        import json
+        import tempfile
+        import fair_play_baseline as fpb
+
+        # Flat-timed weak-engine/sandbagging bot (~55% Irwin, ~90% Kaladin) triggers ramp > 0.15
+        mon = fpm.FairPlayMonitor("sandbag-bot")
+        for i in range(18):
+            mon.record_move(
+                _make_sample(
+                    ply=i * 2 + 1,
+                    move_number=i + 1,
+                    think_time_ms=5000 + (i % 2) * 80,
+                    cp_loss=0 if i % 2 == 0 else 28,
+                    pv_rank=1 if i % 2 == 0 else 3,
+                    legal_move_count=32,
+                    tension=0.65,
+                    pv1_gap_cp=60,
+                )
+            )
+        rep = mon.snapshot()["player"]
+        self.assertGreaterEqual(rep["kaladin"]["score"], 75)
+        linear_damp = (rep["irwin"]["score"] * fpm.FUSION_IRWIN_WEIGHT + rep["kaladin"]["score"] * fpm.FUSION_KALADIN_WEIGHT) * (0.35 + 0.65 * rep["confidence"])
+        self.assertGreater(rep["suspicionScore"], int(linear_damp))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = f"{td}/base.json"
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "player": [],
+                    "bot": [],
+                    "cohorts": {"buckets": {"blitz:1800-2099": {"samples": 1000, "metrics": {
+                        "acplCp": {"median": 60.0, "madStd": 20.0},
+                        "timeCv": {"median": 0.99, "madStd": 0.25},
+                        "flatTimingScore": {"median": 0.25, "madStd": 0.10},
+                        "meanThinkSec": {"median": 4.7, "madStd": 1.5},
+                    }}}},
+                }, fh)
+            st = fpb.FairPlayBaselineStore(p)
+            c = st.get_cohort_entry(1950, 300.0)
+            self.assertIsNotNone(c)
+            self.assertEqual(c["label"], "Blitz 1800-2099")
+            st.record_match_report(mon.snapshot())
+            after = json.load(open(p, encoding="utf-8"))
+            self.assertIn("cohorts", after)
+            cmp_res = st.compare_with_cohort(1950, 300.0, rep)
+            self.assertTrue(cmp_res["ready"])
+            self.assertIn("blitz:1800-2099", cmp_res["cohort"])
+
 
 if __name__ == "__main__":
     unittest.main()

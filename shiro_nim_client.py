@@ -59,6 +59,7 @@ LOCAL_LLM_HARD_TIMEOUT_SEC = 6.0
 LOCAL_LLM_WARM_TIMEOUT_SEC = 10.0
 LOCAL_LLM_COLD_TIMEOUT_SEC = 24.0
 RECENT_LINES_BUFFER_SIZE = 20
+LOCAL_PROMPT_RECENT_LINES_MAX = 8
 _PERSISTED_RECENT_LINES_FILE = "shiro_recent_lines.json"
 
 
@@ -1384,14 +1385,50 @@ def compute_post_stream_wait_sec(
     planned_math_delay_s: float,
     stream_elapsed_s: float,
     min_natural_s: float = MIN_NATURAL_TIME_SEC,
+    max_cap_s: float = 14.0,
 ) -> float:
     """
-    Ket hop thoi gian nghi tinh bang ham toan hoc (Ex-Gauss/DoubleTake/WakeUp)
-    voi thoi gian stream AI: neu AI noi nhanh hon muc toan hoc thi cho not cho tu nhien,
-    con neu AI noi lau hon (toi da 3.5s) thi danh luon khi noi dut cau.
+    Ket hop thoi gian nghi toan hoc (HumanThinkClock / Cohort pacing) voi thoi gian stream AI.
+    Go tran cung 4.5s de khong bop phang CV nhip thoi gian (giu duoc pha deep tank 7-14s khi con nhieu gio).
     """
-    target_s = max(float(min_natural_s), min(4.5, float(planned_math_delay_s)))
+    cap = max(float(min_natural_s), float(max_cap_s))
+    target_s = max(float(min_natural_s), min(cap, float(planned_math_delay_s)))
     return max(0.0, target_s - max(0.0, float(stream_elapsed_s)))
+
+
+def _build_local_style_only_prompt(lang: str, tier: str, facet: str) -> str:
+    """Compact zero-cliche system prompt for small local 4B models (prevents verbatim few-shot echoing)."""
+    f_norm = _shiro_cd.normalize_commentary_facet(facet) if _shiro_cd is not None else str(facet or "TRICKSTER").upper()
+    t_norm = str(tier or "CASUAL_PRO").strip().upper()
+    tone_map_en = {
+        "TRICKSTER": "playful, teasing, observant",
+        "COLD_PRODIGY": "dry, calm, sharp, zero emojis",
+        "SLEEPY_DEREDERE": "relaxed, unbothered, cozy",
+        "YANDERE_BERSERK": "intense, locked-in, dramatic",
+    }
+    tone_map_vi = {
+        "TRICKSTER": "tinh nghịch, trêu nhẹ, sắc bén",
+        "COLD_PRODIGY": "lạnh, điềm tĩnh, ngắn gọn, không emoji",
+        "SLEEPY_DEREDERE": "thư thả, nhẹ nhàng, lười biếng",
+        "YANDERE_BERSERK": "căng thẳng, máu chiến, dứt khoát",
+    }
+    if lang == "vi":
+        tone = tone_map_vi.get(f_norm, tone_map_vi["TRICKSTER"])
+        fx_rule = "Được dùng [shake] hoặc [glitch] nhấn mạnh." if t_norm == "OVERDRIVE_HYPE" else "KHÔNG dùng [shake]/[glitch]."
+        return (
+            f"Bạn là Shiro, streamer cờ vua nói chuyện đời thường. TẦNG: {t_norm}. MẶT NẠ: {f_norm} ({tone}). "
+            "Trả về ĐÚNG 1 câu ngắn (6–18 từ) phản ứng trực tiếp với sự thật [FACT] của nước đi vừa rồi. "
+            "CẤM văn anime trung nhị, CẤM bịa ô cờ ngoài [FACT], CẤM lặp cụm cũ trong [RECENT_LINES_DO_NOT_REPEAT]. "
+            f"{fx_rule} Chỉ xuất chữ thuần túy, không markdown, không JSON, không <think>."
+        )
+    tone = tone_map_en.get(f_norm, tone_map_en["TRICKSTER"])
+    fx_rule = "You may wrap one peak phrase in [shake] or [glitch]." if t_norm == "OVERDRIVE_HYPE" else "Do NOT use [shake] or [glitch]."
+    return (
+        f"You are Shiro, a grounded chess streamer. TIER: {t_norm}. FACET: {f_norm} ({tone}). "
+        "Reply with EXACTLY 1 fresh short sentence (6-18 words) reacting directly to the move in [FACT]. "
+        "NO cringe anime phrasing, NO invented squares outside [FACT], NO repeating phrases from [RECENT_LINES_DO_NOT_REPEAT]. "
+        f"{fx_rule} Plain text only. No markdown, no JSON, no <think>."
+    )
 
 
 def build_shiro_payload(
@@ -1499,7 +1536,7 @@ def build_shiro_payload(
                 s_rl = re.sub(r"\s+", " ", str(rl or "")).strip()[:52]
                 if s_rl and (not contains_vietnamese_text(s_rl)) and s_rl not in dedup_rl:
                     dedup_rl.append(s_rl)
-                if len(dedup_rl) >= RECENT_LINES_BUFFER_SIZE:
+                if len(dedup_rl) >= LOCAL_PROMPT_RECENT_LINES_MAX:
                     break
             if dedup_rl:
                 parts.append("React to THIS move freshly (do not echo example replies).")
@@ -1510,13 +1547,7 @@ def build_shiro_payload(
                 joined = "|".join(f'"{ln}"' for ln in r_lines)
                 parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{joined}")
         if use_few_shot_v47 and _shiro_cd is not None:
-            # Keep system prompt stable per (lang, tier, facet) so Ollama reuses its KV-cache (~40ms vs ~17s!).
-            sys_prompt = _shiro_cd.build_v47_system_prompt(
-                lang="en",
-                tier=tier_clean or "CASUAL_PRO",
-                facet=facet_u,
-                rotation_seed=None,
-            )
+            sys_prompt = _build_local_style_only_prompt("en", tier_clean or "CASUAL_PRO", facet_u)
         else:
             sys_prompt = SHIRO_SYSTEM_PROMPT_EN
     else:
@@ -1579,7 +1610,7 @@ def build_shiro_payload(
                 s_rl = re.sub(r"\s+", " ", str(rl or "")).strip()[:64]
                 if s_rl and s_rl not in dedup_vi:
                     dedup_vi.append(s_rl)
-                if len(dedup_vi) >= RECENT_LINES_BUFFER_SIZE:
+                if len(dedup_vi) >= LOCAL_PROMPT_RECENT_LINES_MAX:
                     break
             if dedup_vi:
                 parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]: {'|'.join(json.dumps(x, ensure_ascii=False) for x in dedup_vi)}")
@@ -1598,13 +1629,7 @@ def build_shiro_payload(
             parts.append(f"[TẦNG:{tier_clean_vi}|MẶT_NẠ:{facet_norm_vi}]")
         parts.append("Chỉ trả về đúng 1 câu ngắn 6–18 từ tiếng Việt cờ vua đời thường, không JSON.")
         if use_few_shot_v47 and _shiro_cd is not None:
-            # Keep system prompt stable per (lang, tier, facet) so Ollama reuses its KV-cache (~40ms vs ~17s!).
-            sys_prompt = _shiro_cd.build_v47_system_prompt(
-                lang="vi",
-                tier=tier_clean_vi or "CASUAL_PRO",
-                facet=facet_u,
-                rotation_seed=None,
-            )
+            sys_prompt = _build_local_style_only_prompt("vi", tier_clean_vi or "CASUAL_PRO", facet_u)
         else:
             sys_prompt = SHIRO_SYSTEM_PROMPT
 
@@ -2469,6 +2494,13 @@ def is_near_duplicate_reply(
     for ln in list(recent_lines or [])[:RECENT_LINES_BUFFER_SIZE]:
         if isinstance(ln, str) and ln.strip():
             prior_texts.append(ln)
+    # Also guard against echoing literal few-shot example replies from shared bank v4.7
+    if _V47_BANK and isinstance(_V47_BANK.get("fewShot"), dict):
+        for ex_list in _V47_BANK["fewShot"].values():
+            if isinstance(ex_list, list):
+                for ex in ex_list:
+                    if isinstance(ex, dict) and ex.get("reply"):
+                        prior_texts.append(str(ex["reply"]))
 
     for raw_prev in prior_texts:
         p_clean = re.sub(r"\[[^\]]+\]", " ", str(raw_prev or "").lower())
