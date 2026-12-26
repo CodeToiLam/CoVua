@@ -51,6 +51,44 @@ export interface FairPlayMoveSample {
   isMateIn1?: boolean;
   top1Uniqueness?: number;
   hasTimingSnapshot?: boolean;
+  /** Optional absolute position evaluation in centipawns (excludes >= 600cp garbage time from decisions). */
+  absEvalCp?: number;
+}
+
+export interface DecisionMetrics {
+  count: number;
+  top1Rate: number;
+  top2Rate: number;
+  top3Rate: number;
+  acplCp: number;
+  lichessAccuracy: number;
+}
+
+export interface CohortExpectedBaseline {
+  cohort: string;
+  label?: string;
+  medianAcplCp?: number;
+  madAcplCp?: number;
+  medianTop3ProxyRate?: number;
+  madTop3ProxyRate?: number;
+  medianZeroLossRate?: number;
+  madZeroLossRate?: number;
+  medianFlatTiming?: number;
+  madFlatTiming?: number;
+  medianTimeCv?: number;
+}
+
+export interface CohortAdjustedMetrics {
+  cohort: string;
+  label: string;
+  usedDecisions: boolean;
+  zAcpl: number;
+  zTop3: number;
+  zZeroLoss: number;
+  zFlatTiming: number;
+  unusualness: number;
+  suspicionScore: number;
+  verdict: 'INSUFFICIENT_DATA' | 'NORMAL' | 'WATCH' | 'UNUSUAL';
 }
 
 /** Unified per-move feature snapshot extracted once per ply in O(1). */
@@ -152,6 +190,8 @@ export interface SideFairPlayReport {
   synergyHits: number;
   synergyTriggered: boolean;
   hasSnapshotData: boolean;
+  decisions: DecisionMetrics;
+  cohortAdjusted: CohortAdjustedMetrics | null;
   flags: FairPlayFlag[];
   summary: string;
 }
@@ -198,6 +238,18 @@ export const SYNERGY_ALERT_THRESHOLD = 40;
 export const RISK_HIGH_THRESHOLD = 72;
 export const RISK_ELEVATED_THRESHOLD = 54;
 export const RISK_MODERATE_THRESHOLD = 36;
+
+export const DECISION_MIN_LEGAL_MOVES = 4;
+export const DECISION_MAX_ABS_EVAL_CP = 600;
+export const LICHESS_ACC_A = 103.1668;
+export const LICHESS_ACC_K = 0.04354;
+export const LICHESS_ACC_B = 3.1669;
+export const UNUSUALNESS_NORMAL_MAX = 1.5;
+export const UNUSUALNESS_UNUSUAL_MIN = 2.2;
+export const UNUSUALNESS_W_ACPL = 0.45;
+export const UNUSUALNESS_W_TOP3 = 0.25;
+export const UNUSUALNESS_W_ZERO_LOSS = 0.15;
+export const UNUSUALNESS_W_FLAT = 0.35;
 
 function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo;
@@ -435,7 +487,133 @@ function createAccumulator(): SideAccumulator {
   return { all: [], effective: [], timingSamples: [] };
 }
 
-function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayReport {
+export function isDecisionSample(sample: FairPlayMoveSample): boolean {
+  const legalCnt = Math.trunc(sample.legalMoveCount || 0);
+  const isForced = sample.isForced !== undefined ? Boolean(sample.isForced) : legalCnt <= 1;
+  if (sample.isBook || isForced || sample.isRecapture || sample.isMateIn1) return false;
+  if (legalCnt < DECISION_MIN_LEGAL_MOVES) return false;
+  if (
+    sample.absEvalCp !== undefined &&
+    Number.isFinite(sample.absEvalCp) &&
+    Math.abs(sample.absEvalCp) >= DECISION_MAX_ABS_EVAL_CP
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function computeDecisionMetrics(eff: FairPlayMoveSample[]): DecisionMetrics {
+  const dec = eff.filter(isDecisionSample);
+  const n = dec.length;
+  if (n === 0) {
+    return { count: 0, top1Rate: 0, top2Rate: 0, top3Rate: 0, acplCp: 0, lichessAccuracy: 0 };
+  }
+  let t1 = 0;
+  let t2 = 0;
+  let t3 = 0;
+  const cpls: number[] = [];
+  const accs: number[] = [];
+  for (const s of dec) {
+    const cpl = clamp(s.cpLoss, 0, MAX_CPL_CLAMP);
+    cpls.push(cpl);
+    if (s.pvRank !== null ? s.pvRank === 1 : cpl <= 3) t1++;
+    if (s.pvRank !== null ? s.pvRank <= 2 : cpl <= 18) t2++;
+    if (s.pvRank !== null ? s.pvRank <= 3 : cpl <= 35) t3++;
+    const wlPct = clamp(s.epLoss * 100, 0, 100);
+    accs.push(clamp(LICHESS_ACC_A * Math.exp(-LICHESS_ACC_K * wlPct) - LICHESS_ACC_B, 0, 100));
+  }
+  return {
+    count: n,
+    top1Rate: roundTo(t1 / n, 3),
+    top2Rate: roundTo(t2 / n, 3),
+    top3Rate: roundTo(t3 / n, 3),
+    acplCp: roundTo(mean(cpls), 1),
+    lichessAccuracy: roundTo(mean(accs), 1),
+  };
+}
+
+function computeCohortAdjusted(params: {
+  cohortBaseline: CohortExpectedBaseline | null;
+  effCount: number;
+  confidence: number;
+  acplCp: number;
+  top3Rate: number;
+  zeroLossRate: number;
+  flatTimingScore: number;
+  decisions: DecisionMetrics;
+}): CohortAdjustedMetrics | null {
+  const cb = params.cohortBaseline;
+  if (!cb) return null;
+  const cKey = String(cb.cohort || '');
+  const cLabel = String(cb.label || cKey);
+  if (!cKey && !cLabel) return null;
+  if (params.effCount === 0) {
+    return {
+      cohort: cKey,
+      label: cLabel,
+      usedDecisions: false,
+      zAcpl: 0,
+      zTop3: 0,
+      zZeroLoss: 0,
+      zFlatTiming: 0,
+      unusualness: 0,
+      suspicionScore: 0,
+      verdict: 'INSUFFICIENT_DATA',
+    };
+  }
+  const useDec = params.decisions.count >= MIN_SAMPLES_FOR_VERDICT;
+  const evalAcpl = useDec ? params.decisions.acplCp : params.acplCp;
+  const evalTop3 = useDec ? params.decisions.top3Rate : params.top3Rate;
+  const cAcplMed = cb.medianAcplCp ?? 55;
+  const cAcplSd = Math.max(8, cb.madAcplCp ?? 25);
+  const cT3Med = cb.medianTop3ProxyRate ?? 0.65;
+  const cT3Sd = Math.max(0.06, cb.madTop3ProxyRate ?? 0.13);
+  const cZlMed = cb.medianZeroLossRate ?? 0.43;
+  const cZlSd = Math.max(0.06, cb.madZeroLossRate ?? 0.12);
+  const cFlMed = cb.medianFlatTiming ?? 0.26;
+  const cFlSd = Math.max(0.08, cb.madFlatTiming ?? 0.10);
+  const zAcpl = (cAcplMed - evalAcpl) / cAcplSd;
+  const zTop3 = (evalTop3 - cT3Med) / cT3Sd;
+  const zZero = (params.zeroLossRate - cZlMed) / cZlSd;
+  const zFlat = (params.flatTimingScore - cFlMed) / cFlSd;
+  const rawU = Math.max(
+    0,
+    zAcpl * UNUSUALNESS_W_ACPL +
+      zTop3 * UNUSUALNESS_W_TOP3 +
+      zZero * UNUSUALNESS_W_ZERO_LOSS +
+      Math.max(0, zFlat) * UNUSUALNESS_W_FLAT
+  );
+  const unusualness = roundTo(clamp(rawU, 0, 8), 2);
+  const cSusp = Math.round(clamp(sigmoid((unusualness - 1.85) * 1.45) * 100 * (0.35 + 0.65 * params.confidence), 0, 100));
+  let verdict: CohortAdjustedMetrics['verdict'];
+  if (params.effCount < MIN_SAMPLES_FOR_VERDICT) {
+    verdict = 'INSUFFICIENT_DATA';
+  } else if (unusualness >= UNUSUALNESS_UNUSUAL_MIN) {
+    verdict = 'UNUSUAL';
+  } else if (unusualness >= UNUSUALNESS_NORMAL_MAX) {
+    verdict = 'WATCH';
+  } else {
+    verdict = 'NORMAL';
+  }
+  return {
+    cohort: cKey,
+    label: cLabel,
+    usedDecisions: useDec,
+    zAcpl: roundTo(zAcpl, 2),
+    zTop3: roundTo(zTop3, 2),
+    zZeroLoss: roundTo(zZero, 2),
+    zFlatTiming: roundTo(zFlat, 2),
+    unusualness,
+    suspicionScore: cSusp,
+    verdict,
+  };
+}
+
+function evaluateSide(
+  side: FairPlaySide,
+  acc: SideAccumulator,
+  cohortBaseline: CohortExpectedBaseline | null = null
+): SideFairPlayReport {
   const totalMoves = acc.all.length;
   const eff = acc.effective;
   const effCount = eff.length;
@@ -485,6 +663,17 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
       synergyHits: 0,
       synergyTriggered: false,
       hasSnapshotData: false,
+      decisions: computeDecisionMetrics([]),
+      cohortAdjusted: computeCohortAdjusted({
+        cohortBaseline,
+        effCount: 0,
+        confidence: 0,
+        acplCp: 0,
+        top3Rate: 0,
+        zeroLossRate: 0,
+        flatTimingScore: 0,
+        decisions: { count: 0, top1Rate: 0, top2Rate: 0, top3Rate: 0, acplCp: 0, lichessAccuracy: 0 },
+      }),
       flags: [],
       summary: 'Chưa đủ nước đi ngoài khai cuộc để đánh giá Fair-Play.',
     };
@@ -781,6 +970,18 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
     summary = `Chơi tự nhiên (${humanLikenessScore}% giống người) — biến thiên CPL và nhịp thời gian hợp lý.`;
   }
 
+  const decisions = computeDecisionMetrics(eff);
+  const cohortAdjusted = computeCohortAdjusted({
+    cohortBaseline,
+    effCount,
+    confidence,
+    acplCp,
+    top3Rate,
+    zeroLossRate,
+    flatTimingScore,
+    decisions,
+  });
+
   return {
     side,
     totalMoves,
@@ -820,6 +1021,8 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
     synergyHits,
     synergyTriggered,
     hasSnapshotData,
+    decisions,
+    cohortAdjusted,
     flags,
     summary,
   };
@@ -828,6 +1031,7 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
 export class FairPlayMonitor {
   private matchId: string;
   private sides: Record<FairPlaySide, SideAccumulator>;
+  private cohortBaseline: CohortExpectedBaseline | null = null;
   private cachedSnapshot: MatchFairPlaySnapshot | null = null;
 
   constructor(matchId = 'init') {
@@ -836,6 +1040,15 @@ export class FairPlayMonitor {
       player: createAccumulator(),
       bot: createAccumulator(),
     };
+  }
+
+  public setCohortBaseline(cohortBaseline: CohortExpectedBaseline | null): void {
+    const prevKey = this.cohortBaseline?.cohort ?? null;
+    const nextKey = cohortBaseline?.cohort ?? null;
+    this.cohortBaseline = cohortBaseline ? { ...cohortBaseline } : null;
+    if (prevKey !== nextKey) {
+      this.cachedSnapshot = null;
+    }
   }
 
   public getMatchId(): string {
@@ -890,8 +1103,8 @@ export class FairPlayMonitor {
     const snap: MatchFairPlaySnapshot = {
       matchId: this.matchId,
       updatedAtMs: Date.now(),
-      player: evaluateSide('player', this.sides.player),
-      bot: evaluateSide('bot', this.sides.bot),
+      player: evaluateSide('player', this.sides.player, this.cohortBaseline),
+      bot: evaluateSide('bot', this.sides.bot, this.cohortBaseline),
     };
     this.cachedSnapshot = snap;
     return snap;
@@ -917,6 +1130,7 @@ export function buildFairPlaySampleFromAnalysis(params: {
   cpLossPawns: number;
   epLoss: number;
   isMateIn1?: boolean;
+  absEvalCp?: number;
 }): MoveFeatureSnapshot {
   const rankIdx = params.candidates.findIndex((c) => c.uci === params.uci);
   const pvRank = rankIdx >= 0 ? rankIdx + 1 : null;
@@ -944,6 +1158,7 @@ export function buildFairPlaySampleFromAnalysis(params: {
       isRecapture: params.isRecapture,
       inCheck: params.inCheck,
       isMateIn1: Boolean(params.isMateIn1),
+      ...(params.absEvalCp !== undefined ? { absEvalCp: params.absEvalCp } : {}),
     },
     true
   );

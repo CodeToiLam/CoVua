@@ -541,6 +541,61 @@ class TestShiroUpgradesV49(unittest.TestCase):
         self.assertTrue(snc.is_near_duplicate_reply("Trading queens keeps this way simpler, my brain appreciates it.", []))
         self.assertEqual(snc.LOCAL_PROMPT_RECENT_LINES_MAX, 8)
 
+    def test_interactive_cursor_v2_thinking_hover_pulse_guards(self):
+        import chess
+
+        roi = {"left": 100, "top": 100, "width": 640, "height": 640}
+        moved_pts: list[tuple[int, int]] = []
+
+        class FakePlayer:
+            _mouse_lock = None
+
+            @staticmethod
+            def get_cursor_pos():
+                return (140, 140)
+
+            @staticmethod
+            def square_to_screen_xy(sq, _roi, _flipped, jitter=0.0):
+                f = chess.square_file(sq)
+                r = chess.square_rank(sq)
+                return (140 + f * 80, 660 - r * 80)
+
+            @staticmethod
+            def smooth_move_to(tx, ty, _dur, **_kw):
+                moved_pts.append((tx, ty))
+                return True
+
+        ok_lg, rsn_lg = lub.perform_thinking_hover_pulse(
+            FakePlayer, roi, False, secs_left=120.0, lichess_gate_enabled=True, allow_non_nt_for_test=True
+        )
+        self.assertFalse(ok_lg)
+        self.assertEqual(rsn_lg, "blocked_lichess_gate")
+
+        ok_low, rsn_low = lub.perform_thinking_hover_pulse(
+            FakePlayer, roi, False, secs_left=18.0, allow_non_nt_for_test=True
+        )
+        self.assertFalse(ok_low)
+        self.assertEqual(rsn_low, "low_clock_skip")
+
+        ok_mv, tag_mv = lub.perform_thinking_hover_pulse(
+            FakePlayer,
+            roi,
+            False,
+            primary_move=chess.Move.from_uci("e2e4"),
+            alt_move=chess.Move.from_uci("d2d4"),
+            last_opp_square=chess.E5,
+            secs_left=120.0,
+            allow_non_nt_for_test=True,
+        )
+        self.assertTrue(ok_mv)
+        self.assertTrue(tag_mv in ("primary_from", "primary_to", "alt_from", "last_opp", "micro_drift"))
+        self.assertEqual(len(moved_pts), 1)
+        tx, ty = moved_pts[0]
+        self.assertGreaterEqual(tx, roi["left"] + 24)
+        self.assertLessEqual(tx, roi["left"] + roi["width"] - 24)
+        self.assertGreaterEqual(ty, roi["top"] + 24)
+        self.assertLessEqual(ty, roi["top"] + roi["height"] - 24)
+
 
 if __name__ == "__main__":
     unittest.main()

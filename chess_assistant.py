@@ -4483,6 +4483,10 @@ class LogDrawerWindow(QWidget):
         self.lbl_fp_cohort = QLabel("Cohort: đang tải...")
         self.lbl_fp_cohort.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9.5px; border: none; background: transparent;")
         fp_lay.addWidget(self.lbl_fp_cohort)
+        self.lbl_fp_rollup = QLabel("")
+        self.lbl_fp_rollup.setWordWrap(True)
+        self.lbl_fp_rollup.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9px; border: none; background: transparent;")
+        fp_lay.addWidget(self.lbl_fp_rollup)
 
         def _make_fp_side_box(title_txt: str):
             box = QFrame()
@@ -5034,7 +5038,7 @@ class LogDrawerWindow(QWidget):
         if hasattr(self, "lbl_shiro_mood") and str(mood_label or "").strip():
             _set_text_if_changed(self.lbl_shiro_mood, str(mood_label).strip())
 
-    def update_fair_play_card(self, snap: dict, cohort_info: dict | None = None):
+    def update_fair_play_card(self, snap: dict, cohort_info: dict | None = None, rollup_info: dict | None = None):
         if not isinstance(snap, dict) or not hasattr(self, "lbl_fp_match"):
             return
         _set_text_if_changed(self.lbl_fp_match, str(snap.get("matchId", "match")))
@@ -5046,6 +5050,19 @@ class LogDrawerWindow(QWidget):
                 f"flat {float(cohort_info.get('medianFlatTiming', 0.0)):.2f}"
             )
             _set_text_if_changed(self.lbl_fp_cohort, _c_txt)
+        if hasattr(self, "lbl_fp_rollup") and isinstance(rollup_info, dict):
+            _r_parts: list[str] = []
+            for _rk, _rlbl in (("bot", "Shiro"), ("player", "Đối thủ")):
+                _rv = rollup_info.get(_rk)
+                if isinstance(_rv, dict) and int(_rv.get("games", 0) or 0) > 0:
+                    _u_s = f" · u={float(_rv['meanUnusualness']):.2f}" if _rv.get("meanUnusualness") is not None else ""
+                    _r_parts.append(
+                        f"{_rlbl} ({_rv['games']}v): T1 {float(_rv.get('meanTop1Rate', 0.0))*100:.0f}% · "
+                        f"{float(_rv.get('meanAcplCp', 0.0)):.0f}cp · Swing {float(_rv.get('consistencyStd', 0.0)):.1f} · "
+                        f"★{_rv.get('standoutGames', 0)}/{_rv.get('eligibleStandoutGames', 0)}{_u_s} [{_rv.get('verdict', '')}]"
+                    )
+            if _r_parts:
+                _set_text_if_changed(self.lbl_fp_rollup, "\n".join(_r_parts))
         risk_palette = {
             "HIGH": ("#fca5a5", "#2a1219", "#ef4444"),
             "ELEVATED": ("#fdba74", "#2a1d12", "#f97316"),
@@ -5089,11 +5106,19 @@ class LogDrawerWindow(QWidget):
                     f"QProgressBar::chunk {{ background-color: {'#ef4444' if syn_hot else '#475569'}; border-radius: 3px; }}",
                 )
             fls = rep.get("flags") if isinstance(rep.get("flags"), list) else []
+            dec = rep.get("decisions") if isinstance(rep.get("decisions"), dict) else {}
+            cadj = rep.get("cohortAdjusted") if isinstance(rep.get("cohortAdjusted"), dict) else {}
+            _meta_bits: list[str] = []
+            if int(dec.get("count", 0) or 0) > 0:
+                _meta_bits.append(f"Dec {int(dec['count'])} · T1 {float(dec.get('top1Rate', 0.0))*100:.0f}%")
+            if cadj and cadj.get("verdict") not in (None, "", "INSUFFICIENT_DATA"):
+                _meta_bits.append(f"u={float(cadj.get('unusualness', 0.0)):.2f} {cadj['verdict']}")
             if fls:
                 fl_txt = " · ".join(str(x.get("label", "")) for x in fls[:2] if isinstance(x, dict) and x.get("label"))
             else:
                 fl_txt = str(rep.get("summary", ""))[:64]
-            _set_text_if_changed(lf, fl_txt or "Ổn định")
+            _full_lf = (" · ".join(_meta_bits) + " | " + fl_txt) if (_meta_bits and fl_txt) else (" · ".join(_meta_bits) or fl_txt or "Ổn định")
+            _set_text_if_changed(lf, _full_lf)
 
     def set_shiro_facet(self, badge_label: str, facet_name: str = "TRICKSTER"):
         if not hasattr(self, "lbl_shiro_facet"):
@@ -6121,7 +6146,11 @@ class GlassFrameWindow(QWidget):
                 if av_st.get("reaction"):
                     self.log_drawer.shiro_avatar.trigger_reaction(str(av_st["reaction"]))
         if "fair_play_snapshot" in data and hasattr(self.log_drawer, "update_fair_play_card"):
-            self.log_drawer.update_fair_play_card(data["fair_play_snapshot"], data.get("fair_play_cohort"))
+            self.log_drawer.update_fair_play_card(
+                data["fair_play_snapshot"],
+                data.get("fair_play_cohort"),
+                data.get("fair_play_rollup"),
+            )
         if "lichess_gate_state" in data and hasattr(self.log_drawer, "set_lichess_gate_state"):
             lg = data["lichess_gate_state"]
             if isinstance(lg, dict):
@@ -6446,11 +6475,11 @@ class AssistantController:
         threading.Thread(target=self._idle_mouse_loop, daemon=True).start()
 
     def _idle_mouse_loop(self):
-        """Calm natural rest during opponent's turn: purposeful single settle, NO constant wandering."""
+        """Interactive natural cursor presence during opponent's turn across focal & threat squares."""
         last_rest_key = None
-        last_action_ts = 0.0
+        next_drift_at = 0.0
         while self.running:
-            time.sleep(0.65)
+            time.sleep(0.45)
             if not self.running:
                 break
             try:
@@ -6474,30 +6503,40 @@ class AssistantController:
                     last_mv = self.board.peek() if self.board.move_stack else None
                 if not is_opp_turn:
                     last_rest_key = None
+                    next_drift_at = 0.0
                     continue
                 now_t = time.monotonic()
                 turn_key = (ply_cnt, last_mv.uci() if last_mv is not None else "")
-                # Move at most ONCE when opponent's turn begins, then stay calmly still (rare check-in after >= 6.5s)
-                if turn_key == last_rest_key and (now_t - last_action_ts) < 6.5:
+                if turn_key == last_rest_key and now_t < next_drift_at:
                     continue
                 roi = self.frame.get_board_screen_roi()
                 if not isinstance(roi, dict) or roi.get("width", 0) < 120 or roi.get("height", 0) < 120:
                     continue
                 if turn_key == last_rest_key:
-                    last_action_ts = now_t
-                    if random.random() > 0.30:
+                    next_drift_at = now_t + random.uniform(2.2, 4.0)
+                    if random.random() > 0.62:
                         continue
                 else:
                     last_rest_key = turn_key
-                    last_action_ts = now_t
-                    if random.random() > 0.65:
+                    next_drift_at = now_t + random.uniform(2.2, 4.0)
+                    if random.random() > 0.85:
                         continue
                 focus_sq = last_mv.to_square if last_mv is not None else None
+                alt_sq = None
+                try:
+                    _pmv = getattr(getattr(self, "bullet_planner", None), "predicted_opp_move", None)
+                    if _pmv is not None and hasattr(_pmv, "to_square"):
+                        alt_sq = int(_pmv.to_square)
+                    elif last_mv is not None and hasattr(last_mv, "from_square"):
+                        alt_sq = int(last_mv.from_square)
+                except Exception:
+                    alt_sq = last_mv.from_square if last_mv is not None else None
                 _phantom_bridge.perform_opponent_turn_idle_drift(
                     HumanAutoPlayer,
                     roi,
                     self.flipped,
                     focus_square=focus_sq,
+                    alt_square=alt_sq,
                     abort_check=lambda: (
                         not self.running
                         or not self.auto_play
@@ -7063,6 +7102,20 @@ class AssistantController:
         try:
             elo = int((load_config() or {}).get("personal_elo", 1800) or 1800)
             return base.get_cohort_entry(elo, float(getattr(self, "match_total_secs", 180.0) or 180.0))
+        except Exception:
+            return None
+
+    def _get_live_fair_play_rollup(self) -> dict | None:
+        base = getattr(self, "fair_play_baseline", None)
+        if base is None or not hasattr(base, "get_rolling_summary"):
+            return None
+        try:
+            elo = int((load_config() or {}).get("personal_elo", 1800) or 1800)
+            tot = float(getattr(self, "match_total_secs", 180.0) or 180.0)
+            return {
+                "player": base.get_rolling_summary("player", window=10, elo=elo, base_secs=tot),
+                "bot": base.get_rolling_summary("bot", window=10, elo=elo, base_secs=tot),
+            }
         except Exception:
             return None
 
@@ -8803,6 +8856,7 @@ class AssistantController:
                         candidates=_pv_cands_p,
                         cp_loss_pawns=_opp_drop_now,
                         ep_loss=_ep_loss_p,
+                        abs_eval_cp=abs(float(true_white_ev or 0.0)) * 100.0,
                     )
                     self.fair_play_monitor.record_move(_fp_sample_p)
             elif b_an.move_stack:
@@ -8898,6 +8952,9 @@ class AssistantController:
                 _av_mood = "teary"
             elif _ev_my_av <= -1.3:
                 _av_mood = "confused"
+            _fp_cohort_now = self._get_live_fair_play_cohort()
+            if self.fair_play_monitor is not None and hasattr(self.fair_play_monitor, "set_cohort_baseline"):
+                self.fair_play_monitor.set_cohort_baseline(_fp_cohort_now)
             self.signals.update_ui.emit({
                 "is_my_turn": my_turn, "best_move": bm,
                 "best_sym": m_sym, "best_color": m_col,
@@ -8907,7 +8964,8 @@ class AssistantController:
                 "threat_text": (f"⚠️ Dọa: {th_s}" if th_s else ""),
                 "avatar_state": {"thinking": not my_turn, "mood": _av_mood, "reaction": _av_rx},
                 "fair_play_snapshot": self.fair_play_monitor.snapshot() if self.fair_play_monitor is not None else None,
-                "fair_play_cohort": self._get_live_fair_play_cohort(),
+                "fair_play_cohort": _fp_cohort_now,
+                "fair_play_rollup": self._get_live_fair_play_rollup(),
                 "status_text": short_txt
             })
             if (not self.auto_play) and (not b_an.is_game_over()) and (not self.game_finished_reported):
@@ -9502,6 +9560,8 @@ class AssistantController:
                             urg = max(urg, 1.75)
                         sketch_at = t_start + min(0.65, rw * 0.25)
                         dbl_at = t_start + rw * random.uniform(0.32, 0.55)
+                        next_hover_pulse_at = t_start + random.uniform(0.85, 1.55)
+                        last_emote_ts = 0.0
                         while time.perf_counter() < te:
                             if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
                                 return
@@ -9524,6 +9584,7 @@ class AssistantController:
                                     self.log("EMOTE", f"Skipped {emote_id_em}: browser_not_focused")
                                 else:
                                     did_emote = True
+                                    last_emote_ts = now_t
                                     if emote_id_em == "blunder_double_take":
                                         did_dbl_hover = True
                                     _arr_pairs_em: list[tuple[str, str]] = []
@@ -9656,6 +9717,35 @@ class AssistantController:
                                         HumanAutoPlayer, m, self.frame.get_board_screen_roi(), self.flipped,
                                         lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported
                                     )
+                            # [INTERACTIVE CURSOR v2] Periodic candidate/threat hover during thinking window (no clicks/shapes)
+                            if (
+                                secs_left_em >= 25.0
+                                and rw >= 1.8
+                                and now_t >= next_hover_pulse_at
+                                and now_t < (te - 0.35)
+                                and (now_t - last_emote_ts) >= 0.90
+                                and (not is_left_mouse_down())
+                                and (not bool(getattr(self, "lichess_gate_enabled", False)))
+                                and _phantom_bridge is not None
+                                and hasattr(_phantom_bridge, "perform_thinking_hover_pulse")
+                                and self.browser_detector.is_chess_context_active()
+                            ):
+                                next_hover_pulse_at = now_t + random.uniform(1.6, 3.1)
+                                _roi_hp = self.frame.get_board_screen_roi()
+                                if isinstance(_roi_hp, dict) and _roi_hp.get("width", 0) >= 120 and _roi_hp.get("height", 0) >= 120:
+                                    with self._auto_moving_guard():
+                                        _phantom_bridge.perform_thinking_hover_pulse(
+                                            HumanAutoPlayer,
+                                            _roi_hp,
+                                            self.flipped,
+                                            primary_move=m,
+                                            alt_move=alt_hm,
+                                            last_opp_square=(_b_em.peek().to_square if _b_em.move_stack else None),
+                                            secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                            lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
+                                            abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported or is_left_mouse_down(),
+                                            on_safety_trip=self._trip_safety_lock,
+                                        )
                             time.sleep(0.020)
 
                         # Cleanly left-click a neutral square to clear Chess.com right-click arrows right before moving

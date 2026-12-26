@@ -737,6 +737,28 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
                     Nghi vấn <strong>{rep.suspicionScore}%</strong>
                   </div>
                 </div>
+                {(rep.decisions?.count > 0 || rep.cohortAdjusted) && (
+                  <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono-num text-[#94A3B8]">
+                    <span className="truncate">
+                      {rep.decisions?.count > 0
+                        ? `Dec ${rep.decisions.count} · T1 ${Math.round(rep.decisions.top1Rate * 100)}% · ${rep.decisions.acplCp.toFixed(0)}cp`
+                        : 'Dec 0'}
+                    </span>
+                    {rep.cohortAdjusted && (
+                      <span
+                        className={`px-1 rounded border whitespace-nowrap ${
+                          rep.cohortAdjusted.verdict === 'UNUSUAL'
+                            ? 'border-[#EF4444]/40 text-[#FCA5A5]'
+                            : rep.cohortAdjusted.verdict === 'WATCH'
+                              ? 'border-[#F59E0B]/40 text-[#FDE68A]'
+                              : 'border-[#10B981]/35 text-[#6EE7B7]'
+                        }`}
+                      >
+                        u={rep.cohortAdjusted.unusualness.toFixed(2)} {rep.cohortAdjusted.verdict}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-mono-num">
                     <span className="text-[#94A3B8]">Irwin (PV/CPL)</span>

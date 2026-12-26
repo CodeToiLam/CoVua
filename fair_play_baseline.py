@@ -106,7 +106,9 @@ class FairPlayBaselineStore:
                     continue
                 irw = rep.get("irwin") if isinstance(rep.get("irwin"), dict) else {}
                 kal = rep.get("kaladin") if isinstance(rep.get("kaladin"), dict) else {}
-                data[side].append({
+                dec = rep.get("decisions") if isinstance(rep.get("decisions"), dict) else {}
+                cadj = rep.get("cohortAdjusted") if isinstance(rep.get("cohortAdjusted"), dict) else {}
+                row = {
                     "matchId": match_id,
                     "ts": round(ts, 1),
                     "samples": eff_n,
@@ -115,7 +117,19 @@ class FairPlayBaselineStore:
                     "timeCv": float(kal.get("timeCv", 0.0) or 0.0),
                     "flatTimingScore": float(kal.get("flatTimingScore", 0.0) or 0.0),
                     "suspicionScore": int(rep.get("suspicionScore", 0) or 0),
-                })
+                }
+                dec_n = int(dec.get("count", 0) or 0)
+                if dec_n > 0:
+                    row["decisionCount"] = dec_n
+                    row["decisionTop1Rate"] = float(dec.get("top1Rate", 0.0) or 0.0)
+                    row["decisionTop2Rate"] = float(dec.get("top2Rate", 0.0) or 0.0)
+                    row["decisionTop3Rate"] = float(dec.get("top3Rate", 0.0) or 0.0)
+                    row["decisionAcplCp"] = float(dec.get("acplCp", 0.0) or 0.0)
+                    row["decisionAccuracy"] = float(dec.get("lichessAccuracy", 0.0) or 0.0)
+                if cadj.get("cohort"):
+                    row["cohortKey"] = str(cadj.get("cohort", ""))
+                    row["unusualness"] = float(cadj.get("unusualness", 0.0) or 0.0)
+                data[side].append(row)
                 data[side] = data[side][-MAX_BASELINE_GAMES:]
                 changed = True
             if changed:
@@ -206,6 +220,8 @@ class FairPlayBaselineStore:
         entry = cohorts[key]
         metrics = entry.get("metrics") or {}
         ac_m = metrics.get("acplCp") or {}
+        t3_m = metrics.get("top3ProxyRate") or {}
+        zl_m = metrics.get("zeroLossRate") or {}
         cv_m = metrics.get("timeCv") or {}
         fl_m = metrics.get("flatTimingScore") or {}
         mt_m = metrics.get("meanThinkSec") or {}
@@ -215,11 +231,118 @@ class FairPlayBaselineStore:
             "samples": int(entry.get("samples", 0) or 0),
             "medianAcplCp": float(ac_m.get("median", 60.0) or 60.0),
             "madAcplCp": float(ac_m.get("madStd", 20.0) or 20.0),
+            "p10AcplCp": float(ac_m.get("p10", 22.0) or 22.0),
+            "medianTop3ProxyRate": float(t3_m.get("median", 0.65) or 0.65),
+            "madTop3ProxyRate": float(t3_m.get("madStd", 0.13) or 0.13),
+            "medianZeroLossRate": float(zl_m.get("median", 0.43) or 0.43),
+            "madZeroLossRate": float(zl_m.get("madStd", 0.12) or 0.12),
             "medianTimeCv": float(cv_m.get("median", 0.95) or 0.95),
             "medianFlatTiming": float(fl_m.get("median", 0.26) or 0.26),
             "madFlatTiming": float(fl_m.get("madStd", 0.12) or 0.12),
             "medianMeanThinkSec": float(mt_m.get("median", 4.5) or 4.5),
             "metrics": metrics,
+        }
+
+    def get_rolling_summary(
+        self,
+        side: str,
+        window: int = 10,
+        elo: int | None = None,
+        base_secs: float | None = None,
+    ) -> dict[str, Any]:
+        """Multi-game rollup with swing/consistency and standout-game count (similar to account-level anti-cheat)."""
+        win = max(1, int(window))
+        with _LOCK:
+            data = self._load_unlocked()
+            rows = list(data.get(side, []))[-win:]
+        n = len(rows)
+        if n == 0:
+            return {
+                "side": side,
+                "games": 0,
+                "ready": False,
+                "verdict": "WARMING_UP",
+                "meanTop1Rate": 0.0,
+                "meanAcplCp": 0.0,
+                "meanAccuracy": 0.0,
+                "meanSuspicionScore": 0.0,
+                "meanTimeCv": 0.0,
+                "meanFlatTimingScore": 0.0,
+                "consistencyStd": 0.0,
+                "standoutGames": 0,
+                "eligibleStandoutGames": 0,
+                "meanUnusualness": None,
+                "cohortLabel": "",
+            }
+        cohort = (
+            self.get_cohort_entry(int(elo), float(base_secs))
+            if (elo is not None and base_secs is not None)
+            else None
+        )
+        standout_acpl_cut = float(cohort["p10AcplCp"]) if cohort is not None else 22.0
+        top1s: list[float] = []
+        acpls: list[float] = []
+        accs: list[float] = []
+        susps: list[float] = []
+        cvs: list[float] = []
+        flats: list[float] = []
+        unus: list[float] = []
+        eligible_standout = 0
+        standout = 0
+        for r in rows:
+            dec_n = int(r.get("decisionCount", 0) or 0)
+            samp_n = dec_n if dec_n > 0 else int(r.get("samples", 0) or 0)
+            t1_v = float(r["decisionTop1Rate"]) if (dec_n > 0 and "decisionTop1Rate" in r) else float(r.get("top1Rate", 0.0) or 0.0)
+            ac_v = float(r["decisionAcplCp"]) if (dec_n > 0 and "decisionAcplCp" in r) else float(r.get("acplCp", 0.0) or 0.0)
+            if dec_n > 0 and "decisionAccuracy" in r:
+                acc_v = float(r["decisionAccuracy"])
+            else:
+                # Smooth ACPL -> 0..100 proxy curve when historical rows lack decisionAccuracy
+                acc_v = max(0.0, min(100.0, 100.0 * (2.718281828 ** (-ac_v / 180.0))))
+            top1s.append(t1_v)
+            acpls.append(ac_v)
+            accs.append(acc_v)
+            susps.append(float(r.get("suspicionScore", 0) or 0))
+            cvs.append(float(r.get("timeCv", 0.0) or 0.0))
+            flats.append(float(r.get("flatTimingScore", 0.0) or 0.0))
+            if "unusualness" in r and r["unusualness"] is not None:
+                unus.append(float(r["unusualness"]))
+            elif cohort is not None:
+                ac_sd = max(8.0, float(cohort["madAcplCp"]))
+                fl_sd = max(0.08, float(cohort["madFlatTiming"]))
+                z_ac = (float(cohort["medianAcplCp"]) - ac_v) / ac_sd
+                z_fl = (float(r.get("flatTimingScore", 0.0) or 0.0) - float(cohort["medianFlatTiming"])) / fl_sd
+                unus.append(round(max(0.0, min(8.0, z_ac * 0.60 + max(0.0, z_fl) * 0.40)), 2))
+            if samp_n >= 8:
+                eligible_standout += 1
+                if ac_v <= standout_acpl_cut or float(r.get("suspicionScore", 0) or 0) >= 72:
+                    standout += 1
+        m_acc = _mean(accs)
+        consistency_std = _std(accs, m_acc)
+        mean_u = round(_mean(unus), 2) if unus else None
+        if n < MIN_BASELINE_GAMES:
+            verdict = "WARMING_UP"
+        elif mean_u is not None:
+            verdict = "UNUSUAL" if mean_u >= 2.2 else ("WATCH" if mean_u >= 1.5 else "NORMAL")
+        else:
+            m_susp = _mean(susps)
+            verdict = "UNUSUAL" if m_susp >= 68 else ("WATCH" if m_susp >= 50 else "NORMAL")
+        return {
+            "side": side,
+            "games": n,
+            "ready": n >= MIN_BASELINE_GAMES,
+            "verdict": verdict,
+            "meanTop1Rate": round(_mean(top1s), 3),
+            "meanAcplCp": round(_mean(acpls), 1),
+            "meanAccuracy": round(m_acc, 1),
+            "meanSuspicionScore": round(_mean(susps), 1),
+            "meanTimeCv": round(_mean(cvs), 3),
+            "meanFlatTimingScore": round(_mean(flats), 3),
+            "consistencyStd": round(consistency_std, 1),
+            "standoutGames": standout,
+            "eligibleStandoutGames": eligible_standout,
+            "meanUnusualness": mean_u,
+            "cohortLabel": str(cohort["label"]) if cohort is not None else "",
         }
 
     def compare_with_cohort(self, elo: int, base_secs: float, side_report: dict[str, Any]) -> dict[str, Any]:

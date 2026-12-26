@@ -1341,11 +1341,11 @@ def perform_opponent_turn_idle_drift(
         elif alt_square is not None and roll < 0.72:
             tx, ty = auto_player_cls.square_to_screen_xy(alt_square, roi, flipped, jitter=0.22)
         elif is_point_in_board_bbox(cx, cy, roi):
-            tx = cx + random.randint(-34, 34)
-            ty = cy + random.randint(-28, 28)
+            tx = cx + random.randint(-44, 44)
+            ty = cy + random.randint(-36, 36)
         else:
-            tx = int(roi["left"] + roi["width"] * random.uniform(0.32, 0.68))
-            ty = int(roi["top"] + roi["height"] * random.uniform(0.32, 0.68))
+            tx = int(roi["left"] + roi["width"] * random.uniform(0.30, 0.70))
+            ty = int(roi["top"] + roi["height"] * random.uniform(0.30, 0.70))
         # Clamp inside safe board interior margin
         pad = 24
         tx = max(int(roi["left"]) + pad, min(int(roi["left"] + roi["width"]) - pad, int(tx)))
@@ -1360,6 +1360,92 @@ def perform_opponent_turn_idle_drift(
                 allow_overshoot=False,
             )
         )
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+def perform_thinking_hover_pulse(
+    auto_player_cls,
+    roi: dict,
+    flipped: bool,
+    *,
+    primary_move=None,
+    alt_move=None,
+    last_opp_square: int | None = None,
+    secs_left: float = 180.0,
+    lichess_gate_enabled: bool = False,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+) -> tuple[bool, str]:
+    """
+    Subtle active thinking-turn cursor hover between candidate pieces, target square,
+    and opponent's last move (no clicking, no shapes). Respects all 4 safety locks and
+    stays completely bypassed below 25s so time-scramble execution stays crisp.
+    """
+    if lichess_gate_enabled:
+        return False, "blocked_lichess_gate"
+    if float(secs_left or 0.0) < 25.0:
+        return False, "low_clock_skip"
+    if not allow_non_nt_for_test and os.name != "nt":
+        return False, "unsupported_os"
+    if not isinstance(roi, dict) or roi.get("width", 0) < 120 or roi.get("height", 0) < 120:
+        return False, "missing_roi"
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+    acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+    if lock is not None and not acquired:
+        return False, "mouse_lock_busy"
+    try:
+        if abort_check and abort_check():
+            return False, "aborted"
+        cx, cy = auto_player_cls.get_cursor_pos()
+        if FAILSAFE and is_failsafe_corner(cx, cy):
+            if callable(on_safety_trip):
+                on_safety_trip("panic_failsafe_corner_0_0")
+            return False, "failsafe_trip"
+        targets: list[tuple[str, int]] = []
+        if primary_move is not None and hasattr(primary_move, "from_square"):
+            targets.append(("primary_from", int(primary_move.from_square)))
+            targets.append(("primary_to", int(primary_move.to_square)))
+        if alt_move is not None and hasattr(alt_move, "from_square"):
+            targets.append(("alt_from", int(alt_move.from_square)))
+        if last_opp_square is not None:
+            targets.append(("last_opp", int(last_opp_square)))
+        tag = "micro_drift"
+        if targets and random.random() < 0.78:
+            # Prefer moving away from where the cursor already rests
+            scored = []
+            for lbl, sq in targets:
+                sx, sy = auto_player_cls.square_to_screen_xy(sq, roi, flipped, jitter=0.22)
+                d = math.hypot(sx - cx, sy - cy)
+                if d >= 18.0:
+                    scored.append((lbl, sx, sy))
+            if scored:
+                tag, tx, ty = random.choice(scored)
+            else:
+                tx = cx + random.randint(-38, 38)
+                ty = cy + random.randint(-32, 32)
+        elif is_point_in_board_bbox(cx, cy, roi):
+            tx = cx + random.randint(-38, 38)
+            ty = cy + random.randint(-32, 32)
+        else:
+            tx = int(roi["left"] + roi["width"] * random.uniform(0.30, 0.70))
+            ty = int(roi["top"] + roi["height"] * random.uniform(0.30, 0.70))
+        pad = 24
+        tx = max(int(roi["left"]) + pad, min(int(roi["left"] + roi["width"]) - pad, int(tx)))
+        ty = max(int(roi["top"]) + pad, min(int(roi["top"] + roi["height"]) - pad, int(ty)))
+        if math.hypot(tx - cx, ty - cy) < 6.0:
+            return False, "too_close"
+        ok = bool(
+            auto_player_cls.smooth_move_to(
+                tx, ty, random.uniform(0.20, 0.38),
+                abort_check=abort_check,
+                carry_inertia=True,
+                allow_overshoot=False,
+            )
+        )
+        return ok, tag
     finally:
         if acquired and lock is not None:
             lock.release()

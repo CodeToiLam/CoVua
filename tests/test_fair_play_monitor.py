@@ -529,11 +529,137 @@ class TestFairPlayMonitor(unittest.TestCase):
             self.assertIsNotNone(c)
             self.assertEqual(c["label"], "Blitz 1800-2099")
             st.record_match_report(mon.snapshot())
-            after = json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as fh_after:
+                after = json.load(fh_after)
             self.assertIn("cohorts", after)
             cmp_res = st.compare_with_cohort(1950, 300.0, rep)
             self.assertTrue(cmp_res["ready"])
             self.assertIn("blitz:1800-2099", cmp_res["cohort"])
+
+    def test_decisions_filter_cohort_adjusted_and_rolling_summary(self):
+        import json
+        import tempfile
+        import fair_play_baseline as fpb
+
+        cohort = {
+            "cohort": "rapid:1800-2099",
+            "label": "Rapid 1800-2099",
+            "medianAcplCp": 58.0,
+            "madAcplCp": 30.0,
+            "p10AcplCp": 21.0,
+            "medianTop3ProxyRate": 0.66,
+            "madTop3ProxyRate": 0.14,
+            "medianZeroLossRate": 0.44,
+            "madZeroLossRate": 0.13,
+            "medianFlatTiming": 0.26,
+            "madFlatTiming": 0.08,
+            "medianTimeCv": 1.04,
+        }
+        mon = fpm.FairPlayMonitor("dec-cohort-test")
+        mon.set_cohort_baseline(cohort)
+        # 4 non-decision moves (book, recapture, mate-in-1, garbage time) MUST be excluded from decisions
+        for s in (
+            _make_sample(ply=1, move_number=1, is_book=True, pv_rank=1, cp_loss=0, ep_loss=0.0),
+            _make_sample(ply=3, move_number=2, is_recapture=True, pv_rank=1, cp_loss=0, ep_loss=0.0),
+            _make_sample(ply=5, move_number=3, is_mate_in_1=True, pv_rank=1, cp_loss=0, ep_loss=0.0),
+            _make_sample(ply=7, move_number=4, abs_eval_cp=720.0, pv_rank=1, cp_loss=0, ep_loss=0.0),
+        ):
+            mon.record_move(s)
+        # 8 real decision moves matching ordinary 1800-2099 Rapid play
+        dec_seq = [
+            (1400, 42, 0.04, 2),
+            (6200, 12, 0.01, 1),
+            (2500, 68, 0.07, 4),
+            (9400, 28, 0.03, 2),
+            (1800, 55, 0.06, 3),
+            (11500, 15, 0.015, 1),
+            (3200, 80, 0.08, 4),
+            (5100, 32, 0.035, 2),
+        ]
+        for i, (t_ms, cpl, epl, rnk) in enumerate(dec_seq):
+            mon.record_move(
+                _make_sample(
+                    ply=9 + i * 2,
+                    move_number=5 + i,
+                    think_time_ms=t_ms,
+                    cp_loss=cpl,
+                    ep_loss=epl,
+                    pv_rank=rnk,
+                    abs_eval_cp=80.0,
+                )
+            )
+        rep = mon.snapshot()["player"]
+        self.assertEqual(rep["decisions"]["count"], 8)
+        self.assertAlmostEqual(rep["decisions"]["top1Rate"], 0.25, places=3)
+        self.assertIsNotNone(rep["cohortAdjusted"])
+        self.assertEqual(rep["cohortAdjusted"]["verdict"], "NORMAL")
+        self.assertLess(rep["cohortAdjusted"]["unusualness"], 1.5)
+
+        # Flat engine-like play vs weaker 1200-1499 cohort MUST flag UNUSUAL
+        mon_bot = fpm.FairPlayMonitor("cohort-bot-test")
+        mon_bot.set_cohort_baseline({
+            "cohort": "rapid:1200-1499",
+            "label": "Rapid 1200-1499",
+            "medianAcplCp": 82.0,
+            "madAcplCp": 36.0,
+            "p10AcplCp": 34.0,
+            "medianTop3ProxyRate": 0.59,
+            "madTop3ProxyRate": 0.14,
+            "medianZeroLossRate": 0.40,
+            "madZeroLossRate": 0.12,
+            "medianFlatTiming": 0.28,
+            "madFlatTiming": 0.08,
+        })
+        for i in range(10):
+            mon_bot.record_move(
+                _make_sample(
+                    ply=1 + i * 2,
+                    move_number=1 + i,
+                    think_time_ms=4200 + (i % 2) * 80,
+                    cp_loss=0,
+                    ep_loss=0.0,
+                    pv_rank=1,
+                    abs_eval_cp=50.0,
+                )
+            )
+        rep_bot = mon_bot.snapshot()["player"]
+        self.assertEqual(rep_bot["cohortAdjusted"]["verdict"], "UNUSUAL")
+        self.assertGreaterEqual(rep_bot["cohortAdjusted"]["unusualness"], 2.2)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = f"{td}/base.json"
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "player": [],
+                    "bot": [],
+                    "cohorts": {"buckets": {"rapid:1800-2099": {"samples": 1000, "metrics": {
+                        "acplCp": {"median": 58.0, "madStd": 30.0, "p10": 21.0},
+                        "top3ProxyRate": {"median": 0.66, "madStd": 0.14},
+                        "zeroLossRate": {"median": 0.44, "madStd": 0.13},
+                        "timeCv": {"median": 1.04, "madStd": 0.28},
+                        "flatTimingScore": {"median": 0.26, "madStd": 0.08},
+                        "meanThinkSec": {"median": 11.0, "madStd": 5.0},
+                    }}}},
+                }, fh)
+            st = fpb.FairPlayBaselineStore(p)
+            st.record_match_report(mon.snapshot())
+            snap2 = mon.snapshot()
+            snap2["matchId"] = "dec-cohort-test-2"
+            snap2["player"]["decisions"]["acplCp"] = 14.0
+            snap2["player"]["decisions"]["lichessAccuracy"] = 96.5
+            st.record_match_report(snap2)
+            snap3 = mon.snapshot()
+            snap3["matchId"] = "dec-cohort-test-3"
+            snap3["player"]["decisions"]["acplCp"] = 78.0
+            snap3["player"]["decisions"]["lichessAccuracy"] = 76.0
+            st.record_match_report(snap3)
+            roll = st.get_rolling_summary("player", window=10, elo=1950, base_secs=600.0)
+            self.assertTrue(roll["ready"])
+            self.assertEqual(roll["games"], 3)
+            self.assertEqual(roll["eligibleStandoutGames"], 3)
+            self.assertGreaterEqual(roll["standoutGames"], 1)
+            self.assertGreater(roll["consistencyStd"], 4.0)
+            self.assertEqual(roll["cohortLabel"], "Rapid 1800-2099")
 
 
 if __name__ == "__main__":

@@ -891,7 +891,23 @@ for s in json.loads(${JSON.stringify(JSON.stringify(fpSamplesAll))}):
     mon.record_move(s)
 full = mon.snapshot()
 popped = mon.pop_moves(2)
-print(json.dumps({"full": full, "popped": popped}))
+mon_c = fpm.FairPlayMonitor("parity-fp-cohort")
+mon_c.set_cohort_baseline({
+    "cohort": "rapid:1800-2099",
+    "label": "Rapid 1800-2099",
+    "medianAcplCp": 58,
+    "madAcplCp": 30,
+    "medianTop3ProxyRate": 0.66,
+    "madTop3ProxyRate": 0.14,
+    "medianZeroLossRate": 0.44,
+    "madZeroLossRate": 0.13,
+    "medianFlatTiming": 0.26,
+    "madFlatTiming": 0.08,
+})
+for s in json.loads(${JSON.stringify(JSON.stringify(fpSamplesAll))}):
+    mon_c.record_move(s)
+with_cohort = mon_c.snapshot()
+print(json.dumps({"full": full, "popped": popped, "withCohort": with_cohort}))
 `], { encoding: 'utf8' });
 const _fpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-fp-'));
 let tsFpOut = '';
@@ -903,7 +919,23 @@ try {
     for (const s of ${JSON.stringify(fpSamplesAll)}) mon.recordMove(s);
     const full = mon.snapshot();
     const popped = mon.popMoves(2);
-    console.log(JSON.stringify({ full, popped }));
+    const cohortCfg = {
+      cohort: 'rapid:1800-2099',
+      label: 'Rapid 1800-2099',
+      medianAcplCp: 58,
+      madAcplCp: 30,
+      medianTop3ProxyRate: 0.66,
+      madTop3ProxyRate: 0.14,
+      medianZeroLossRate: 0.44,
+      madZeroLossRate: 0.13,
+      medianFlatTiming: 0.26,
+      madFlatTiming: 0.08,
+    };
+    const monC = new FairPlayMonitor('parity-fp-cohort');
+    monC.setCohortBaseline(cohortCfg);
+    for (const s of ${JSON.stringify(fpSamplesAll)}) monC.recordMove(s);
+    const withCohort = monC.snapshot();
+    console.log(JSON.stringify({ full, popped, withCohort }));
   `;
   const fpPath = path.join(_fpTmpDir, '_fp.mjs');
   fs.writeFileSync(fpPath, fpScript, 'utf8');
@@ -917,12 +949,26 @@ try {
 const pyFp = JSON.parse(pyFpOut);
 const tsFp = JSON.parse(tsFpOut);
 let maxFpErr = 0;
-for (const stage of ['full', 'popped']) {
+for (const stage of ['full', 'popped', 'withCohort']) {
   for (const side of ['player', 'bot']) {
     const a = pyFp[stage][side];
     const b = tsFp[stage][side];
     if (a.riskLevel !== b.riskLevel || a.totalMoves !== b.totalMoves || a.effectiveSamples !== b.effectiveSamples) {
       throw new Error(`[PARITY] FairPlayMonitor ${stage}.${side} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+    }
+    if (stage === 'withCohort') {
+      if (!a.cohortAdjusted || !b.cohortAdjusted || a.cohortAdjusted.verdict !== b.cohortAdjusted.verdict) {
+        throw new Error(`[PARITY] FairPlayMonitor cohortAdjusted mismatch: PY=${JSON.stringify(a.cohortAdjusted)} TS=${JSON.stringify(b.cohortAdjusted)}`);
+      }
+      maxFpErr = Math.max(
+        maxFpErr,
+        Math.abs(a.cohortAdjusted.zAcpl - b.cohortAdjusted.zAcpl),
+        Math.abs(a.cohortAdjusted.zTop3 - b.cohortAdjusted.zTop3),
+        Math.abs(a.cohortAdjusted.zZeroLoss - b.cohortAdjusted.zZeroLoss),
+        Math.abs(a.cohortAdjusted.zFlatTiming - b.cohortAdjusted.zFlatTiming),
+        Math.abs(a.cohortAdjusted.unusualness - b.cohortAdjusted.unusualness),
+        Math.abs(a.cohortAdjusted.suspicionScore - b.cohortAdjusted.suspicionScore),
+      );
     }
     maxFpErr = Math.max(
       maxFpErr,
@@ -944,7 +990,33 @@ for (const stage of ['full', 'popped']) {
     if (aCodes !== bCodes) {
       throw new Error(`[PARITY] FairPlayMonitor ${stage}.${side} flags mismatch: PY=[${aCodes}] TS=[${bCodes}]`);
     }
+    if (!a.decisions || !b.decisions || a.decisions.count !== b.decisions.count) {
+      throw new Error(`[PARITY] FairPlayMonitor ${stage}.${side} decisions mismatch: PY=${JSON.stringify(a.decisions)} TS=${JSON.stringify(b.decisions)}`);
+    }
+    maxFpErr = Math.max(
+      maxFpErr,
+      Math.abs(a.decisions.top1Rate - b.decisions.top1Rate),
+      Math.abs(a.decisions.top2Rate - b.decisions.top2Rate),
+      Math.abs(a.decisions.top3Rate - b.decisions.top3Rate),
+      Math.abs(a.decisions.acplCp - b.decisions.acplCp),
+      Math.abs(a.decisions.lichessAccuracy - b.decisions.lichessAccuracy),
+    );
   }
+}
+for (const [label, reTs, rePy] of [
+  ['DECISION_MIN_LEGAL_MOVES', /export const DECISION_MIN_LEGAL_MOVES = (\d+)/, /^DECISION_MIN_LEGAL_MOVES = (\d+)/m],
+  ['DECISION_MAX_ABS_EVAL_CP', /export const DECISION_MAX_ABS_EVAL_CP = (\d+)/, /^DECISION_MAX_ABS_EVAL_CP = (\d+)/m],
+  ['LICHESS_ACC_A', /export const LICHESS_ACC_A = ([\d.]+)/, /^LICHESS_ACC_A = ([\d.]+)/m],
+  ['LICHESS_ACC_K', /export const LICHESS_ACC_K = ([\d.]+)/, /^LICHESS_ACC_K = ([\d.]+)/m],
+  ['LICHESS_ACC_B', /export const LICHESS_ACC_B = ([\d.]+)/, /^LICHESS_ACC_B = ([\d.]+)/m],
+  ['UNUSUALNESS_NORMAL_MAX', /export const UNUSUALNESS_NORMAL_MAX = ([\d.]+)/, /^UNUSUALNESS_NORMAL_MAX = ([\d.]+)/m],
+  ['UNUSUALNESS_UNUSUAL_MIN', /export const UNUSUALNESS_UNUSUAL_MIN = ([\d.]+)/, /^UNUSUALNESS_UNUSUAL_MIN = ([\d.]+)/m],
+  ['UNUSUALNESS_W_ACPL', /export const UNUSUALNESS_W_ACPL = ([\d.]+)/, /^UNUSUALNESS_W_ACPL = ([\d.]+)/m],
+  ['UNUSUALNESS_W_TOP3', /export const UNUSUALNESS_W_TOP3 = ([\d.]+)/, /^UNUSUALNESS_W_TOP3 = ([\d.]+)/m],
+  ['UNUSUALNESS_W_ZERO_LOSS', /export const UNUSUALNESS_W_ZERO_LOSS = ([\d.]+)/, /^UNUSUALNESS_W_ZERO_LOSS = ([\d.]+)/m],
+  ['UNUSUALNESS_W_FLAT', /export const UNUSUALNESS_W_FLAT = ([\d.]+)/, /^UNUSUALNESS_W_FLAT = ([\d.]+)/m],
+]) {
+  assertMatch(label, reTs, tsFairPlay, rePy, pyFairPlay, Number, Number);
 }
 if (maxFpErr > 0) {
   throw new Error(`[PARITY] FairPlayMonitor numerical mismatch maxErr=${maxFpErr.toExponential(2)}`);

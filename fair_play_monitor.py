@@ -55,6 +55,18 @@ RISK_HIGH_THRESHOLD = 72
 RISK_ELEVATED_THRESHOLD = 54
 RISK_MODERATE_THRESHOLD = 36
 
+DECISION_MIN_LEGAL_MOVES = 4
+DECISION_MAX_ABS_EVAL_CP = 600
+LICHESS_ACC_A = 103.1668
+LICHESS_ACC_K = 0.04354
+LICHESS_ACC_B = 3.1669
+UNUSUALNESS_NORMAL_MAX = 1.5
+UNUSUALNESS_UNUSUAL_MIN = 2.2
+UNUSUALNESS_W_ACPL = 0.45
+UNUSUALNESS_W_TOP3 = 0.25
+UNUSUALNESS_W_ZERO_LOSS = 0.15
+UNUSUALNESS_W_FLAT = 0.35
+
 
 def _clamp(v: float, lo: float, hi: float) -> float:
     try:
@@ -157,9 +169,23 @@ class FairPlayMoveSample:
     is_mate_in_1: bool = False
     top1_uniqueness: float | None = None
     has_timing_snapshot: bool = False
+    abs_eval_cp: float | None = None
 
 
 MoveFeatureSnapshot = FairPlayMoveSample
+
+
+def is_decision_sample(sample: FairPlayMoveSample) -> bool:
+    """True when the move represents a real decision (non-book, non-recapture, non-forced, non-garbage)."""
+    legal_cnt = int(sample.legal_move_count or 0)
+    is_forced = bool(sample.is_forced) if sample.is_forced is not None else (legal_cnt <= 1)
+    if sample.is_book or is_forced or sample.is_recapture or sample.is_mate_in_1:
+        return False
+    if legal_cnt < DECISION_MIN_LEGAL_MOVES:
+        return False
+    if sample.abs_eval_cp is not None and math.isfinite(sample.abs_eval_cp) and abs(float(sample.abs_eval_cp)) >= DECISION_MAX_ABS_EVAL_CP:
+        return False
+    return True
 
 
 def _compute_position_complexity(sample: FairPlayMoveSample) -> float:
@@ -342,7 +368,125 @@ class _SideAccumulator:
     timing_samples: list[FairPlayMoveSample] = field(default_factory=list)
 
 
-def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
+def _compute_decision_metrics(eff: Sequence[FairPlayMoveSample]) -> dict[str, Any]:
+    dec = [s for s in eff if is_decision_sample(s)]
+    n = len(dec)
+    if n == 0:
+        return {
+            "count": 0,
+            "top1Rate": 0.0,
+            "top2Rate": 0.0,
+            "top3Rate": 0.0,
+            "acplCp": 0.0,
+            "lichessAccuracy": 0.0,
+        }
+    t1 = 0
+    t2 = 0
+    t3 = 0
+    cpls: list[float] = []
+    accs: list[float] = []
+    for s in dec:
+        cpl = _clamp(s.cp_loss, 0.0, float(MAX_CPL_CLAMP))
+        cpls.append(cpl)
+        if (s.pv_rank == 1) if s.pv_rank is not None else (cpl <= 3.0):
+            t1 += 1
+        if (s.pv_rank <= 2) if s.pv_rank is not None else (cpl <= 18.0):
+            t2 += 1
+        if (s.pv_rank <= 3) if s.pv_rank is not None else (cpl <= 35.0):
+            t3 += 1
+        wl_pct = _clamp(s.ep_loss * 100.0, 0.0, 100.0)
+        accs.append(_clamp(LICHESS_ACC_A * math.exp(-LICHESS_ACC_K * wl_pct) - LICHESS_ACC_B, 0.0, 100.0))
+    return {
+        "count": n,
+        "top1Rate": _round_to(t1 / float(n), 3),
+        "top2Rate": _round_to(t2 / float(n), 3),
+        "top3Rate": _round_to(t3 / float(n), 3),
+        "acplCp": _round_to(_mean(cpls), 1),
+        "lichessAccuracy": _round_to(_mean(accs), 1),
+    }
+
+
+def _compute_cohort_adjusted(
+    *,
+    cohort_baseline: dict[str, Any] | None,
+    eff_count: int,
+    confidence: float,
+    acpl_cp: float,
+    top3_rate: float,
+    zero_loss_rate: float,
+    flat_timing_score: float,
+    decisions: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not isinstance(cohort_baseline, dict):
+        return None
+    c_key = str(cohort_baseline.get("cohort", "") or "")
+    c_label = str(cohort_baseline.get("label", c_key) or c_key)
+    if not c_key and not c_label:
+        return None
+    if eff_count == 0:
+        return {
+            "cohort": c_key,
+            "label": c_label,
+            "usedDecisions": False,
+            "zAcpl": 0.0,
+            "zTop3": 0.0,
+            "zZeroLoss": 0.0,
+            "zFlatTiming": 0.0,
+            "unusualness": 0.0,
+            "suspicionScore": 0,
+            "verdict": "INSUFFICIENT_DATA",
+        }
+    use_dec = int(decisions.get("count", 0) or 0) >= MIN_SAMPLES_FOR_VERDICT
+    eval_acpl = float(decisions["acplCp"]) if use_dec else float(acpl_cp)
+    eval_top3 = float(decisions["top3Rate"]) if use_dec else float(top3_rate)
+    c_acpl_med = float(cohort_baseline.get("medianAcplCp", 55.0) or 55.0)
+    c_acpl_sd = max(8.0, float(cohort_baseline.get("madAcplCp", 25.0) or 25.0))
+    c_t3_med = float(cohort_baseline.get("medianTop3ProxyRate", 0.65) or 0.65)
+    c_t3_sd = max(0.06, float(cohort_baseline.get("madTop3ProxyRate", 0.13) or 0.13))
+    c_zl_med = float(cohort_baseline.get("medianZeroLossRate", 0.43) or 0.43)
+    c_zl_sd = max(0.06, float(cohort_baseline.get("madZeroLossRate", 0.12) or 0.12))
+    c_fl_med = float(cohort_baseline.get("medianFlatTiming", 0.26) or 0.26)
+    c_fl_sd = max(0.08, float(cohort_baseline.get("madFlatTiming", 0.10) or 0.10))
+    z_acpl = (c_acpl_med - eval_acpl) / c_acpl_sd
+    z_top3 = (eval_top3 - c_t3_med) / c_t3_sd
+    z_zero = (float(zero_loss_rate) - c_zl_med) / c_zl_sd
+    z_flat = (float(flat_timing_score) - c_fl_med) / c_fl_sd
+    raw_u = max(
+        0.0,
+        z_acpl * UNUSUALNESS_W_ACPL
+        + z_top3 * UNUSUALNESS_W_TOP3
+        + z_zero * UNUSUALNESS_W_ZERO_LOSS
+        + max(0.0, z_flat) * UNUSUALNESS_W_FLAT,
+    )
+    unusualness = _round_to(_clamp(raw_u, 0.0, 8.0), 2)
+    c_susp = _js_round(_clamp(_sigmoid((unusualness - 1.85) * 1.45) * 100.0 * (0.35 + 0.65 * confidence), 0.0, 100.0))
+    if eff_count < MIN_SAMPLES_FOR_VERDICT:
+        verdict = "INSUFFICIENT_DATA"
+    elif unusualness >= UNUSUALNESS_UNUSUAL_MIN:
+        verdict = "UNUSUAL"
+    elif unusualness >= UNUSUALNESS_NORMAL_MAX:
+        verdict = "WATCH"
+    else:
+        verdict = "NORMAL"
+    return {
+        "cohort": c_key,
+        "label": c_label,
+        "usedDecisions": bool(use_dec),
+        "zAcpl": _round_to(z_acpl, 2),
+        "zTop3": _round_to(z_top3, 2),
+        "zZeroLoss": _round_to(z_zero, 2),
+        "zFlatTiming": _round_to(z_flat, 2),
+        "unusualness": unusualness,
+        "suspicionScore": c_susp,
+        "verdict": verdict,
+    }
+
+
+def _evaluate_side(
+    side: str,
+    acc: _SideAccumulator,
+    cohort_baseline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     total_moves = len(acc.all)
     eff = acc.effective
     eff_count = len(eff)
@@ -392,6 +536,17 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
             "synergyHits": 0,
             "synergyTriggered": False,
             "hasSnapshotData": False,
+            "decisions": _compute_decision_metrics(()),
+            "cohortAdjusted": _compute_cohort_adjusted(
+                cohort_baseline=cohort_baseline,
+                eff_count=0,
+                confidence=0.0,
+                acpl_cp=0.0,
+                top3_rate=0.0,
+                zero_loss_rate=0.0,
+                flat_timing_score=0.0,
+                decisions={"count": 0},
+            ),
             "flags": [],
             "summary": "Chưa đủ nước đi ngoài khai cuộc để đánh giá Fair-Play.",
         }
@@ -659,6 +814,18 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
     else:
         summary = f"Chơi tự nhiên ({human_likeness_score}% giống người) — biến thiên CPL và nhịp thời gian hợp lý."
 
+    decisions = _compute_decision_metrics(eff)
+    cohort_adjusted = _compute_cohort_adjusted(
+        cohort_baseline=cohort_baseline,
+        eff_count=eff_count,
+        confidence=confidence,
+        acpl_cp=acpl_cp,
+        top3_rate=top3_rate,
+        zero_loss_rate=zero_loss_rate,
+        flat_timing_score=flat_timing_score,
+        decisions=decisions,
+    )
+
     return {
         "side": side,
         "totalMoves": total_moves,
@@ -698,6 +865,8 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         "synergyHits": synergy_hits,
         "synergyTriggered": synergy_triggered,
         "hasSnapshotData": has_snapshot_data,
+        "decisions": decisions,
+        "cohortAdjusted": cohort_adjusted,
         "flags": flags,
         "summary": summary,
     }
@@ -712,7 +881,16 @@ class FairPlayMonitor:
             "player": _SideAccumulator(),
             "bot": _SideAccumulator(),
         }
+        self._cohort_baseline: dict[str, Any] | None = None
         self._cached_snapshot: dict[str, Any] | None = None
+
+    def set_cohort_baseline(self, cohort_baseline: dict[str, Any] | None) -> None:
+        """Attach optional Elo x TimeControl cohort baseline for Elo-relative unusualness scoring."""
+        prev_key = (self._cohort_baseline or {}).get("cohort") if isinstance(self._cohort_baseline, dict) else None
+        next_key = (cohort_baseline or {}).get("cohort") if isinstance(cohort_baseline, dict) else None
+        self._cohort_baseline = dict(cohort_baseline) if isinstance(cohort_baseline, dict) else None
+        if prev_key != next_key:
+            self._cached_snapshot = None
 
     def get_match_id(self) -> str:
         return self._match_id
@@ -752,6 +930,7 @@ class FairPlayMonitor:
                 is_mate_in_1=bool(sample.get("is_mate_in_1", sample.get("isMateIn1", False))),
                 top1_uniqueness=sample.get("top1_uniqueness", sample.get("top1Uniqueness")),
                 has_timing_snapshot=bool(sample.get("has_timing_snapshot", sample.get("hasTimingSnapshot", False))),
+                abs_eval_cp=sample.get("abs_eval_cp", sample.get("absEvalCp")),
             )
         else:
             s = sample
@@ -791,8 +970,8 @@ class FairPlayMonitor:
         snap = {
             "matchId": self._match_id,
             "updatedAtMs": int(time.time() * 1000),
-            "player": _evaluate_side("player", self._sides["player"]),
-            "bot": _evaluate_side("bot", self._sides["bot"]),
+            "player": _evaluate_side("player", self._sides["player"], self._cohort_baseline),
+            "bot": _evaluate_side("bot", self._sides["bot"], self._cohort_baseline),
         }
         self._cached_snapshot = snap
         return snap
@@ -817,6 +996,7 @@ def build_fair_play_sample_from_analysis(
     cp_loss_pawns: float,
     ep_loss: float,
     is_mate_in_1: bool = False,
+    abs_eval_cp: float | None = None,
 ) -> FairPlayMoveSample:
     pv_rank: int | None = None
     for idx, c in enumerate(candidates):
@@ -852,6 +1032,7 @@ def build_fair_play_sample_from_analysis(
             is_recapture=bool(is_recapture),
             in_check=bool(in_check),
             is_mate_in_1=bool(is_mate_in_1),
+            abs_eval_cp=abs_eval_cp,
         ),
         explicit_has_timing=True,
     )
