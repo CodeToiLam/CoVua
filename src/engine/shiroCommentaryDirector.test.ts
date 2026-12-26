@@ -9,6 +9,7 @@ import {
   computeSilenceCooldownPly,
   findBannedDialogueTerms,
   listAllBankLinesV47,
+  selectRotatedFewShot,
 } from './shiroCommentaryDirector';
 import {
   SHIRO_IDLE_CHATTER_EN,
@@ -174,4 +175,10 @@ test('buildV47SystemPrompt embeds all 6 few-shot examples, active tier, facet, a
   assert.ok(wired.messages[0].content.includes('OVERDRIVE_HYPE'));
   assert.ok(wired.messages[0].content.includes('YANDERE_BERSERK'));
   assert.ok(wired.messages[1].content.includes('[TẦNG:OVERDRIVE_HYPE|MẶT_NẠ:YANDERE_BERSERK]'));
+
+  const rotA = selectRotatedFewShot({ lang: 'en', tier: 'CASUAL_PRO', facet: 'TRICKSTER', rotationSeed: 1, maxExamples: 3 });
+  const rotB = selectRotatedFewShot({ lang: 'en', tier: 'OVERDRIVE_HYPE', facet: 'YANDERE_BERSERK', rotationSeed: 42, maxExamples: 3 });
+  assert.equal(rotA.length, 3);
+  assert.equal(rotB.length, 3);
+  assert.notEqual(rotA.map((e) => e.reply).join('|'), rotB.map((e) => e.reply).join('|'));
 });

@@ -185,6 +185,306 @@ class TestFairPlayMonitor(unittest.TestCase):
         )
         self.assertEqual(built.pv_rank, 1)
         self.assertEqual(built.pv1_gap_cp, 90.0)
+        self.assertTrue(built.has_timing_snapshot)
+
+    def test_synergy_cross_interaction_and_unified_self_modulation(self):
+        import human_logic as hl
+
+        mon = fpm.FairPlayMonitor("synergy-test")
+        # Honest fast recaptures, low-complexity opening, book & mate-in-1 -> synergy MUST stay 0
+        for s in (
+            _make_sample(ply=1, move_number=1, side="player", san="Nxd4", think_time_ms=420, tension=0.25, legal_move_count=22, pv_rank=1, cp_loss=0, ep_loss=0, pv1_gap_cp=120, is_recapture=True),
+            _make_sample(ply=3, move_number=2, side="player", san="Nf3", phase="OPENING", think_time_ms=650, tension=0.12, legal_move_count=16, pv_rank=1, cp_loss=0, ep_loss=0, pv1_gap_cp=10),
+            _make_sample(ply=5, move_number=3, side="player", san="e4", phase="OPENING", think_time_ms=500, tension=0.15, legal_move_count=20, pv_rank=1, cp_loss=0, ep_loss=0, pv1_gap_cp=90, is_book=True),
+            _make_sample(ply=7, move_number=4, side="player", san="Qh7#", think_time_ms=380, tension=0.9, legal_move_count=28, pv_rank=1, cp_loss=0, ep_loss=0, pv1_gap_cp=999, in_check=True, is_mate_in_1=True),
+        ):
+            mon.record_move(fpm.build_move_feature_snapshot(s, explicit_has_timing=True))
+        # Suspicious fast unique Top-1 critical snipes
+        for i in range(6):
+            mon.record_move(
+                fpm.build_move_feature_snapshot(
+                    _make_sample(
+                        ply=i * 2 + 2,
+                        move_number=i + 1,
+                        side="bot",
+                        san="Bxf7+",
+                        uci="c4f7",
+                        think_time_ms=520 + (i % 2) * 80,
+                        clock_secs_left=150 - i * 2,
+                        phase="MIDDLEGAME",
+                        legal_move_count=36,
+                        tension=0.88,
+                        pv_rank=1,
+                        cp_loss=0,
+                        ep_loss=0,
+                        pv1_gap_cp=165,
+                    ),
+                    explicit_has_timing=True,
+                )
+            )
+        snap = mon.snapshot()
+        self.assertEqual(snap["player"]["irwinKaladinSynergyScore"], 0)
+        self.assertFalse(snap["player"]["synergyTriggered"])
+        self.assertGreaterEqual(snap["bot"]["irwinKaladinSynergyScore"], 40)
+        self.assertTrue(snap["bot"]["synergyTriggered"])
+        self.assertTrue(any(f["code"] == "CRITICAL_SPEED_SYNERGY" for f in snap["bot"]["flags"]))
+
+        hot_rep = {
+            "effectiveSamples": 14,
+            "suspicionScore": 86,
+            "irwin": {"score": 84},
+            "kaladin": {"score": 72, "flatTimingScore": 0.82, "cadenceClusterRatio": 0.78},
+            "irwinKaladinSynergyScore": 76,
+        }
+        warm = hl.compute_unified_self_modulation({**hot_rep, "effectiveSamples": 4}, 2000, 120, tension=0.8)
+        self.assertFalse(warm["active"])
+        self.assertEqual(warm["reason"], "warmup")
+
+        scr = hl.compute_unified_self_modulation(hot_rep, 2000, 12, tension=0.8)
+        self.assertFalse(scr["active"])
+        self.assertEqual(scr["reason"], "time_scramble")
+        self.assertEqual(scr["moveTempBump"], 0.0)
+        self.assertEqual(scr["deepTankBoostMult"], 1.0)
+
+        forced = hl.compute_unified_self_modulation(hot_rep, 2000, 120, is_forced_recapture=True, tension=0.8)
+        self.assertFalse(forced["active"])
+        self.assertEqual(forced["reason"], "forced_or_mate")
+
+        hot = hl.compute_unified_self_modulation(hot_rep, 2000, 120, tension=0.75)
+        self.assertTrue(hot["active"])
+        self.assertTrue(hot["preferPracticalTopK"])
+        self.assertTrue(hot["forceHesitationEmote"])
+        self.assertTrue(0.0 < hot["moveTempBump"] <= 0.24)
+        self.assertTrue(0.0 < hot["mistakeToleranceBumpPawns"] <= 0.14)
+        self.assertTrue(1.0 < hot["deepTankBoostMult"] <= 1.38)
+
+        # Clock boost deepens critical deep-tank latency without exceeding caps
+        fen = "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7"
+        base_clk = hl.compute_human_think_clock_v46(
+            fen=fen, ply=18, remaining_ms=140000, increment_ms=2000, phase="middlegame",
+            maia_probs_top5=[0.3, 0.25, 0.2, 0.15, 0.1], deep_tank_boost_mult=1.0,
+        )
+        boost_clk = hl.compute_human_think_clock_v46(
+            fen=fen, ply=18, remaining_ms=140000, increment_ms=2000, phase="middlegame",
+            maia_probs_top5=[0.3, 0.25, 0.2, 0.15, 0.1], deep_tank_boost_mult=hot["deepTankBoostMult"],
+        )
+        self.assertGreaterEqual(boost_clk["think_time_ms"], base_clk["think_time_ms"])
+
+    def test_explicit_is_critical_and_is_forced_overrides(self):
+        # 1. Explicit is_critical=False overrides high tension/gap; is_critical=True overrides quiet position
+        mon_crit = fpm.FairPlayMonitor("crit-override")
+        for i in range(6):
+            # High-tension moves where Top-1 is missed (pv_rank=3), BUT explicitly marked non-critical
+            mon_crit.record_move(
+                _make_sample(
+                    ply=i * 2 + 1,
+                    move_number=i + 1,
+                    tension=0.90,
+                    pv1_gap_cp=150.0,
+                    pv_rank=3,
+                    cp_loss=60.0,
+                    ep_loss=0.06,
+                    is_critical=False,
+                )
+            )
+        for j in range(2):
+            # Quiet moves where Top-1 is matched, explicitly marked critical
+            i = 6 + j
+            mon_crit.record_move(
+                _make_sample(
+                    ply=i * 2 + 1,
+                    move_number=i + 1,
+                    tension=0.10,
+                    pv1_gap_cp=5.0,
+                    pv_rank=1,
+                    cp_loss=0.0,
+                    ep_loss=0.0,
+                    is_critical=True,
+                )
+            )
+        rep_crit = mon_crit.snapshot()["player"]
+        self.assertAlmostEqual(rep_crit["irwin"]["criticalTop1Rate"], 1.0, places=4)
+
+        # 2. Explicit is_forced=True excludes even with many legal moves; is_forced=False includes even with 1 legal move
+        mon_forced = fpm.FairPlayMonitor("forced-override")
+        mon_forced.record_move(_make_sample(ply=1, move_number=1, legal_move_count=30, is_forced=True))
+        mon_forced.record_move(_make_sample(ply=3, move_number=2, legal_move_count=1, is_forced=False))
+        rep_forced = mon_forced.snapshot()["player"]
+        self.assertEqual(rep_forced["totalMoves"], 2)
+        self.assertEqual(rep_forced["effectiveSamples"], 1)
+
+    def test_baseline_store_atomic_persistence_and_anomaly(self):
+        import os
+        import tempfile
+        import fair_play_baseline as fpb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, fpb.BASELINE_FILENAME)
+            store = fpb.FairPlayBaselineStore(path)
+            for idx in range(4):
+                snap = {
+                    "matchId": f"hist-{idx}",
+                    "player": {
+                        "effectiveSamples": 16,
+                        "irwin": {"top1Rate": 0.42 + idx * 0.01, "acplCp": 38.0 + idx * 2.0},
+                        "kaladin": {"timeCv": 0.62, "flatTimingScore": 0.15},
+                        "suspicionScore": 18,
+                    },
+                }
+                store.record_match_report(snap)
+            self.assertTrue(os.path.isfile(path))
+            # Duplicate matchId ignored
+            store.record_match_report({
+                "matchId": "hist-0",
+                "player": {
+                    "effectiveSamples": 16,
+                    "irwin": {"top1Rate": 0.99, "acplCp": 1.0},
+                    "kaladin": {"timeCv": 0.1, "flatTimingScore": 0.9},
+                    "suspicionScore": 95,
+                },
+            })
+            # Out-of-sample spike flagged
+            spike = store.compare_report(
+                "player",
+                {"irwin": {"top1Rate": 0.90, "acplCp": 8.0}},
+            )
+            self.assertTrue(spike["ready"])
+            self.assertEqual(spike["games"], 4)
+            self.assertTrue(spike["anomaly"])
+            self.assertIn("VƯỢT BASELINE", spike["summary"])
+
+            # Normal game not flagged
+            normal = store.compare_report(
+                "player",
+                {"irwin": {"top1Rate": 0.44, "acplCp": 40.0}},
+            )
+            self.assertTrue(normal["ready"])
+            self.assertFalse(normal["anomaly"])
+
+    def test_calibrate_fair_play_script_self_test_auc(self):
+        import importlib.util
+        import os
+
+        script_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "scripts",
+            "calibrate_fair_play.py",
+        )
+        spec = importlib.util.spec_from_file_location("calibrate_fair_play", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rows = mod.make_synthetic_dataset(120, seed=42)
+        bias, w = mod.fit_l2_logistic(rows)
+        metrics = mod.evaluate_predictions(rows, bias, w)
+        self.assertGreater(metrics["auc"], 0.90)
+        self.assertLess(metrics["brier"], 0.15)
+
+    def test_is_top1_does_not_inflate_when_pv_rank_known(self):
+        # Clipped/equal positions may have cp_loss=0 while NOT being exact PV1 (pv_rank=2)
+        mon = fpm.FairPlayMonitor("no-top1-inflation")
+        for i in range(6):
+            mon.record_move(
+                _make_sample(ply=i * 2 + 1, move_number=i + 1, pv_rank=2, cp_loss=0.0, ep_loss=0.0)
+            )
+        rep = mon.snapshot()["player"]
+        self.assertEqual(rep["irwin"]["top1Rate"], 0.0)
+        # When pv_rank is None (outside MultiPV), cp_loss <= 3.0 fallback still counts as Top-1
+        mon_fb = fpm.FairPlayMonitor("top1-fallback")
+        mon_fb.record_move(
+            _make_sample(ply=1, move_number=1, pv_rank=None, cp_loss=0.0, ep_loss=0.0)
+        )
+        self.assertEqual(mon_fb.snapshot()["player"]["irwin"]["top1Rate"], 1.0)
+
+    def test_calibrated_monitor_on_chess_fraud_dataset(self):
+        import collections
+        import os
+
+        pq_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "fair_play",
+            "chess_fraud_full.parquet",
+        )
+        cache_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "fair_play",
+            "chess_fraud_multipv_cache.parquet",
+        )
+        if not os.path.isfile(pq_path):
+            self.skipTest("chess_fraud_full.parquet not present")
+        import pyarrow.parquet as pq
+
+        cache_map = {}
+        if os.path.isfile(cache_path):
+            for cr in pq.read_table(cache_path).to_pylist():
+                cache_map[str(cr["position_before"])] = cr
+
+        rows = pq.read_table(pq_path).to_pylist()
+        games = collections.defaultdict(list)
+        for r in rows:
+            games[r["game_id"]].append(r)
+
+        def _eval_auc(use_cache: bool) -> float:
+            pos, neg = [], []
+            for gid, grows in games.items():
+                grows.sort(key=lambda x: x["half_move"])
+                used = [r for r in grows if r["is_used"]]
+                if len(used) < 6:
+                    continue
+                y = 1 if any(r["is_cheating_player_game"] for r in grows) else 0
+                mon = fpm.FairPlayMonitor(gid)
+                for r in used:
+                    mv_uci = str(r["move_player"] or "").lower()
+                    cpl = float(r["centipawn_loss"] or 0.0)
+                    cached = cache_map.get(str(r["position_before"])) if use_cache else None
+                    if cached is not None:
+                        if mv_uci == str(cached.get("pv1_uci") or "").lower():
+                            pv_rank = 1
+                        elif mv_uci == str(cached.get("pv2_uci") or "").lower():
+                            pv_rank = 2
+                        elif mv_uci == str(cached.get("pv3_uci") or "").lower():
+                            pv_rank = 3
+                        else:
+                            pv_rank = 4
+                        pv1_gap = float(max(0, int(cached.get("pv1_gap_cp") or 0)))
+                        legal_cnt = max(1, int(cached.get("legal_move_count") or 20))
+                        tension = float(cached.get("tension") or 0.30)
+                    else:
+                        sf15 = r["move_stockfish_15"]
+                        pv_rank = 1 if (sf15 and mv_uci == sf15) else (2 if cpl <= 18 else (3 if cpl <= 35 else (4 if cpl <= 80 else 5)))
+                        pv1_gap = 0.0
+                        legal_cnt = 20
+                        tension = 0.30
+                    mon.record_move(
+                        fpm.build_move_feature_snapshot(
+                            _make_sample(
+                                ply=int(r["half_move"]),
+                                move_number=(int(r["half_move"]) + 1) // 2,
+                                uci=mv_uci,
+                                san=mv_uci,
+                                think_time_ms=max(50.0, float(r["move_thinking_time"] or 0.0) * 1000.0),
+                                clock_secs_left=max(0.0, float(r["clock_remaining_time"] or 0.0)),
+                                legal_move_count=legal_cnt,
+                                tension=tension,
+                                pv_rank=pv_rank,
+                                cp_loss=cpl,
+                                ep_loss=float(r["normalized_centipawn_loss"] or 0.0),
+                                pv1_gap_cp=pv1_gap,
+                                has_timing_snapshot=True,
+                            ),
+                            explicit_has_timing=True,
+                        )
+                    )
+                sc = mon.snapshot()["player"]["irwin"]["score"]
+                (pos if y == 1 else neg).append(sc)
+            return sum(1.0 if p > n else (0.5 if p == n else 0.0) for p in pos for n in neg) / (len(pos) * len(neg))
+
+        if cache_map:
+            auc_mp = _eval_auc(True)
+            self.assertGreaterEqual(auc_mp, 0.76, f"Expected MultiPV=3 calibrated Irwin AUC >= 0.76, got {auc_mp:.4f}")
+        auc_fb = _eval_auc(False)
+        self.assertGreaterEqual(auc_fb, 0.70, f"Expected no-MultiPV fallback Irwin AUC >= 0.70, got {auc_fb:.4f}")
 
 
 if __name__ == "__main__":

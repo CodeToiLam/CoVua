@@ -302,7 +302,228 @@ export type StreamerCursorGestureKind =
   | 'point'
   | 'drawArrow'
   | 'hoverScan'
-  | 'celebrate';
+  | 'celebrate'
+  | 'headShake'
+  | 'nod'
+  | 'doubleTake'
+  | 'swirl'
+  | 'dangerTrace';
+
+export type StreamerMouseEmoteId =
+  | 'blunder_double_take'
+  | 'candidate_reject_shake'
+  | 'brilliant_showman'
+  | 'check_danger_pointer'
+  | 'time_scramble_jitter'
+  | 'calm_rest';
+
+const EMOTE_SAN_SQ_RE = /\b(?:[KQRBN][a-h]?[1-8]?x?([a-h][1-8])(?:=[QRBN])?[+#]?|[a-h]x([a-h][1-8])(?:=[QRBN])?[+#]?|([a-h][1-8]))\b/g;
+
+export function extractMentionedSquaresFromText(text: string, maxSquares = 2): Square[] {
+  const s = String(text || '');
+  if (!s) return [];
+  const out: Square[] = [];
+  const re = new RegExp(EMOTE_SAN_SQ_RE.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    const sq = (m[1] || m[2] || m[3] || '').toLowerCase() as Square;
+    if (sq.length === 2 && !out.includes(sq)) out.push(sq);
+    if (out.length >= Math.max(1, maxSquares)) break;
+  }
+  return out;
+}
+
+export function selectStreamerMouseEmote(opts: {
+  secsLeft?: number;
+  moveSym?: string | null;
+  oppSym?: string | null;
+  oppEvalDrop?: number;
+  hasMate?: boolean;
+  inCheck?: boolean;
+  kingDanger?: boolean;
+  isDeepTank?: boolean;
+  hasAltCandidate?: boolean;
+  evalGapCp?: number | null;
+  forceHesitation?: boolean;
+}): StreamerMouseEmoteId {
+  if ((opts.secsLeft ?? 180) < 28) return 'time_scramble_jitter';
+  const mS = String(opts.moveSym || '').trim();
+  if (mS === '!!' || mS === '!' || Boolean(opts.hasMate)) return 'brilliant_showman';
+  const oS = String(opts.oppSym || '').trim();
+  if (oS === '??' || (opts.oppEvalDrop ?? 0) >= 2.0) return 'blunder_double_take';
+  if (Boolean(opts.inCheck) || Boolean(opts.kingDanger)) return 'check_danger_pointer';
+  if (
+    Boolean(opts.hasAltCandidate) &&
+    (Boolean(opts.forceHesitation) ||
+      (Boolean(opts.isDeepTank) &&
+        (opts.evalGapCp === null || opts.evalGapCp === undefined || opts.evalGapCp <= 45)))
+  ) {
+    return 'candidate_reject_shake';
+  }
+  return 'calm_rest';
+}
+
+export function buildHeadShakeWigglePath(
+  cx: number,
+  cy: number,
+  amplitudePx = 22,
+  cycles = 3,
+  stepsPerCycle = 6
+): Array<{ x: number; y: number }> {
+  const pts: Array<{ x: number; y: number }> = [];
+  const total = Math.max(1, cycles) * Math.max(4, stepsPerCycle);
+  for (let i = 0; i <= total; i++) {
+    const u = i / total;
+    const damp = 1 - 0.35 * u;
+    const dx = Math.sin(u * cycles * Math.PI * 2) * amplitudePx * damp;
+    const dy = Math.sin(u * cycles * Math.PI * 4) * 2;
+    pts.push({ x: clamp(cx + dx, 8, 792), y: clamp(cy + dy, 8, 792) });
+  }
+  return pts;
+}
+
+export function buildNodPath(
+  cx: number,
+  cy: number,
+  amplitudePx = 12,
+  cycles = 2,
+  stepsPerCycle = 6
+): Array<{ x: number; y: number }> {
+  const pts: Array<{ x: number; y: number }> = [];
+  const total = Math.max(1, cycles) * Math.max(4, stepsPerCycle);
+  for (let i = 0; i <= total; i++) {
+    const u = i / total;
+    const damp = 1 - 0.3 * u;
+    const dy = Math.sin(u * cycles * Math.PI * 2) * amplitudePx * damp;
+    pts.push({ x: clamp(cx, 8, 792), y: clamp(cy + dy, 8, 792) });
+  }
+  return pts;
+}
+
+export function buildVictorySwirlPath(
+  cx: number,
+  cy: number,
+  radiusPx = 28,
+  loops = 1.5,
+  steps = 20
+): Array<{ x: number; y: number }> {
+  const n = Math.max(10, steps);
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i <= n; i++) {
+    const u = i / n;
+    const ang = u * loops * Math.PI * 2;
+    const r = radiusPx * (0.45 + 0.55 * Math.sin(u * Math.PI));
+    pts.push({ x: clamp(cx + Math.cos(ang) * r, 8, 792), y: clamp(cy + Math.sin(ang) * r, 8, 792) });
+  }
+  return pts;
+}
+
+export function buildEmoteCursorScript(opts: {
+  emoteId: StreamerMouseEmoteId;
+  orientation: 'w' | 'b';
+  primarySquare?: Square;
+  altSquare?: Square;
+  kingSquare?: Square;
+  attackerSquare?: Square;
+  startPos?: { x: number; y: number };
+  rng?: () => number;
+}): StreamerCursorScript {
+  const rng = opts.rng ?? Math.random;
+  const frames: StreamerCursorFrame[] = [];
+  let curX = opts.startPos?.x ?? 400;
+  let curY = opts.startPos?.y ?? 400;
+  let tMs = 0;
+
+  const push = (x: number, y: number, dt: number, gesture: StreamerCursorGestureKind, pressing: boolean, clicking: boolean) => {
+    const tiltDeg = clamp(((x - curX) / Math.max(10, dt)) * 16, -14, 14);
+    tMs += Math.max(10, Math.round(dt));
+    frames.push({
+      x: clamp(x, 6, 794),
+      y: clamp(y, 6, 794),
+      tMs,
+      gesture,
+      pressing,
+      clicking,
+      tiltDeg,
+      activeArrowIdx: -1,
+      arrowProgress: 0,
+      revealedArrows: 0,
+      activeCircleIdx: -1,
+      circleProgress: 0,
+      revealedCircles: 0,
+      pulseIntensity: 0.9,
+    });
+    curX = x;
+    curY = y;
+  };
+
+  const glideTo = (tx: number, ty: number, scramble = false) => {
+    const seg = generateWindMousePath(curX, curY, tx, ty, rng, { timeScramble: scramble });
+    const dt = Math.max(10, seg.durationMs / Math.max(1, seg.points.length - 1));
+    for (let i = 1; i < seg.points.length; i++) {
+      push(seg.points[i].x, seg.points[i].y, dt, 'move', false, false);
+    }
+  };
+
+  if (opts.emoteId === 'blunder_double_take' && opts.primarySquare) {
+    const p = sqLanding(opts.primarySquare, opts.orientation, 0.08, rng);
+    for (let i = 0; i < 6; i++) push(curX, curY, 52, 'point', false, false); // ~312ms freeze
+    glideTo(p.x, p.y);
+    for (let c = 0; c < 3; c++) {
+      push(p.x, p.y, 48, 'doubleTake', true, true);
+      push(p.x, p.y, 68, 'doubleTake', false, false);
+    }
+    for (let i = 0; i < 5; i++) push(p.x, p.y, 44, 'point', false, false);
+  } else if (opts.emoteId === 'candidate_reject_shake' && opts.altSquare) {
+    const a = sqLanding(opts.altSquare, opts.orientation, 0.08, rng);
+    glideTo(a.x, a.y);
+    for (const pt of buildHeadShakeWigglePath(a.x, a.y, 34, 3, 5)) {
+      push(pt.x, pt.y, 16, 'headShake', false, false);
+    }
+    if (opts.primarySquare) {
+      const p = sqLanding(opts.primarySquare, opts.orientation, 0.08, rng);
+      glideTo(p.x, p.y);
+      for (const pt of buildNodPath(p.x, p.y, 18, 2, 5)) {
+        push(pt.x, pt.y, 18, 'nod', false, false);
+      }
+    }
+  } else if (opts.emoteId === 'check_danger_pointer') {
+    for (const sq of [opts.kingSquare, opts.attackerSquare, opts.primarySquare]) {
+      if (!sq) continue;
+      const p = sqLanding(sq, opts.orientation, 0.08, rng);
+      glideTo(p.x, p.y, true);
+      push(p.x, p.y, 90, 'dangerTrace', false, true);
+    }
+  } else if (opts.emoteId === 'brilliant_showman' && opts.primarySquare) {
+    const p = sqLanding(opts.primarySquare, opts.orientation, 0.06, rng);
+    glideTo(p.x, p.y);
+    for (const pt of buildVictorySwirlPath(p.x, p.y, 38, 2.0, 24)) {
+      push(pt.x, pt.y, 14, 'swirl', true, false);
+    }
+  } else if (opts.emoteId === 'time_scramble_jitter' && opts.primarySquare) {
+    const p = sqLanding(opts.primarySquare, opts.orientation, 0.08, rng);
+    glideTo(p.x, p.y, true);
+    for (let i = 0; i <= 16; i++) {
+      const u = i / 16;
+      const dx = (Math.sin(u * 8 * Math.PI) * 0.72 + Math.sin(u * 21.2 * Math.PI + 0.9) * 0.35) * 20;
+      const dy = (Math.cos(u * 12.4 * Math.PI + 0.4) * 0.65 + Math.sin(u * 26.8 * Math.PI) * 0.28) * 16;
+      push(p.x + dx, p.y + dy, 11, 'hoverScan', false, false);
+    }
+  }
+
+  return {
+    frames,
+    totalDurationMs: tMs,
+    emotion:
+      opts.emoteId === 'brilliant_showman'
+        ? 'brilliant'
+        : opts.emoteId === 'blunder_double_take'
+          ? 'excited'
+          : opts.emoteId === 'check_danger_pointer'
+            ? 'tense'
+            : 'playful',
+  };
+}
 
 export type StreamerCursorEmotion =
   | 'brilliant'
@@ -351,28 +572,140 @@ export interface StreamerCursorScript {
   emotion: StreamerCursorEmotion;
 }
 
-function sqCenter(sq: Square, orientation: 'w' | 'b'): { x: number; y: number } {
-  const fIdx = sq.charCodeAt(0) - 97;
-  const rIdx = 8 - parseInt(sq[1], 10);
-  const col = orientation === 'w' ? fIdx : 7 - fIdx;
-  const row = orientation === 'w' ? rIdx : 7 - rIdx;
-  return { x: col * 100 + 50, y: row * 100 + 50 };
+export interface WindMouseOptions {
+  gravity?: number;
+  wind?: number;
+  minWaitMs?: number;
+  maxWaitMs?: number;
+  maxStep?: number;
+  targetArea?: number;
+  timeScramble?: boolean;
+  allowOvershoot?: boolean;
 }
 
-function emotionKinematics(emotion: StreamerCursorEmotion) {
+/**
+ * WindMouse physics path generator (gravity + turbulent wind drift + damped deceleration)
+ * with optional slight overshoot & corrective settle on fast sweeps.
+ */
+export function generateWindMousePath(
+  sx: number,
+  sy: number,
+  tx: number,
+  ty: number,
+  rng: () => number = Math.random,
+  opts: WindMouseOptions = {}
+): { points: CursorPoint[]; durationMs: number; overshot: boolean } {
+  const gravity = opts.gravity ?? (opts.timeScramble ? 13.5 : 9.0);
+  const wind = opts.wind ?? (opts.timeScramble ? 1.8 : 3.4);
+  const maxStepBase = opts.maxStep ?? (opts.timeScramble ? 26.0 : 16.5);
+  const targetArea = opts.targetArea ?? 14.0;
+  const allowOvershoot = opts.allowOvershoot ?? !opts.timeScramble;
+  const dxTotal = tx - sx;
+  const dyTotal = ty - sy;
+  const totalDist = Math.hypot(dxTotal, dyTotal);
+  if (totalDist < 2.5) {
+    return {
+      points: [{ x: clamp(tx, 6, 794), y: clamp(ty, 6, 794), tNorm: 1 }],
+      durationMs: opts.timeScramble ? 22 : 35,
+      overshot: false,
+    };
+  }
+
+  let curX = sx;
+  let curY = sy;
+  let vX = 0;
+  let vY = 0;
+  let wX = 0;
+  let wY = 0;
+  let maxStep = maxStepBase;
+  const sqrt3 = Math.sqrt(3);
+  const sqrt5 = Math.sqrt(5);
+  const rawPts: Array<{ x: number; y: number }> = [{ x: sx, y: sy }];
+  let overshot = false;
+
+  // Optional tiny ballistic overshoot point on medium/long fast sweeps
+  const doOver = allowOvershoot && totalDist >= 180 && rng() < 0.38;
+  const ux = dxTotal / totalDist;
+  const uy = dyTotal / totalDist;
+  const overDist = doOver ? Math.min(18, totalDist * (0.025 + rng() * 0.025)) : 0;
+  const aimX = doOver ? tx + ux * overDist : tx;
+  const aimY = doOver ? ty + uy * overDist : ty;
+
+  let guard = 0;
+  while (guard < 90) {
+    guard++;
+    const dist = Math.hypot(aimX - curX, aimY - curY);
+    if (dist < 1.8) break;
+    const wMag = Math.min(wind, dist);
+    if (dist >= targetArea) {
+      wX = wX / sqrt3 + (2 * rng() - 1) * wMag / sqrt5;
+      wY = wY / sqrt3 + (2 * rng() - 1) * wMag / sqrt5;
+    } else {
+      wX /= sqrt3;
+      wY /= sqrt3;
+      maxStep = maxStep < 3 ? 3 + rng() * 3 : maxStep / sqrt5;
+    }
+    vX += wX + (gravity * (aimX - curX)) / dist;
+    vY += wY + (gravity * (aimY - curY)) / dist;
+    const vMag = Math.hypot(vX, vY);
+    if (vMag > maxStep) {
+      const randClip = maxStep / 2 + rng() * (maxStep / 2);
+      vX = (vX / vMag) * randClip;
+      vY = (vY / vMag) * randClip;
+    }
+    curX = clamp(curX + vX, 6, 794);
+    curY = clamp(curY + vY, 6, 794);
+    if ((curX - sx) * ux + (curY - sy) * uy > totalDist + 2) {
+      overshot = true;
+    }
+    rawPts.push({ x: curX, y: curY });
+  }
+
+  // Corrective settle back from overshoot onto exact Gaussian landing spot
+  if (doOver) {
+    const settleSteps = 5;
+    for (let s = 1; s <= settleSteps; s++) {
+      const u = s / settleSteps;
+      const ease = 1 - (1 - u) * (1 - u);
+      rawPts.push({
+        x: clamp(curX + (tx - curX) * ease, 6, 794),
+        y: clamp(curY + (ty - curY) * ease, 6, 794),
+      });
+    }
+  }
+  rawPts[rawPts.length - 1] = { x: clamp(tx, 6, 794), y: clamp(ty, 6, 794) };
+
+  const fittsMs = estimateFittsDurationMs(totalDist, opts.timeScramble ? 1.72 : 1.18, false, rng);
+  const durationMs = opts.timeScramble ? Math.round(clamp(fittsMs * 0.58, 55, 145)) : fittsMs;
+  const n = Math.max(1, rawPts.length - 1);
+  return {
+    points: rawPts.map((p, idx) => ({ x: p.x, y: p.y, tNorm: idx / n })),
+    durationMs,
+    overshot,
+  };
+}
+
+function sqLanding(sq: Square, orientation: 'w' | 'b', jitter = 0.14, rng: () => number = Math.random): { x: number; y: number } {
+  return squareToBoardXY(sq, orientation === 'b', jitter, rng);
+}
+
+function emotionKinematics(emotion: StreamerCursorEmotion, timeScramble = false) {
+  if (timeScramble) {
+    return { speed: 1.78, loops: 1.0, tremor: 1.8, pauseMs: 32, arrowMs: 160, pointTaps: 1, pulse: 1.0 };
+  }
   switch (emotion) {
     case 'brilliant':
       return { speed: 1.55, loops: 1.75, tremor: 1.1, pauseMs: 65, arrowMs: 210, pointTaps: 2, pulse: 1.0 };
     case 'excited':
       return { speed: 1.48, loops: 1.5, tremor: 1.2, pauseMs: 75, arrowMs: 220, pointTaps: 2, pulse: 0.9 };
     case 'yandere':
-      return { speed: 1.52, loops: 1.85, tremor: 2.3, pauseMs: 60, arrowMs: 205, pointTaps: 2, pulse: 1.0 };
+      return { speed: 1.52, loops: 1.85, tremor: 2.3, pauseMs: 60, arrowMs: 200, pointTaps: 2, pulse: 1.0 };
     case 'tense':
       return { speed: 1.28, loops: 1.45, tremor: 2.0, pauseMs: 95, arrowMs: 255, pointTaps: 2, pulse: 0.82 };
     case 'stuck':
       return { speed: 1.15, loops: 1.55, tremor: 1.7, pauseMs: 120, arrowMs: 280, pointTaps: 2, pulse: 0.72 };
     case 'cold':
-      return { speed: 1.45, loops: 1.1, tremor: 0.35, pauseMs: 70, arrowMs: 200, pointTaps: 1, pulse: 0.6 };
+      return { speed: 1.45, loops: 1.1, tremor: 0.35, pauseMs: 70, arrowMs: 195, pointTaps: 1, pulse: 0.6 };
     case 'sleepy':
       return { speed: 1.08, loops: 1.15, tremor: 0.8, pauseMs: 125, arrowMs: 290, pointTaps: 1, pulse: 0.45 };
     case 'playful':
@@ -466,16 +799,17 @@ export function buildStreamerCursorScript(opts: {
   arrows: StreamerScriptArrow[];
   circles: StreamerScriptCircle[];
   startPos?: { x: number; y: number };
+  candidateSquare?: Square;
+  timeScramble?: boolean;
   rng?: () => number;
 }): StreamerCursorScript {
   const rng = opts.rng ?? Math.random;
-  const kin = emotionKinematics(opts.emotion);
+  const isScramble = Boolean(opts.timeScramble);
+  const kin = emotionKinematics(opts.emotion, isScramble);
   const frames: StreamerCursorFrame[] = [];
 
   let curX = opts.startPos?.x ?? 400;
   let curY = opts.startPos?.y ?? 400;
-  let curVx = 0;
-  let curVy = 0;
   let tMs = 0;
   let revealedArrows = 0;
   let revealedCircles = 0;
@@ -517,24 +851,28 @@ export function buildStreamerCursorScript(opts: {
   };
 
   const travelTo = (tx: number, ty: number, speedMult = 1.0, activeArrowIdx = -1, arrowProgress = 0) => {
-    const seg = generateBallisticInertiaPath(curX, curY, tx, ty, rng, {
-      initialVx: curVx * 0.45,
-      initialVy: curVy * 0.45,
-      urgency: kin.speed * speedMult,
-      isDrag: false,
-      allowOvershoot: true,
+    const seg = generateWindMousePath(curX, curY, tx, ty, rng, {
+      gravity: isScramble ? 13.5 : 9.0 + speedMult * 0.8,
+      wind: isScramble ? 1.5 : Math.max(1.2, 2.2 + kin.tremor * 0.9),
+      maxStep: isScramble ? 26 : 16.5 * clamp(speedMult, 0.85, 1.4),
+      timeScramble: isScramble,
+      allowOvershoot: !isScramble,
     });
-    const dt = seg.durationMs / Math.max(1, seg.points.length - 1);
+    const dt = Math.max(10, seg.durationMs / Math.max(1, seg.points.length - 1));
     for (let i = 1; i < seg.points.length; i++) {
       pushFrame(seg.points[i].x, seg.points[i].y, dt, 'move', false, false, activeArrowIdx, arrowProgress, -1, 0);
     }
-    curVx = seg.endVx;
-    curVy = seg.endVy;
   };
 
-  // Phase 1: Emotional intro hover / figure-8 scan when tense, stuck, or brilliant
-  if (opts.circles.length > 0) {
-    const heroPt = sqCenter(opts.circles[0].square, opts.orientation);
+  // Phase 1: Emotional intro hover / two-candidate hesitation ("thinking with the mouse")
+  if (!isScramble && opts.candidateSquare && opts.arrows.length > 0 && opts.candidateSquare !== opts.arrows[0].from) {
+    const candPt = sqLanding(opts.candidateSquare, opts.orientation, 0.14, rng);
+    travelTo(candPt.x, candPt.y, 1.05);
+    pushFrame(candPt.x + gaussRand(rng) * 2.5, candPt.y + gaussRand(rng) * 2.0, 90, 'hoverScan', false, false, -1, 0, -1, 0);
+    pushFrame(candPt.x - gaussRand(rng) * 2.2, candPt.y + gaussRand(rng) * 1.8, 95, 'hoverScan', false, false, -1, 0, -1, 0);
+  }
+  if (opts.circles.length > 0 && !isScramble) {
+    const heroPt = sqLanding(opts.circles[0].square, opts.orientation, 0.10, rng);
     if (opts.emotion === 'tense' || opts.emotion === 'stuck') {
       travelTo(heroPt.x, heroPt.y, 1.15);
       const scanSteps = 10;
@@ -551,8 +889,8 @@ export function buildStreamerCursorScript(opts: {
   const maxIntroCircles = Math.min(opts.circles.length, 1);
   for (let cIdx = 0; cIdx < maxIntroCircles; cIdx++) {
     const c = opts.circles[cIdx];
-    const cc = sqCenter(c.square, opts.orientation);
-    travelTo(cc.x + 28, cc.y - 24, 1.25);
+    const cc = sqLanding(c.square, opts.orientation, 0.08, rng);
+    travelTo(cc.x + 26, cc.y - 22, 1.25);
     const loopPts = buildStreamerCirclePath(cc.x, cc.y, 43, kin.loops, kin.tremor, rng);
     const stepMs = Math.round(clamp((340 / kin.speed) / Math.max(12, loopPts.length), 11, 20));
     for (let i = 0; i < loopPts.length; i++) {
@@ -570,19 +908,17 @@ export function buildStreamerCursorScript(opts: {
       );
     }
     revealedCircles = cIdx + 1;
-    // Brief human release beat
     pushFrame(cc.x + gaussRand(rng) * 3, cc.y + gaussRand(rng) * 3, Math.round(kin.pauseMs * 0.45), 'point', false, false, -1, 0, -1, 0);
   }
 
-  // Phase 3: Step-by-step alternating PV drawing (Shiro -> Opponent -> Shiro -> Opponent...)
+  // Phase 3: Sequential right-click 4–6 ply PV drawing (160–320ms/arrow, Gaussian off-center landing)
   for (let aIdx = 0; aIdx < opts.arrows.length; aIdx++) {
     const a = opts.arrows[aIdx];
-    const p1 = sqCenter(a.from, opts.orientation);
-    const p2 = sqCenter(a.to, opts.orientation);
+    const p1 = sqLanding(a.from, opts.orientation, 0.13, rng);
+    const p2 = sqLanding(a.to, opts.orientation, 0.13, rng);
     const speedForSide = a.side === 'opponent' ? 1.18 : 1.32;
     travelTo(p1.x, p1.y, speedForSide);
 
-    // Slight streamer pause before dragging arrow
     const beatMs = a.side === 'opponent' ? Math.round(kin.pauseMs * 1.1) : kin.pauseMs;
     const beatSteps = Math.max(2, Math.round(beatMs / 32));
     for (let b = 0; b < beatSteps; b++) {
@@ -600,16 +936,15 @@ export function buildStreamerCursorScript(opts: {
       );
     }
 
-    // Drag arrow smoothly from `from` -> `to` with curved hand-drawn motion
     const dx = p2.x - p1.x;
     const dy = p2.y - p1.y;
     const len = Math.hypot(dx, dy) || 1;
     const perpX = -dy / len;
     const perpY = dx / len;
     const arc = a.curveOffset ? a.curveOffset : Math.min(22, len * 0.065);
-    const drawSteps = 14;
-    const drawDur = Math.round(kin.arrowMs * (a.side === 'opponent' ? 1.06 : 0.96) * clamp(len / 240, 0.78, 1.25));
-    const dtDraw = Math.max(12, Math.round(drawDur / drawSteps));
+    const drawSteps = isScramble ? 9 : 14;
+    const drawDur = Math.round(clamp(kin.arrowMs * (a.side === 'opponent' ? 1.06 : 0.96) * clamp(len / 240, 0.80, 1.18), 160, 320));
+    const dtDraw = Math.max(11, Math.round(drawDur / drawSteps));
 
     for (let i = 0; i <= drawSteps; i++) {
       const u = i / drawSteps;
@@ -655,7 +990,7 @@ export function buildStreamerCursorScript(opts: {
   // Phase 4: Circle any remaining secondary target/king square ("khoanh khoanh" payoff)
   for (let cIdx = 1; cIdx < Math.min(opts.circles.length, 2); cIdx++) {
     const c = opts.circles[cIdx];
-    const cc = sqCenter(c.square, opts.orientation);
+    const cc = sqLanding(c.square, opts.orientation, 0.08, rng);
     travelTo(cc.x + 26, cc.y - 22, 1.28);
     const loopPts = buildStreamerCirclePath(cc.x, cc.y, 41, Math.max(1.05, kin.loops * 0.72), kin.tremor, rng);
     const stepMs = Math.round(clamp((280 / kin.speed) / Math.max(12, loopPts.length), 11, 20));
@@ -702,8 +1037,8 @@ export function buildIdleEmotionCursorScript(opts: {
   let curY = opts.startPos?.y ?? 400;
   let tMs = 0;
 
-  const focus = sqCenter(opts.focusSquare, opts.orientation);
-  const alt = opts.altSquare ? sqCenter(opts.altSquare, opts.orientation) : null;
+  const focus = sqLanding(opts.focusSquare, opts.orientation, 0.14, rng);
+  const alt = opts.altSquare ? sqLanding(opts.altSquare, opts.orientation, 0.14, rng) : null;
 
   const seg = generateBallisticInertiaPath(curX, curY, focus.x, focus.y, rng, {
     urgency: kin.speed * 0.85,

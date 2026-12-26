@@ -113,10 +113,17 @@ import {
   shouldSketchStreamerIntent,
 } from './shiroIntentArrows';
 import {
+  buildEmoteCursorScript,
+  buildHeadShakeWigglePath,
   buildIdleEmotionCursorScript,
+  buildNodPath,
   buildStreamerCirclePath,
   buildStreamerCursorScript,
   buildStreamerPointPath,
+  buildVictorySwirlPath,
+  extractMentionedSquaresFromText,
+  generateWindMousePath,
+  selectStreamerMouseEmote,
 } from './sigmaDriftCursor';
 
 test('shouldSketchStreamerIntent is selective: quiet opening/endgame skip arrows while !!, !, stuck & tense trigger', () => {
@@ -377,6 +384,86 @@ test('reconcileBoardArrows deduplicates overlapping moves, caps clutter, and res
   assert.equal(threat, null); // Qxd5 is Black's turn move, not White's null-move threat
   const whiteThreat = resolveThreatMoveUci('r1bqkbnr/ppp1pppp/2n5/3Q4/8/4P3/PPPP1PPP/RNB1KBNR w KQkq - 0 4', 'Qxd5');
   assert.deepEqual(whiteThreat, { from: 'd8', to: 'd5' });
+});
+
+test('reconcileBoardArrows defaults to 6 arrows and WindMouse supports fast Time-Scramble + Gaussian landing', () => {
+  type A = { from: 'a2' | 'a7' | 'b2' | 'b7' | 'c2' | 'c7'; to: 'a4' | 'a5' | 'b4' | 'b5' | 'c4' | 'c5'; color: string };
+  const chain: A[] = [
+    { from: 'a2', to: 'a4', color: '#F59E0B' },
+    { from: 'a7', to: 'a5', color: '#FB7185' },
+    { from: 'b2', to: 'b4', color: '#F59E0B' },
+    { from: 'b7', to: 'b5', color: '#FB7185' },
+    { from: 'c2', to: 'c4', color: '#F59E0B' },
+    { from: 'c7', to: 'c5', color: '#FB7185' },
+  ];
+  const out = reconcileBoardArrows<A>({ intentArrows: chain });
+  assert.equal(out.length, 6);
+
+  const normal = generateWindMousePath(120, 620, 610, 180, () => 0.37, { timeScramble: false });
+  const scramble = generateWindMousePath(120, 620, 610, 180, () => 0.37, { timeScramble: true });
+  assert.ok(normal.points.length >= 6);
+  assert.ok(scramble.durationMs <= normal.durationMs);
+  assert.equal(scramble.points[scramble.points.length - 1].x, 610);
+  assert.equal(scramble.points[scramble.points.length - 1].y, 180);
+});
+
+test('selectStreamerMouseEmote enforces priority across all 6 acting modes', () => {
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 12, moveSym: '!!', oppSym: '??', inCheck: true }), 'time_scramble_jitter');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, moveSym: '!!', oppSym: '??' }), 'brilliant_showman');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, hasMate: true, inCheck: true }), 'brilliant_showman');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, oppSym: '??', inCheck: true }), 'blunder_double_take');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, oppEvalDrop: 2.4 }), 'blunder_double_take');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, inCheck: true, isDeepTank: true, hasAltCandidate: true }), 'check_danger_pointer');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, isDeepTank: true, hasAltCandidate: true, evalGapCp: 32 }), 'candidate_reject_shake');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90, isDeepTank: true, hasAltCandidate: true, evalGapCp: 90 }), 'calm_rest');
+  assert.equal(selectStreamerMouseEmote({ secsLeft: 90 }), 'calm_rest');
+});
+
+test('extractMentionedSquaresFromText and emote trajectory primitives generate expressive paths', () => {
+  assert.deepEqual(extractMentionedSquaresFromText('Oh no, Nxf7+ hangs the queen on d5 and hits f7!', 2), ['f7', 'd5']);
+  assert.deepEqual(extractMentionedSquaresFromText('Just chill vibes right now.', 2), []);
+
+  const shake = buildHeadShakeWigglePath(400, 400, 24, 3, 5);
+  assert.equal(shake.length, 16);
+  const xs = shake.map((p) => p.x);
+  assert.ok(Math.max(...xs) - Math.min(...xs) >= 24);
+
+  const nod = buildNodPath(400, 400, 12, 2, 5);
+  assert.equal(nod.length, 11);
+  const ys = nod.map((p) => p.y);
+  assert.ok(Math.max(...ys) - Math.min(...ys) >= 12);
+
+  const swirl = buildVictorySwirlPath(400, 400, 28, 1.5, 18);
+  assert.equal(swirl.length, 19);
+
+  const dtScript = buildEmoteCursorScript({ emoteId: 'blunder_double_take', orientation: 'w', primarySquare: 'd5', rng: () => 0.4 });
+  assert.equal(dtScript.frames.filter((f) => f.gesture === 'doubleTake' && f.clicking).length, 3);
+
+  const rejScript = buildEmoteCursorScript({
+    emoteId: 'candidate_reject_shake',
+    orientation: 'w',
+    primarySquare: 'e4',
+    altSquare: 'd4',
+    rng: () => 0.4,
+  });
+  assert.ok(rejScript.frames.some((f) => f.gesture === 'headShake'));
+  assert.ok(rejScript.frames.some((f) => f.gesture === 'nod'));
+
+  const chkScript = buildEmoteCursorScript({
+    emoteId: 'check_danger_pointer',
+    orientation: 'w',
+    kingSquare: 'e1',
+    attackerSquare: 'h4',
+    primarySquare: 'g3',
+    rng: () => 0.4,
+  });
+  assert.equal(chkScript.frames.filter((f) => f.gesture === 'dangerTrace').length, 3);
+
+  const brScript = buildEmoteCursorScript({ emoteId: 'brilliant_showman', orientation: 'w', primarySquare: 'f7', rng: () => 0.4 });
+  assert.ok(brScript.frames.some((f) => f.gesture === 'swirl'));
+
+  const tsScript = buildEmoteCursorScript({ emoteId: 'time_scramble_jitter', orientation: 'w', primarySquare: 'e2', rng: () => 0.4 });
+  assert.ok(tsScript.frames.some((f) => f.gesture === 'hoverScan'));
 });
 
 

@@ -11,6 +11,7 @@ coverage/
 *.db
 *.db-shm
 *.db-wal
+shiro_recent_lines.json
 *.pyc
 *.bak_*
 __pycache__/

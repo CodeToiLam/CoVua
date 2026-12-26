@@ -88,6 +88,9 @@ def _install_stubs():
             def gives_check(self, _m):
                 return False
 
+            def is_check(self):
+                return False
+
             def piece_at(self, _sq):
                 return None
 
@@ -329,6 +332,9 @@ class TestCuteBrutalGambitGirl(unittest.TestCase):
                 return p.piece_type if p else None
 
             def gives_check(self, _m):
+                return False
+
+            def is_check(self):
                 return False
 
             def is_capture(self, m):

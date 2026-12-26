@@ -384,10 +384,17 @@ def score_gambit_king_hunt_bias(
             if not tag:
                 tag = "Áp sát Vua"
 
-    # 4. Tru diem nuoc chu dong doi Hau cau an khi con nhieu quan (tru chieu het / thang lon)
+    # 4. Tru diem nuoc chu dong doi Hau cau an khi con nhieu quan (tru chieu het / thang lon / dang bi chieu / bat lai Hau vua di)
     if is_queen_trade_move(board, move):
         is_winning_trade = (my_mate is not None and my_mate > 0) or my_ev >= 2.8
-        if not is_winning_trade:
+        is_in_check = False
+        if hasattr(board, "is_check"):
+            try:
+                is_in_check = bool(board.is_check())
+            except Exception:
+                is_in_check = False
+        just_moved_queen_capture = bool(board.move_stack and board.peek().to_square == move.to_square)
+        if not is_winning_trade and not is_in_check and not just_moved_queen_capture:
             bonus -= 0.72 if tilt >= 6.0 else 0.52
             if not tag:
                 tag = "Né đổi Hậu"
@@ -1895,6 +1902,8 @@ class HumanLogicEngine:
         chat_tempo_intent: str = "NONE",
         is_sweet_trap: bool = False,
         has_hesitate: bool = False,
+        unified_modulation: dict | None = None,
+        seen_fen_counts: dict[str, int] | None = None,
         **kwargs,
     ) -> HumanDecision | None:
         """
@@ -2245,7 +2254,7 @@ class HumanLogicEngine:
             human_ep_cap = max(human_ep_cap, 0.260)
 
         # Tactical Horizon Blindness check (engine-only tactic gap >= 140cp while P_maia(1) < 0.15)
-        # Never blind ourselves to a winning mate or when clearly winning (>= +300cp)
+        # Never blind ourselves when in check, after opponent blunder, on huge >=3.5 pawn blunder/tactic, or when clearly winning
         sf_sorted_ev_pairs = sorted(sf_eval_map.items(), key=lambda kv: kv[1][0], reverse=True) if has_sf_map else []
         sf_top1_uci = sf_sorted_ev_pairs[0][0] if sf_sorted_ev_pairs else ""
         horizon_blind_active = False
@@ -2254,13 +2263,16 @@ class HumanLogicEngine:
             and sf_top1_uci in p_raw_map
             and best_sf_ev < 3.0
             and (best_sf_mate is None or best_sf_mate <= 0)
+            and (not board.is_check())
+            and (not opp_blundered)
         ):
             ev1_cp = float(sf_sorted_ev_pairs[0][1][0]) * 100.0
             ev2_cp = float(sf_sorted_ev_pairs[1][1][0]) * 100.0
-            hb_res = should_apply_horizon_blindness(
-                ev1_cp, ev2_cp, float(p_raw_map.get(sf_top1_uci, 0.0)), eff_maia_elo, self._rng.random()
-            )
-            horizon_blind_active = bool(hb_res["triggered"])
+            if (ev1_cp - ev2_cp) < 350.0:
+                hb_res = should_apply_horizon_blindness(
+                    ev1_cp, ev2_cp, float(p_raw_map.get(sf_top1_uci, 0.0)), eff_maia_elo, self._rng.random()
+                )
+                horizon_blind_active = bool(hb_res["triggered"])
 
         # Maia Top-4 / Top-5 set de rang buoc human_fix_move va Gambit & King-Hunt Bias
         sorted_maia_ucis = [u for u, _p in sorted(p_raw_map.items(), key=lambda x: x[1], reverse=True)]
@@ -2279,7 +2291,26 @@ class HumanLogicEngine:
 
         allow_soft_inacc = (human_ep_cap >= 0.115)
         moves_list, raw_vec, adj_vec, meta_list = [], [], [], []
+        rep_meta_list: list[tuple[int, bool, bool, bool]] = []
         is_mate_threat = (best_sf_mate is not None and abs(best_sf_mate) <= 3)
+        is_winning_guard = (best_sf_ev >= 1.2) or (best_sf_mate is not None and best_sf_mate > 0)
+        is_equal_guard = (-0.8 < best_sf_ev < 1.2) and (best_sf_mate is None or best_sf_mate >= 0)
+        _seen_fens = seen_fen_counts if isinstance(seen_fen_counts, dict) else None
+
+        def _eval_rep_flags(mv_obj: chess.Move) -> tuple[int, bool, bool, bool]:
+            b_chk = board.copy()
+            b_chk.push(mv_obj)
+            rk = f"{b_chk.board_fen()} {'w' if b_chk.turn else 'b'} {b_chk.castling_xfen()}"
+            seen_rep = (int(_seen_fens.get(rk, 0)) + 1) if _seen_fens is not None else 1
+            stack_rep = (
+                3
+                if (b_chk.is_repetition(3) or (hasattr(b_chk, "can_claim_threefold_repetition") and b_chk.can_claim_threefold_repetition()))
+                else (2 if b_chk.is_repetition(2) else 1)
+            )
+            r_cnt = max(seen_rep, stack_rep)
+            sm = bool(b_chk.is_stalemate())
+            f50 = bool(b_chk.is_fifty_moves())
+            return r_cnt, sm, f50, (r_cnt >= 3 or sm or f50)
 
         for m, rl in raw_pairs:
             u = m.uci()
@@ -2434,9 +2465,24 @@ class HumanLogicEngine:
             elif my_mate is not None and my_mate < 0:
                 al -= 9.8
 
+            r_cnt, r_sm, r_50, r_draw = _eval_rep_flags(m) if (is_winning_guard or is_equal_guard or _seen_fens) else (1, False, False, False)
+            if is_winning_guard:
+                if r_draw:
+                    al -= 12.0
+                elif r_cnt == 2:
+                    al -= 3.2
+                elif board.halfmove_clock >= 80:
+                    al -= 1.5
+            elif is_equal_guard:
+                if r_draw:
+                    al -= 0.90
+                elif r_cnt == 2:
+                    al -= 0.45
+
             moves_list.append(m)
             raw_vec.append(rl)
             adj_vec.append(al)
+            rep_meta_list.append((r_cnt, r_sm, r_50, r_draw))
             meta_list.append((
                 is_atk_mv, st_tag, cp_loss, my_ev, my_mate,
                 is_sf_verified, leaves_h, is_sound_sac, ep_loss, sector,
@@ -2466,8 +2512,19 @@ class HumanLogicEngine:
             form_elo_offset=form_elo_off,
             total_pieces=total_pieces_now,
         )
+        _u_temp_bump = 0.0
+        _clear_single_best = has_sf_map and ((best_sf_ev - sec_sf_ev) >= 1.5)
+        if (
+            isinstance(unified_modulation, dict)
+            and unified_modulation.get("active")
+            and (not board.is_check())
+            and (not opp_blundered)
+            and (best_sf_mate is None)
+            and (not _clear_single_best)
+        ):
+            _u_temp_bump = _clamp(float(unified_modulation.get("moveTempBump", unified_modulation.get("move_temp_bump", 0.0)) or 0.0), 0.0, 0.14)
         if not is_winning_endgame_taper:
-            eff_temp = _clamp(eff_temp + ceiling_temp_bump * 0.45 + (0.08 if too_robotic else 0.0), 0.88, 1.38)
+            eff_temp = _clamp(eff_temp + ceiling_temp_bump * 0.45 + (0.08 if too_robotic else 0.0) + _u_temp_bump, 0.88, 1.42)
         eff_top_p = max(float(top_p or MAIA_TOP_P), MAIA_TOP_P) if not opp_blundered else 0.90
 
         p_adj = self._softmax_np(np.asarray(adj_vec, dtype=np.float64) / eff_temp)
@@ -2484,37 +2541,34 @@ class HumanLogicEngine:
         best_has_neg_mate = (meta_list[best_idx][4] is not None and meta_list[best_idx][4] < 0)
 
         if has_sf_map:
-            # v4.8.1 Hard veto for unprovoked gross hangs AND winning-position draw/mate-throw guard
+            # v4.8.1 Hard veto for unprovoked gross hangs, winning-position draw/mate-throw guard (>= +1.2), and check-dodge blunders
             is_scramble_now = secs_left < 10.0
-            is_clearly_winning = (best_sf_ev >= 3.0) or (meta_list[best_idx][4] is not None and meta_list[best_idx][4] > 0)
+            has_non_draw_alt = any(not rep_meta_list[i][3] for i in order)
             sane_human = []
             for idx in order:
+                r_cnt_c, causes_sm, causes_50, r_draw_c = rep_meta_list[idx]
+                causes_3f = (r_cnt_c >= 3)
+                if is_winning_guard and r_draw_c and has_non_draw_alt:
+                    continue
                 if idx == best_idx:
                     if not (horizon_blind_active and moves_list[idx].uci() == sf_top1_uci and len(order) > 1):
                         sane_human.append(idx)
                     continue
                 if not (best_has_neg_mate or meta_list[idx][4] is None or meta_list[idx][4] > 0):
                     continue
-                causes_sm = False
-                causes_3f = False
-                causes_50 = False
                 allows_m2 = bool(meta_list[idx][4] is not None and meta_list[idx][4] in (-1, -2))
-                if is_clearly_winning:
-                    b_chk = board.copy()
-                    b_chk.push(moves_list[idx])
-                    causes_sm = bool(b_chk.is_stalemate())
-                    causes_3f = bool(b_chk.is_repetition(3) or (hasattr(b_chk, "can_claim_threefold_repetition") and b_chk.can_claim_threefold_repetition()))
-                    causes_50 = bool(b_chk.is_fifty_moves())
                 wp_c = compute_wp_loss(best_sf_ev * 100.0, meta_list[idx][3] * 100.0)
+                if board.is_check() and wp_c > 0.16 and (best_sf_ev - meta_list[idx][3]) >= 1.2:
+                    continue
                 pm_c = float(p_raw[idx])
                 v_c = evaluate_stockfish_veto_v48(
                     best_sf_ev * 100.0,
                     meta_list[idx][3] * 100.0,
                     pm_c,
                     is_scramble_now,
-                    causes_stalemate=causes_sm,
-                    causes_threefold=causes_3f,
-                    causes_fifty_move=causes_50,
+                    causes_stalemate=(causes_sm if is_winning_guard else False),
+                    causes_threefold=(causes_3f if is_winning_guard else False),
+                    causes_fifty_move=(causes_50 if is_winning_guard else False),
                     allows_mate_in_2=allows_m2,
                 )
                 if v_c["decision"] == "HARD_VETO":
@@ -2523,6 +2577,8 @@ class HumanLogicEngine:
                     sane_human.append(idx)
             if sane_human:
                 order = sane_human
+            elif is_winning_guard and has_non_draw_alt:
+                order = [idx for idx in order if not rep_meta_list[idx][3]] or order
 
         pool_sum = sum(float(p_adj[idx]) for idx in order) or 1.0
         nuc_indices, nuc_weights, cum = [], [], 0.0
@@ -2536,12 +2592,16 @@ class HumanLogicEngine:
             if cum >= eff_top_p:
                 break
 
-        # Chống đánh như Stockfish: nếu vừa đi 3+ nước quá chuẩn mà có nước người khác an toàn -> ưu tiên đổi nhịp!
+        # Chống đánh như Stockfish: chỉ đổi sang Top-2 an toàn (không áp dụng khi bị chiếu, có mate, đang thắng lặp 2+, hoặc làm tụt >75cp / >0.085 EP)
         if (
             (not opp_blundered)
+            and (not board.is_check())
+            and (best_sf_mate is None)
             and (self._top1_streak >= 3 or too_robotic)
             and len(nuc_indices) >= 2
-            and meta_list[nuc_indices[1]][8] <= max(0.115, human_ep_cap)
+            and meta_list[nuc_indices[1]][8] <= min(0.085, human_ep_cap)
+            and meta_list[nuc_indices[1]][2] <= 0.75
+            and (not is_winning_guard or rep_meta_list[nuc_indices[1]][0] < 2)
             and (not meta_list[nuc_indices[1]][6] or meta_list[nuc_indices[1]][7])
             and self._rng.random() < 0.72
         ):
@@ -2608,6 +2668,15 @@ class HumanLogicEngine:
                         chosen_prob = float(p_raw[picked_idx])
                         flavor_label_vi = str(f_res.get("label_vi", ""))
                         break
+
+        # Final Layer-3 Anti-Draw Guard: never throw a winning game (>= +1.2 / mate) via 3-fold, stalemate, or 50-move draw
+        if is_winning_guard and rep_meta_list[picked_idx][3]:
+            non_draw_all = [i for i in order if not rep_meta_list[i][3]] or [i for i in range(len(moves_list)) if not rep_meta_list[i][3]]
+            if non_draw_all:
+                picked_idx = max(non_draw_all, key=lambda i: (float(meta_list[i][3]), float(p_raw[i])))
+                chosen_move = moves_list[picked_idx]
+                chosen_prob = float(p_raw[picked_idx])
+                flavor_label_vi = ""
 
         is_atk_ch, st_tag_ch, ch_cp_loss, ch_my_ev, ch_my_mate, _, _, _, ch_ep_loss, ch_sector, ch_exploit_bias, ch_exploit_motif = meta_list[picked_idx]
 
@@ -4337,6 +4406,130 @@ THINK_CLOCK_KALADIN_FLAT_THRESHOLD = 0.45
 THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = 0.50
 THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = 0.28
 THINK_CLOCK_KALADIN_JITTER_MS_MAX = 950
+UNIFIED_MOD_MIN_SAMPLES = 6
+UNIFIED_MOD_SCRAMBLE_SEC = 15
+UNIFIED_MOD_TEMP_BUMP_MAX = 0.24
+UNIFIED_MOD_MISTAKE_CAP_PAWNS = 0.14
+UNIFIED_MOD_DEEP_TANK_BOOST_MAX = 1.38
+
+
+def _round_to_mod(x: float, decimals: int) -> float:
+    scale = 10.0 ** decimals
+    v = math.floor(float(x) * scale + 0.5) / scale
+    return 0.0 if v == 0.0 else v
+
+
+def compute_unified_self_modulation(
+    bot_fair_play_report: dict | None,
+    target_elo: float,
+    clock_secs_left: float,
+    *,
+    is_forced_recapture: bool = False,
+    is_mate_in_1: bool = False,
+    tension: float = 0.0,
+) -> dict:
+    """
+    Pure, deterministic 1-Core -> 3-Outputs closed-loop self-modulation helper.
+    ZERO RNG calls; exact 1:1 parity with TS computeUnifiedSelfModulation().
+    """
+    elo = _clamp(float(target_elo) if math.isfinite(float(target_elo)) else 2000.0, 800.0, 3000.0)
+    clk = max(0.0, float(clock_secs_left)) if math.isfinite(float(clock_secs_left)) else 180.0
+    rep = bot_fair_play_report if isinstance(bot_fair_play_report, dict) else {}
+    eff_samples = max(0, int(math.floor(float(rep.get("effectiveSamples", 0) or 0) + 0.5)))
+    irw = rep.get("irwin") if isinstance(rep.get("irwin"), dict) else {}
+    kal = rep.get("kaladin") if isinstance(rep.get("kaladin"), dict) else {}
+    irwin_score = _clamp(float(irw.get("score", 0.0) or 0.0), 0.0, 100.0)
+    susp_score = _clamp(float(rep.get("suspicionScore", 0.0) or 0.0), 0.0, 100.0)
+    kal_score = _clamp(float(kal.get("score", 0.0) or 0.0), 0.0, 100.0)
+    k_flat = _clamp(float(kal.get("flatTimingScore", 0.0) or 0.0), 0.0, 1.0)
+    k_cluster = _clamp(float(kal.get("cadenceClusterRatio", 0.0) or 0.0), 0.0, 1.0)
+    syn_score = _clamp(float(rep.get("irwinKaladinSynergyScore", 0.0) or 0.0), 0.0, 100.0)
+    expected_irwin_band = _round_to_mod(_clamp(24.0 + ((elo - 1200.0) / 1400.0) * 32.0, 22.0, 62.0), 3)
+
+    def _neutral(reason: str) -> dict:
+        return {
+            "active": False,
+            "reason": reason,
+            "targetElo": int(math.floor(elo + 0.5)),
+            "effectiveSamples": eff_samples,
+            "expectedIrwinBand": expected_irwin_band,
+            "irwinExcess": 0.0,
+            "kaladinPressure": 0.0,
+            "synergyPressure": 0.0,
+            "moveTempBump": 0.0,
+            "mistakeToleranceBumpPawns": 0.0,
+            "preferPracticalTopK": False,
+            "deepTankBoostMult": 1.0,
+            "kaladinFlatInput": k_flat,
+            "kaladinClusterInput": k_cluster,
+            "forceHesitationEmote": False,
+            "dampingStrength": 0.0,
+        }
+
+    if clk < UNIFIED_MOD_SCRAMBLE_SEC:
+        return _neutral("time_scramble")
+    if is_forced_recapture or is_mate_in_1:
+        return _neutral("forced_or_mate")
+    if eff_samples < UNIFIED_MOD_MIN_SAMPLES:
+        return _neutral("warmup")
+
+    irwin_excess = _round_to_mod(max(0.0, irwin_score - expected_irwin_band), 3)
+    susp_excess = max(0.0, susp_score - (expected_irwin_band + 6.0))
+    quality_hot = _clamp((irwin_excess * 0.65 + susp_excess * 0.55) / 36.0, 0.0, 1.0)
+    kaladin_pressure = _round_to_mod(
+        _clamp(
+            max(
+                _clamp((k_flat - THINK_CLOCK_KALADIN_FLAT_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_FLAT_THRESHOLD), 0.0, 1.0),
+                _clamp((k_cluster - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD) / (1.0 - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD), 0.0, 1.0),
+                _clamp((kal_score - 48.0) / 42.0, 0.0, 1.0),
+            ),
+            0.0,
+            1.0,
+        ),
+        3,
+    )
+    synergy_pressure = _round_to_mod(_clamp(syn_score / 75.0, 0.0, 1.0), 3)
+    if quality_hot <= 0.0 and kaladin_pressure <= 0.0 and synergy_pressure <= 0.0:
+        return _neutral("within_band")
+
+    damping_strength = _round_to_mod(
+        _clamp(max(quality_hot, synergy_pressure * 0.85) * 0.72 + kaladin_pressure * 0.28, 0.0, 1.0),
+        3,
+    )
+    move_temp_bump = _round_to_mod(
+        _clamp(quality_hot * 0.20 + synergy_pressure * 0.06, 0.0, UNIFIED_MOD_TEMP_BUMP_MAX),
+        3,
+    )
+    mistake_tol_bump = _round_to_mod(
+        _clamp(quality_hot * 0.12 + synergy_pressure * 0.03, 0.0, UNIFIED_MOD_MISTAKE_CAP_PAWNS),
+        3,
+    )
+    prefer_practical = (irwin_excess >= 8.0) or (synergy_pressure >= 0.45)
+    deep_tank_boost = _round_to_mod(
+        _clamp(1.0 + kaladin_pressure * 0.16 + synergy_pressure * 0.24, 1.0, UNIFIED_MOD_DEEP_TANK_BOOST_MAX),
+        3,
+    )
+    ten = _clamp(float(tension or 0.0), 0.0, 1.0)
+    force_hes = (damping_strength >= 0.35) and (ten >= 0.42 or synergy_pressure >= 0.35)
+
+    return {
+        "active": True,
+        "reason": "ok",
+        "targetElo": int(math.floor(elo + 0.5)),
+        "effectiveSamples": eff_samples,
+        "expectedIrwinBand": expected_irwin_band,
+        "irwinExcess": irwin_excess,
+        "kaladinPressure": kaladin_pressure,
+        "synergyPressure": synergy_pressure,
+        "moveTempBump": move_temp_bump,
+        "mistakeToleranceBumpPawns": mistake_tol_bump,
+        "preferPracticalTopK": prefer_practical,
+        "deepTankBoostMult": deep_tank_boost,
+        "kaladinFlatInput": k_flat,
+        "kaladinClusterInput": k_cluster,
+        "forceHesitationEmote": force_hes,
+        "dampingStrength": damping_strength,
+    }
 
 WEAKNESS_MOTIFS: tuple[str, ...] = (
     "HUNG_PIECE",
@@ -4454,6 +4647,7 @@ def compute_human_think_clock_v46(
     is_quiet_position: bool = False,
     kaladin_flat_timing_score: float = 0.0,
     kaladin_cadence_cluster_ratio: float = 0.0,
+    deep_tank_boost_mult: float = 1.0,
 ) -> dict:
     """HumanThinkClock v4.6 — 4-tier Log-Normal + Deterministic PRNG, 100% parity with TS."""
     try:
@@ -4605,11 +4799,16 @@ def compute_human_think_clock_v46(
         )
         if is_deep_tank:
             mode = "CRITICAL_DEEP_TANK"
+            try:
+                _b_raw = float(deep_tank_boost_mult)
+                _deep_boost = _clamp(_b_raw, 1.0, UNIFIED_MOD_DEEP_TANK_BOOST_MAX) if math.isfinite(_b_raw) else 1.0
+            except (TypeError, ValueError):
+                _deep_boost = 1.0
             tank_mult = THINK_CLOCK_DEEP_TANK_MULT_MIN + u_tank * (
                 THINK_CLOCK_DEEP_TANK_MULT_MAX - THINK_CLOCK_DEEP_TANK_MULT_MIN
             )
             jitter = _clamp(math.exp(z_normal * (sigma * 0.45)), 0.85, 1.2)
-            tier_ms = base_ms * tank_mult * jitter
+            tier_ms = base_ms * tank_mult * jitter * (1.0 if time_scramble else _deep_boost)
             if rem_ms > THINK_CLOCK_NORMAL_CLOCK_MIN_MS:
                 tier_ms = _clamp(tier_ms, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS)
         else:

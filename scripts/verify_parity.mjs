@@ -837,6 +837,13 @@ for (const [label, reTs, rePy] of [
   ['FP_KALADIN_W_SHIFT', /export const KALADIN_W_SHIFT = ([\d.]+)/, /^KALADIN_W_SHIFT = ([\d.]+)/m],
   ['FP_FUSION_IRWIN_WEIGHT', /export const FUSION_IRWIN_WEIGHT = ([\d.]+)/, /^FUSION_IRWIN_WEIGHT = ([\d.]+)/m],
   ['FP_FUSION_KALADIN_WEIGHT', /export const FUSION_KALADIN_WEIGHT = ([\d.]+)/, /^FUSION_KALADIN_WEIGHT = ([\d.]+)/m],
+  ['FP_SYNERGY_MIN_COMPLEXITY', /export const SYNERGY_MIN_COMPLEXITY = ([\d.]+)/, /^SYNERGY_MIN_COMPLEXITY = ([\d.]+)/m],
+  ['FP_SYNERGY_MIN_GAP_CP', /export const SYNERGY_MIN_GAP_CP = (\d+)/, /^SYNERGY_MIN_GAP_CP = (\d+)/m],
+  ['FP_SYNERGY_GAP_SCALE_CP', /export const SYNERGY_GAP_SCALE_CP = (\d+)/, /^SYNERGY_GAP_SCALE_CP = (\d+)/m],
+  ['FP_SYNERGY_FAST_THRESHOLD_SEC', /export const SYNERGY_FAST_THRESHOLD_SEC = ([\d.]+)/, /^SYNERGY_FAST_THRESHOLD_SEC = ([\d.]+)/m],
+  ['FP_SYNERGY_SPEED_RATIO_REF', /export const SYNERGY_SPEED_RATIO_REF = ([\d.]+)/, /^SYNERGY_SPEED_RATIO_REF = ([\d.]+)/m],
+  ['FP_SYNERGY_FUSION_WEIGHT', /export const SYNERGY_FUSION_WEIGHT = ([\d.]+)/, /^SYNERGY_FUSION_WEIGHT = ([\d.]+)/m],
+  ['FP_SYNERGY_ALERT_THRESHOLD', /export const SYNERGY_ALERT_THRESHOLD = (\d+)/, /^SYNERGY_ALERT_THRESHOLD = (\d+)/m],
   ['FP_RISK_HIGH_THRESHOLD', /export const RISK_HIGH_THRESHOLD = (\d+)/, /^RISK_HIGH_THRESHOLD = (\d+)/m],
   ['FP_RISK_ELEVATED_THRESHOLD', /export const RISK_ELEVATED_THRESHOLD = (\d+)/, /^RISK_ELEVATED_THRESHOLD = (\d+)/m],
   ['FP_RISK_MODERATE_THRESHOLD', /export const RISK_MODERATE_THRESHOLD = (\d+)/, /^RISK_MODERATE_THRESHOLD = (\d+)/m],
@@ -941,6 +948,136 @@ if (maxFpErr > 0) {
 }
 console.log(
   `  OK  Python <-> TS FairPlayMonitor (Irwin + Kaladin) parity (P=${tsFp.full.player.riskLevel}/${tsFp.full.player.suspicionScore}%, B=${tsFp.full.bot.riskLevel}/${tsFp.full.bot.suspicionScore}%, maxErr=${maxFpErr.toExponential(2)})`
+);
+
+// 2.12) Phase 1-3 Unified Snapshot, Irwin x Kaladin Synergy & Closed-Loop Self-Modulation parity
+console.log('Checking Unified MoveFeatureSnapshot, Synergy & Self-Modulation parity...');
+for (const [label, reTs, rePy] of [
+  ['UNIFIED_MOD_MIN_SAMPLES', /export const UNIFIED_MOD_MIN_SAMPLES = (\d+)/, /^UNIFIED_MOD_MIN_SAMPLES = (\d+)/m],
+  ['UNIFIED_MOD_SCRAMBLE_SEC', /export const UNIFIED_MOD_SCRAMBLE_SEC = (\d+)/, /^UNIFIED_MOD_SCRAMBLE_SEC = (\d+)/m],
+  ['UNIFIED_MOD_TEMP_BUMP_MAX', /export const UNIFIED_MOD_TEMP_BUMP_MAX = ([\d.]+)/, /^UNIFIED_MOD_TEMP_BUMP_MAX = ([\d.]+)/m],
+  ['UNIFIED_MOD_MISTAKE_CAP_PAWNS', /export const UNIFIED_MOD_MISTAKE_CAP_PAWNS = ([\d.]+)/, /^UNIFIED_MOD_MISTAKE_CAP_PAWNS = ([\d.]+)/m],
+  ['UNIFIED_MOD_DEEP_TANK_BOOST_MAX', /export const UNIFIED_MOD_DEEP_TANK_BOOST_MAX = ([\d.]+)/, /^UNIFIED_MOD_DEEP_TANK_BOOST_MAX = ([\d.]+)/m],
+]) {
+  assertMatch(label, reTs, tsMimicry, rePy, pyBrain, Number, Number);
+}
+
+const synSamples = [
+  // Routine honest fast moves -> must NOT trigger synergy
+  { ply: 1, moveNumber: 1, side: 'player', san: 'Nxd4', uci: 'f3d4', thinkTimeMs: 420, clockSecsLeft: 170, phase: 'MIDDLEGAME', legalMoveCount: 22, tension: 0.25, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 120, isBook: false, isRecapture: true, inCheck: false, hasTimingSnapshot: true },
+  { ply: 3, moveNumber: 2, side: 'player', san: 'Nf3', uci: 'g1f3', thinkTimeMs: 650, clockSecsLeft: 169, phase: 'OPENING', legalMoveCount: 16, tension: 0.12, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 10, isBook: false, isRecapture: false, inCheck: false, hasTimingSnapshot: true },
+  { ply: 5, moveNumber: 3, side: 'player', san: 'Qh7#', uci: 'h5h7', thinkTimeMs: 380, clockSecsLeft: 168, phase: 'MIDDLEGAME', legalMoveCount: 28, tension: 0.9, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 999, isBook: false, isRecapture: false, inCheck: true, isMateIn1: true, hasTimingSnapshot: true },
+  // Suspicious fast unique Top-1 critical snipes -> MUST spike synergy
+  ...Array.from({ length: 6 }, (_, i) => ({
+    ply: i * 2 + 2,
+    moveNumber: i + 1,
+    side: 'bot',
+    san: 'Bxf7+',
+    uci: 'c4f7',
+    thinkTimeMs: 520 + (i % 2) * 80,
+    clockSecsLeft: 150 - i * 2,
+    phase: 'MIDDLEGAME',
+    legalMoveCount: 36,
+    tension: 0.88,
+    pvRank: 1,
+    cpLoss: 0,
+    epLoss: 0,
+    pv1GapCp: 165,
+    isBook: false,
+    isRecapture: false,
+    inCheck: false,
+    hasTimingSnapshot: true,
+  })),
+];
+const modCases = [
+  { name: 'warmup', rep: { effectiveSamples: 4, suspicionScore: 90, irwin: { score: 92 }, kaladin: { score: 80, flatTimingScore: 0.9, cadenceClusterRatio: 0.9 }, irwinKaladinSynergyScore: 85 }, elo: 2000, clk: 120, tension: 0.8 },
+  { name: 'within_band', rep: { effectiveSamples: 12, suspicionScore: 22, irwin: { score: 28 }, kaladin: { score: 18, flatTimingScore: 0.2, cadenceClusterRatio: 0.25 }, irwinKaladinSynergyScore: 0 }, elo: 2000, clk: 120, tension: 0.5 },
+  { name: 'hot_synergy', rep: { effectiveSamples: 14, suspicionScore: 86, irwin: { score: 84 }, kaladin: { score: 72, flatTimingScore: 0.82, cadenceClusterRatio: 0.78 }, irwinKaladinSynergyScore: 76 }, elo: 2000, clk: 120, tension: 0.75 },
+  { name: 'scramble', rep: { effectiveSamples: 14, suspicionScore: 95, irwin: { score: 95 }, kaladin: { score: 90, flatTimingScore: 0.95, cadenceClusterRatio: 0.95 }, irwinKaladinSynergyScore: 95 }, elo: 2000, clk: 11, tension: 0.8 },
+  { name: 'mate_bypass', rep: { effectiveSamples: 14, suspicionScore: 95, irwin: { score: 95 }, kaladin: { score: 90, flatTimingScore: 0.95, cadenceClusterRatio: 0.95 }, irwinKaladinSynergyScore: 95 }, elo: 2000, clk: 120, isMateIn1: true, tension: 0.8 },
+];
+
+const pySynOut = execFileSync(pyBinEarly, ['-c', `
+import ast, json, math
+import fair_play_monitor as fpm
+mon = fpm.FairPlayMonitor("syn-parity")
+for s in json.loads(${JSON.stringify(JSON.stringify(synSamples))}):
+    mon.record_move(s)
+snap = mon.snapshot()
+# Load compute_unified_self_modulation cleanly from human_logic.py AST (zero heavy deps)
+src = open("human_logic.py", encoding="utf-8").read()
+tree = ast.parse(src)
+wanted = {"THINK_CLOCK_KALADIN_FLAT_THRESHOLD","THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD","UNIFIED_MOD_MIN_SAMPLES","UNIFIED_MOD_SCRAMBLE_SEC","UNIFIED_MOD_TEMP_BUMP_MAX","UNIFIED_MOD_MISTAKE_CAP_PAWNS","UNIFIED_MOD_DEEP_TANK_BOOST_MAX","_clamp","_round_to_mod","compute_unified_self_modulation"}
+body = [n for n in tree.body if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in wanted for t in n.targets)) or (isinstance(n, ast.FunctionDef) and n.name in wanted)]
+ns = {"math": math}
+exec(compile(ast.Module(body=body, type_ignores=[]), "human_logic.py", "exec"), ns)
+mods = []
+for c in json.loads(${JSON.stringify(JSON.stringify(modCases))}):
+    mods.append(ns["compute_unified_self_modulation"](c["rep"], c["elo"], c["clk"], is_forced_recapture=bool(c.get("isForcedRecapture")), is_mate_in_1=bool(c.get("isMateIn1")), tension=float(c.get("tension", 0.0))))
+print(json.dumps({"snap": snap, "mods": mods}))
+`], { encoding: 'utf8' });
+
+const _synTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-syn-'));
+let tsSynOut = '';
+try {
+  const fpUrl = pathToFileURL(path.resolve('src/engine/fairPlayMonitor.ts')).href;
+  const hmUrl = pathToFileURL(path.resolve('src/engine/humanMimicry.ts')).href;
+  const synScript = `
+    import { FairPlayMonitor } from ${JSON.stringify(fpUrl)};
+    import { computeUnifiedSelfModulation } from ${JSON.stringify(hmUrl)};
+    const mon = new FairPlayMonitor('syn-parity');
+    for (const s of ${JSON.stringify(synSamples)}) mon.recordMove(s);
+    const snap = mon.snapshot();
+    const mods = ${JSON.stringify(modCases)}.map((c) => computeUnifiedSelfModulation(c.rep, c.elo, c.clk, { isForcedRecapture: Boolean(c.isForcedRecapture), isMateIn1: Boolean(c.isMateIn1), tension: c.tension ?? 0 }));
+    console.log(JSON.stringify({ snap, mods }));
+  `;
+  const synPath = path.join(_synTmpDir, '_syn.mjs');
+  fs.writeFileSync(synPath, synScript, 'utf8');
+  const _tsxCli = path.join('node_modules', 'tsx', 'dist', 'cli.mjs');
+  tsSynOut = fs.existsSync(_tsxCli)
+    ? execFileSync(process.execPath, [_tsxCli, synPath], { encoding: 'utf8' })
+    : execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'tsx', synPath], { encoding: 'utf8', shell: process.platform === 'win32' });
+} finally {
+  fs.rmSync(_synTmpDir, { recursive: true, force: true });
+}
+const pySyn = JSON.parse(pySynOut);
+const tsSyn = JSON.parse(tsSynOut);
+let maxSynErr = 0;
+for (const side of ['player', 'bot']) {
+  const a = pySyn.snap[side];
+  const b = tsSyn.snap[side];
+  if (a.synergyTriggered !== b.synergyTriggered || a.hasSnapshotData !== b.hasSnapshotData || a.synergyHits !== b.synergyHits) {
+    throw new Error(`[PARITY] Synergy ${side} bool/hit mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+  }
+  maxSynErr = Math.max(
+    maxSynErr,
+    Math.abs(a.irwinKaladinSynergyScore - b.irwinKaladinSynergyScore),
+    Math.abs(a.suspicionScore - b.suspicionScore),
+    Math.abs(a.humanLikenessScore - b.humanLikenessScore),
+  );
+}
+for (let i = 0; i < modCases.length; i++) {
+  const a = pySyn.mods[i];
+  const b = tsSyn.mods[i];
+  if (a.active !== b.active || a.reason !== b.reason || a.preferPracticalTopK !== b.preferPracticalTopK || a.forceHesitationEmote !== b.forceHesitationEmote) {
+    throw new Error(`[PARITY] UnifiedMod case=${modCases[i].name} mismatch: PY=${JSON.stringify(a)} TS=${JSON.stringify(b)}`);
+  }
+  maxSynErr = Math.max(
+    maxSynErr,
+    Math.abs(a.moveTempBump - b.moveTempBump),
+    Math.abs(a.mistakeToleranceBumpPawns - b.mistakeToleranceBumpPawns),
+    Math.abs(a.deepTankBoostMult - b.deepTankBoostMult),
+    Math.abs(a.dampingStrength - b.dampingStrength),
+    Math.abs(a.irwinExcess - b.irwinExcess),
+    Math.abs(a.kaladinPressure - b.kaladinPressure),
+    Math.abs(a.synergyPressure - b.synergyPressure),
+  );
+}
+if (maxSynErr > 0 || tsFp.full.bot.irwinKaladinSynergyScore !== 0 || tsSyn.snap.player.irwinKaladinSynergyScore !== 0 || tsSyn.snap.bot.irwinKaladinSynergyScore < 40) {
+  throw new Error(`[PARITY] Synergy/Modulation failed: maxSynErr=${maxSynErr} legacySyn=${tsFp.full.bot.irwinKaladinSynergyScore} pSyn=${tsSyn.snap.player.irwinKaladinSynergyScore} bSyn=${tsSyn.snap.bot.irwinKaladinSynergyScore}`);
+}
+console.log(
+  `  OK  Python <-> TS Unified Snapshot, Synergy & Self-Modulation parity (P=${tsSyn.snap.player.irwinKaladinSynergyScore}, B=${tsSyn.snap.bot.irwinKaladinSynergyScore}, legacy=0, maxErr=${maxSynErr.toExponential(2)})`
 );
 
 // 3) Verify every generated .py file from pythonSuiteGenerator.ts passes ast.parse

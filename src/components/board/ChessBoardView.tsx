@@ -22,6 +22,12 @@ export interface BoardCircle {
   sketchProgress?: number; // 0..1 progressive lasso reveal synchronized with cursor
 }
 
+export interface QueuedPremoveItem {
+  from: Square;
+  to: Square;
+  promotion?: PieceSymbol;
+}
+
 interface ChessBoardViewProps {
   fen: string;
   orientation: Color;
@@ -37,6 +43,9 @@ interface ChessBoardViewProps {
   intentTrigger?: string;
   hangingSquares: Square[];
   onPlayerMove: (from: Square, to: Square, promotion?: PieceSymbol) => void;
+  premoveQueue?: QueuedPremoveItem[];
+  onQueuePremove?: (from: Square, to: Square, promotion?: PieceSymbol) => void;
+  onClearPremoves?: () => void;
   overlayChildren?: React.ReactNode;
 }
 
@@ -66,19 +75,43 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
   intentTrigger = 'none',
   hangingSquares,
   onPlayerMove,
+  premoveQueue = [],
+  onQueuePremove,
+  onClearPremoves,
   overlayChildren,
 }) => {
   const [selectedSq, setSelectedSq] = useState<Square | null>(null);
+  const [premoveSelectedSq, setPremoveSelectedSq] = useState<Square | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{ from: Square; to: Square } | null>(null);
   const [playerArrows, setPlayerArrows] = useState<BoardArrow[]>([]);
   const [playerCircles, setPlayerCircles] = useState<BoardCircle[]>([]);
   const rightDragFromRef = useRef<Square | null>(null);
+  const lastMoveSigRef = useRef<string>('');
 
   useEffect(() => {
-    // Clear player right-click drawings automatically when a new move is played
-    setPlayerArrows([]);
-    setPlayerCircles([]);
-  }, [lastMove?.from, lastMove?.to, fen]);
+    // Clear player right-click drawings only when an actual move happens (never mid-animation)
+    const sig = lastMove ? `${lastMove.from}-${lastMove.to}` : '';
+    if (sig && sig !== lastMoveSigRef.current) {
+      lastMoveSigRef.current = sig;
+      setPlayerArrows([]);
+      setPlayerCircles([]);
+      setPremoveSelectedSq(null);
+    }
+  }, [lastMove]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedSq(null);
+        setPremoveSelectedSq(null);
+        setPlayerArrows([]);
+        setPlayerCircles([]);
+        onClearPremoves?.();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClearPremoves]);
 
   const chess = useMemo(() => new Chess(fen), [fen]);
   const board = chess.board();
@@ -112,6 +145,15 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
 
   const hangingSet = useMemo(() => new Set(hangingSquares), [hangingSquares]);
 
+  const premoveSquares = useMemo(() => {
+    const s = new Set<Square>();
+    for (const pm of premoveQueue) {
+      s.add(pm.from);
+      s.add(pm.to);
+    }
+    return s;
+  }, [premoveQueue]);
+
   const handleSquareClick = (sq: Square) => {
     if (playerArrows.length > 0 || playerCircles.length > 0) {
       setPlayerArrows([]);
@@ -119,6 +161,20 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
     }
     if (!isPlayerTurn || isThinking) {
       setSelectedSq(null);
+      if (onQueuePremove && premoveQueue.length < 3) {
+        if (premoveSelectedSq && premoveSelectedSq !== sq) {
+          onQueuePremove(premoveSelectedSq, sq);
+          setPremoveSelectedSq(null);
+          return;
+        }
+        const piece = chess.get(sq);
+        const queuedDest = premoveQueue.some((pm) => pm.to === sq);
+        if ((piece && piece.color === playerColor) || queuedDest) {
+          setPremoveSelectedSq(sq === premoveSelectedSq ? null : sq);
+          return;
+        }
+      }
+      setPremoveSelectedSq(null);
       return;
     }
 
@@ -212,7 +268,8 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
               const sq = `${FILES[cIdx]}${RANKS[rIdx]}` as Square;
               const isLight = (rIdx + cIdx) % 2 === 0;
               const cell = board[rIdx][cIdx];
-              const isSelected = selectedSq === sq;
+              const isSelected = selectedSq === sq || premoveSelectedSq === sq;
+              const isQueuedPremoveSq = premoveSquares.has(sq);
               const isLast = lastMove && (lastMove.from === sq || lastMove.to === sq);
               const isLegalDest = legalMovesFromSelected.has(sq);
               const isCheckedKing = kingInCheckSq === sq;
@@ -220,7 +277,9 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
               const hasBadge = lastMoveBadge && lastMoveBadge.square === sq;
 
               let bgColor = isLight ? '#e8e4da' : '#6f7c8a';
-              if (isSelected) {
+              if (isQueuedPremoveSq) {
+                bgColor = isLight ? '#e9d5ff' : '#7e22ce';
+              } else if (isSelected) {
                 bgColor = isLight ? '#c7d2fe' : '#6366f1';
               } else if (isLast) {
                 bgColor = isLight ? '#dde1ee' : '#8592ad';
@@ -247,10 +306,13 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
                       const fromSq = rightDragFromRef.current;
                       rightDragFromRef.current = null;
                       if (fromSq === sq) {
+                        if (premoveQueue.length > 0 && isThinking && !isPlayerTurn) {
+                          onClearPremoves?.();
+                        }
                         setPlayerCircles((prev) =>
                           prev.some((c) => c.square === sq)
                             ? prev.filter((c) => c.square !== sq)
-                            : [...prev, { square: sq, color: '#F59E0B' }]
+                            : [...prev, { square: sq, color: '#F59E0B', kind: 'player' }]
                         );
                       } else {
                         setPlayerArrows((prev) =>
@@ -332,8 +394,16 @@ export const ChessBoardView: React.FC<ChessBoardViewProps> = ({
         </div>
 
         {/* SVG Tactical / Intent Arrows & Target Circles (Streamer multi-ply style) */}
-        {(arrows.length > 0 || playerArrows.length > 0 || circles.length > 0 || playerCircles.length > 0) && (() => {
-          const allArrows = [...arrows, ...playerArrows];
+        {(arrows.length > 0 || playerArrows.length > 0 || premoveQueue.length > 0 || circles.length > 0 || playerCircles.length > 0) && (() => {
+          const premoveOverlayArrows: BoardArrow[] = premoveQueue.map((pm, i) => ({
+            from: pm.from,
+            to: pm.to,
+            color: i === 0 ? '#A855F7' : '#C084FC',
+            dashed: true,
+            label: premoveQueue.length > 1 ? `P${i + 1}` : undefined,
+            step: i + 1,
+          }));
+          const allArrows = [...arrows, ...premoveOverlayArrows, ...playerArrows];
           const uniqueColors = Array.from(new Set(allArrows.map((a) => a.color)));
           const markerIdForColor = (color: string) => `arrow-head-${color.replace(/[^a-zA-Z0-9]/g, '')}`;
           return (

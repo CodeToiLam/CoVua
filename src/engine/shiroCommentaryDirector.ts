@@ -362,12 +362,63 @@ export class ShiroCommentaryDirector {
   }
 }
 
+export interface FewShotExampleV47 {
+  tier: string;
+  facet: string;
+  fact: string;
+  reply: string;
+}
+
+/**
+ * Deterministic few-shot rotation helper: prioritizes examples matching active
+ * tier/facet, then deterministically shuffles the remainder via rotationSeed.
+ */
+export function selectRotatedFewShot(params: {
+  lang: CommentaryLang;
+  tier: CommentaryTier;
+  facet: CommentaryFacet;
+  rotationSeed: number;
+  maxExamples?: number;
+}): FewShotExampleV47[] {
+  const pool = [...SHIRO_DIALOGUE_BANK_V47.fewShot[params.lang]] as FewShotExampleV47[];
+  const k = Math.max(1, Math.min(pool.length, params.maxExamples ?? 4));
+  let s = (Math.trunc(params.rotationSeed) >>> 0) || 1;
+  const nextRand = () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 0x100000000;
+  };
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1)) % (i + 1);
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  const scored = pool.map((ex, idx) => ({
+    ex,
+    idx,
+    score: (ex.tier === params.tier ? 2 : 0) + (ex.facet === params.facet ? 1 : 0),
+  }));
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return scored.slice(0, k).map((item) => item.ex);
+}
+
 export function buildV47SystemPrompt(params: {
   lang: CommentaryLang;
   tier: CommentaryTier;
   facet: CommentaryFacet;
+  rotationSeed?: number;
+  maxExamples?: number;
 }): string {
-  const examples = SHIRO_DIALOGUE_BANK_V47.fewShot[params.lang];
+  const examples =
+    params.rotationSeed !== undefined
+      ? selectRotatedFewShot({
+          lang: params.lang,
+          tier: params.tier,
+          facet: params.facet,
+          rotationSeed: params.rotationSeed,
+          maxExamples: params.maxExamples,
+        })
+      : SHIRO_DIALOGUE_BANK_V47.fewShot[params.lang];
   const exLines = examples
     .map((e) => `[${e.tier} | ${e.facet}] ${e.fact} -> ${e.reply}`)
     .join('\n');

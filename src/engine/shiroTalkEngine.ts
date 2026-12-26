@@ -27,6 +27,10 @@ export const FAILOVER_HTTP_STATUSES = new Set<number>([202, 429, 500, 502, 503, 
 export const SHIRO_HARD_TIMEOUT_MS = 3500;
 export const SHIRO_MOVE_WAIT_BUDGET_MS = 1800;
 export const SHIRO_ASYNC_TALK_TIMEOUT_MS = 4500;
+export const LOCAL_LLM_PROBE_TIMEOUT_MS = 1500;
+export const LOCAL_LLM_TTFT_TIMEOUT_MS = 5500;
+export const LOCAL_LLM_HARD_TIMEOUT_MS = 6000;
+export const RECENT_LINES_BUFFER_SIZE = 20;
 export const SHIRO_MOVE_FIRST_CLOCK_SEC = 60;
 export const SHIRO_MIN_NATURAL_MS = 800;
 export const SHIRO_LOW_CLOCK_BYPASS_SEC = 15;
@@ -1175,6 +1179,7 @@ export function estimatePromptTokens(payload: ShiroNimPayload): number {
 
 export interface ParsedSseEvent {
   delta?: string;
+  model?: string;
   fallback?: boolean;
   reason?: string;
   done: boolean;
@@ -1188,10 +1193,12 @@ export function parseSseDeltaChunk(rawLine: string): ParsedSseEvent {
   try {
     const obj = JSON.parse(body) as {
       delta?: unknown;
+      model?: unknown;
       fallback?: unknown;
       reason?: unknown;
       choices?: Array<{ delta?: { content?: unknown }; message?: { content?: unknown } }>;
     };
+    const modelName = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined;
     if (obj.fallback === true) {
       return {
         fallback: true,
@@ -1200,14 +1207,18 @@ export function parseSseDeltaChunk(rawLine: string): ParsedSseEvent {
       };
     }
     if (typeof obj.delta === 'string' && obj.delta.length > 0) {
-      return { delta: obj.delta, done: false };
+      return modelName ? { delta: obj.delta, model: modelName, done: false } : { delta: obj.delta, done: false };
     }
     const c0 = obj.choices?.[0];
     if (typeof c0?.delta?.content === 'string' && c0.delta.content.length > 0) {
-      return { delta: c0.delta.content, done: false };
+      return modelName
+        ? { delta: c0.delta.content, model: modelName, done: false }
+        : { delta: c0.delta.content, done: false };
     }
     if (typeof c0?.message?.content === 'string' && c0.message.content.length > 0) {
-      return { delta: c0.message.content, done: false };
+      return modelName
+        ? { delta: c0.message.content, model: modelName, done: false }
+        : { delta: c0.message.content, done: false };
     }
   } catch {
     // Ignore partial/invalid SSE lines
@@ -1805,20 +1816,29 @@ export function buildOfflineShiroReply(params: {
 export interface StreamShiroThoughtResult {
   text: string;
   usedLlm: boolean;
+  source: 'local' | 'offline';
+  modelName?: string;
   fallbackReason: string;
   elapsedMs: number;
   hasHesitate?: boolean;
 }
 
 export async function streamShiroThought(params: {
-  context: ShiroChatContext;
+  context: ShiroChatContext & {
+    recentLines?: string[];
+    moveSan?: string;
+    evalDeltaCp?: number;
+    clockSecsLeft?: number;
+    tacticalMotif?: string;
+    rotationSeed?: number;
+  };
   offlineFallbackText: string;
   onDelta?: (delta: string, fullSoFar: string) => void;
   timeoutMs?: number;
   externalSignal?: AbortSignal;
 }): Promise<StreamShiroThoughtResult> {
   const t0 = Date.now();
-  const hardTimeout = Math.max(800, Math.min(SHIRO_ASYNC_TALK_TIMEOUT_MS, params.timeoutMs ?? SHIRO_ASYNC_TALK_TIMEOUT_MS));
+  const hardTimeout = Math.max(800, Math.min(LOCAL_LLM_HARD_TIMEOUT_MS, params.timeoutMs ?? LOCAL_LLM_HARD_TIMEOUT_MS));
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort('timeout_deadline'), hardTimeout);
 
@@ -1873,6 +1893,7 @@ export async function streamShiroThought(params: {
       return {
         text: fallbackParsed.cleanText,
         usedLlm: false,
+        source: 'offline',
         fallbackReason: `http_${resp.status}`,
         elapsedMs: Date.now() - t0,
         hasHesitate: fallbackParsed.hasHesitate,
@@ -1888,6 +1909,7 @@ export async function streamShiroThought(params: {
           return {
             text: fallbackParsed.cleanText,
             usedLlm: false,
+            source: 'offline',
             fallbackReason: 'en_lang_guard',
             elapsedMs: Date.now() - t0,
             hasHesitate: fallbackParsed.hasHesitate,
@@ -1898,6 +1920,7 @@ export async function streamShiroThought(params: {
         return {
           text: outTxt,
           usedLlm: true,
+          source: 'local',
           fallbackReason: '',
           elapsedMs: Date.now() - t0,
           hasHesitate: cleaned.hasHesitate,
@@ -1906,6 +1929,7 @@ export async function streamShiroThought(params: {
       return {
         text: fallbackParsed.cleanText,
         usedLlm: false,
+        source: 'offline',
         fallbackReason: data.reason || 'missing_api_key',
         elapsedMs: Date.now() - t0,
         hasHesitate: fallbackParsed.hasHesitate,
@@ -1916,6 +1940,7 @@ export async function streamShiroThought(params: {
       return {
         text: fallbackParsed.cleanText,
         usedLlm: false,
+        source: 'offline',
         fallbackReason: 'no_stream_body',
         elapsedMs: Date.now() - t0,
         hasHesitate: fallbackParsed.hasHesitate,
@@ -1925,6 +1950,7 @@ export async function streamShiroThought(params: {
     reader = resp.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
+    let detectedModel = '';
 
     while (true) {
       if (Date.now() - t0 >= hardTimeout || controller.signal.aborted) {
@@ -1943,6 +1969,7 @@ export async function streamShiroThought(params: {
 
       for (const line of lines) {
         const ev = parseSseDeltaChunk(line);
+        if (ev.model) detectedModel = ev.model;
         if (ev.delta) {
           fullText += ev.delta;
           const partial = extractHesitateMarker(stripThinkingBlocks(fullText, { hidePartialTag: true }));
@@ -1970,6 +1997,7 @@ export async function streamShiroThought(params: {
         return {
           text: fallbackParsed.cleanText,
           usedLlm: false,
+          source: 'offline',
           fallbackReason: 'en_lang_guard',
           elapsedMs: Date.now() - t0,
           hasHesitate: fallbackParsed.hasHesitate,
@@ -1978,6 +2006,8 @@ export async function streamShiroThought(params: {
       return {
         text: cleanOut(parsedFull.cleanText),
         usedLlm: true,
+        source: 'local',
+        modelName: detectedModel || undefined,
         fallbackReason: fallbackReason === 'timeout_deadline' || fallbackReason === 'timeout_3_5s' ? 'truncated_timeout' : '',
         elapsedMs: Date.now() - t0,
         hasHesitate: parsedFull.hasHesitate,
@@ -1986,6 +2016,7 @@ export async function streamShiroThought(params: {
     return {
       text: fallbackParsed.cleanText,
       usedLlm: false,
+      source: 'offline',
       fallbackReason: fallbackReason || 'empty_stream',
       elapsedMs: Date.now() - t0,
       hasHesitate: fallbackParsed.hasHesitate,
@@ -2002,6 +2033,7 @@ export async function streamShiroThought(params: {
       return {
         text: cleanOut(parsedFull.cleanText),
         usedLlm: true,
+        source: 'local',
         fallbackReason: isAbort ? 'truncated_timeout' : 'stream_interrupted',
         elapsedMs: Date.now() - t0,
         hasHesitate: parsedFull.hasHesitate,
@@ -2010,6 +2042,7 @@ export async function streamShiroThought(params: {
     return {
       text: fallbackParsed.cleanText,
       usedLlm: false,
+      source: 'offline',
       fallbackReason: isAbort ? 'timeout_deadline' : 'network_error',
       elapsedMs: Date.now() - t0,
       hasHesitate: fallbackParsed.hasHesitate,

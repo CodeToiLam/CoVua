@@ -13,17 +13,19 @@
     "accentCandidate": "#f59e0b"
   },
   "layout": {
-    "iconRailWidthPx": 52,
-    "rightPanelWidthPx": 360,
+    "iconRailWidthPx": 46,
+    "rightPanelWidthPx": 344,
     "evalBarWidthPx": 12,
     "overlayFrameRadiusPx": 12,
-    "overlayTitleBarHeightPx": 36,
+    "overlayTitleBarHeightPx": 34,
     "overlayDrawerWidthPx": 340,
-    "overlayAvatarSizePx": 56,
+    "overlayAvatarSizePx": 52,
     "overlayDefaultOpacity": 0.92,
     "overlayMinOpacity": 0.45,
     "overlayMaxOpacity": 1.0,
-    "cardRadiusPx": 10
+    "cardRadiusPx": 10,
+    "singleSlotPagedSidebar": true,
+    "sidebarPages": 3
   },
   "arrows": {
     "strokePx": 7,

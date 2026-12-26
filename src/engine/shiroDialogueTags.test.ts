@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  autoInjectKatanaTags,
   buildTypewriterTimeline,
   decorateOfflineDialogue,
   getFacetBlipProfile,
@@ -71,6 +72,25 @@ describe('Katana ZERO Dialogue Tags & Stripper', () => {
 
     const longPartial = parseDialogueTags('Check out this move [unclosed_super_long_hallucinated_tag_from_local_llm', true);
     assert.equal(longPartial.map((s) => s.text).join(''), 'Check out this move ');
+  });
+
+  it('autoInjectKatanaTags highlights plain-text moves/hype while preserving existing tags', () => {
+    const plain = 'Sharp Qxf7+ blunder on the board!';
+    const styled = autoInjectKatanaTags(plain, 'TRICKSTER', { eventKind: 'blunder' });
+    assert.ok(styled.includes('[shake]') || styled.includes('[accent]'));
+    assert.equal(stripDialogueTags(styled), plain);
+
+    const already = '[wave]Easy tempo~[/wave]';
+    assert.equal(autoInjectKatanaTags(already, 'TRICKSTER'), already);
+
+    const calm = 'Holding the center steadily right now.';
+    const calmStyled = autoInjectKatanaTags(calm, 'COLD_PRODIGY');
+    assert.equal(calmStyled, calm);
+    assert.equal(/\[(?:slow|pause|wave|shake|glitch)\]/i.test(calmStyled), false);
+
+    const calmMove = 'Developing Nf3 keeps things flexible.';
+    const calmMoveStyled = autoInjectKatanaTags(calmMove, 'TRICKSTER');
+    assert.equal(calmMoveStyled, 'Developing [accent]Nf3[/accent] keeps things flexible.');
   });
 
   it('supports [fast], [slow], [whisper], [accent] and punctuation pacing', () => {

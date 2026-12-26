@@ -5,6 +5,7 @@ export type KatanaTagEffect =
   | 'shake'
   | 'wave'
   | 'glitch'
+  | 'slam'
   | 'whisper'
   | 'accent'
   | 'pause';
@@ -17,10 +18,10 @@ export interface DialogueSegment {
   speed?: KatanaSpeedMode;
 }
 
-const KNOWN_OPEN_TAGS = ['shake', 'wave', 'glitch', 'whisper', 'accent', 'fast', 'slow'] as const;
+const KNOWN_OPEN_TAGS = ['shake', 'wave', 'glitch', 'slam', 'whisper', 'accent', 'fast', 'slow'] as const;
 type KnownTag = (typeof KNOWN_OPEN_TAGS)[number];
 
-const KATANA_TOKEN_RE = /(\[(?:\/)?(?:shake|wave|glitch|whisper|accent|fast|slow)\]|\[pause\])/gi;
+const KATANA_TOKEN_RE = /(\[(?:\/)?(?:shake|wave|glitch|slam|whisper|accent|fast|slow)\]|\[pause\])/gi;
 const UNKNOWN_TAG_RE = /\[(?:\/)?[a-z_][a-z0-9_=#\-\s]{0,24}\]/gi;
 const TRAILING_PARTIAL_TAG_RE = /\[[^\]]*$/;
 
@@ -115,6 +116,7 @@ export function parseDialogueTags(input: string, isStreaming = false): DialogueS
         tag === 'shake' ||
         tag === 'wave' ||
         tag === 'glitch' ||
+        tag === 'slam' ||
         tag === 'whisper' ||
         tag === 'accent'
       ) {
@@ -147,6 +149,7 @@ export function parseDialogueTags(input: string, isStreaming = false): DialogueS
 export interface TypewriterChar {
   ch: string;
   effect: Exclude<KatanaTagEffect, 'pause'>;
+  speed?: KatanaSpeedMode;
   delayMs: number;
 }
 
@@ -171,9 +174,9 @@ export function buildTypewriterTimeline(
     }
     const stepBase =
       seg.speed === 'fast'
-        ? Math.max(8, Math.round(baseDelayMs * 0.55))
+        ? Math.max(8, Math.round(baseDelayMs * 0.45))
         : seg.speed === 'slow'
-          ? Math.max(24, Math.round(baseDelayMs * 2.1))
+          ? Math.max(38, Math.round(baseDelayMs * 2.9))
           : baseDelayMs;
     const chars = Array.from(seg.text);
     for (let i = 0; i < chars.length; i++) {
@@ -190,11 +193,12 @@ export function buildTypewriterTimeline(
       const isCommaPause = (ch === ',' || ch === ';' || ch === '—') && i < chars.length - 1;
       let delayMs = stepBase;
       if (isEllipsisEnd) delayMs = pauseDelayMs;
-      else if (isSentenceStop && baseDelayMs > 0) delayMs = Math.max(stepBase, Math.round(pauseDelayMs * 0.78));
-      else if (isCommaPause && baseDelayMs > 0) delayMs = Math.max(stepBase, Math.round(pauseDelayMs * 0.42));
+      else if (isSentenceStop && baseDelayMs > 0) delayMs = Math.max(stepBase, Math.round(pauseDelayMs * 0.85));
+      else if (isCommaPause && baseDelayMs > 0) delayMs = Math.max(stepBase, Math.round(pauseDelayMs * 0.48));
       out.push({
         ch,
         effect: seg.effect,
+        speed: seg.speed ?? 'normal',
         delayMs,
       });
     }
@@ -222,6 +226,94 @@ export function getFacetBlipProfile(facet: ShiroFacet): {
     default:
       return { freqHz: 540, durationMs: 20, wave: 'sine', jitterHz: 60 };
   }
+}
+
+const CHESS_SAN_TOKEN_RE = /\b(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#])\b/g;
+const HYPE_WORD_RE = /\b(checkmate|mate in \d+|blunder|free queen|hanging|brilliant|gotcha|no escape|check!|chiếu hết|chiếu|bắt đôi|treo quân|dâng hậu|lật kèo|!!)([!?]*)/gi;
+const EXISTING_TAG_RE = /\[(?:shake|wave|glitch|slam|whisper|accent|fast|slow|pause)\]/i;
+
+/**
+ * Automatically injects tasteful Katana ZERO kinetic tags onto plain Local-AI
+ * or bank text for the LOCAL UI Coach Bubble (never used for Lichess public chat).
+ * Preserves already-tagged dialogue verbatim.
+ */
+export function autoInjectKatanaTags(
+  text: string,
+  facet: ShiroFacet,
+  opts?: { tier?: string; eventKind?: 'blunder' | 'check' | 'mate' | 'sweet_trap' | 'interrupt' | 'quiet' }
+): string {
+  const raw = sanitizeLocalAiDialogue(String(text || '').trim());
+  if (!raw) return '';
+  if (EXISTING_TAG_RE.test(raw)) return raw;
+
+  const isOverdrive = opts?.tier === 'OVERDRIVE_HYPE' || facet === 'YANDERE_BERSERK';
+  const eventKind = opts?.eventKind ?? 'quiet';
+  const isPeak = isOverdrive || eventKind === 'blunder' || eventKind === 'check' || eventKind === 'mate' || eventKind === 'sweet_trap' || eventKind === 'interrupt';
+
+  // Routine / quiet lines: clean white text, at most 1 subtle [accent] on a concrete SAN move.
+  if (!isPeak) {
+    const sanMatch = raw.match(CHESS_SAN_TOKEN_RE);
+    if (sanMatch && sanMatch[0]) {
+      const m = sanMatch[0];
+      const idx = raw.indexOf(m);
+      const tag = m.endsWith('#') ? 'slam' : 'accent';
+      return `${raw.slice(0, idx)}[${tag}]${m}[/${tag}]${raw.slice(idx + m.length)}`;
+    }
+    if (/!!|checkmate|chiếu hết/i.test(raw)) {
+      const hypeMatch = raw.match(HYPE_WORD_RE);
+      if (hypeMatch && hypeMatch[0]) {
+        const m = hypeMatch[0];
+        const idx = raw.indexOf(m);
+        return `${raw.slice(0, idx)}[slam]${m}[/slam]${raw.slice(idx + m.length)}`;
+      }
+    }
+    return raw;
+  }
+
+  let styled = raw;
+  // 1) Highlight sharp chess tactical keywords / exclamations
+  let hypeHits = 0;
+  styled = styled.replace(HYPE_WORD_RE, (m) => {
+    hypeHits += 1;
+    if (hypeHits > 2) return m;
+    if (/checkmate|chiếu hết|free queen|dâng hậu|!!/i.test(m)) {
+      return `[slam]${m}[/slam]`;
+    }
+    if (isOverdrive || eventKind === 'blunder' || eventKind === 'check' || /blunder/i.test(m)) {
+      return `[shake]${m}[/shake]`;
+    }
+    return `[accent]${m}[/accent]`;
+  });
+
+  // 2) Accent the first concrete chess SAN move token if not already inside a tag
+  if (!styled.includes('[accent]') && !styled.includes('[shake]') && !styled.includes('[slam]')) {
+    let sanHit = false;
+    styled = styled.replace(CHESS_SAN_TOKEN_RE, (m) => {
+      if (sanHit) return m;
+      sanHit = true;
+      return m.endsWith('#') ? `[slam]${m}[/slam]` : m.endsWith('+') ? `[shake]${m}[/shake]` : `[accent]${m}[/accent]`;
+    });
+  } else {
+    let sanHit = false;
+    styled = styled.replace(CHESS_SAN_TOKEN_RE, (m) => {
+      if (sanHit || styled.includes(`[shake]${m}[/shake]`) || styled.includes(`[slam]${m}[/slam]`) || styled.includes(`[accent]${m}[/accent]`)) return m;
+      sanHit = true;
+      return `[accent]${m}[/accent]`;
+    });
+  }
+
+  // 3) If still untagged on a genuine peak moment, apply emotional combo
+  if (!EXISTING_TAG_RE.test(styled)) {
+    return decorateOfflineDialogue(styled, facet, eventKind);
+  }
+  // Add dramatic breath pause & slow-to-sharp emotional combo on Overdrive / blunder / check lines
+  if (isOverdrive && !styled.includes('[pause]') && /!\s/.test(styled)) {
+    styled = styled.replace(/(!)\s+/, '$1 [pause] ');
+  }
+  if ((isOverdrive || eventKind === 'blunder' || eventKind === 'check') && !styled.includes('[slow]')) {
+    styled = styled.replace(/^([^\[,!?.]{6,26}?)\s+(\[(?:shake|slam)\])/, '[slow]$1[/slow] [pause] $2');
+  }
+  return styled;
 }
 
 /**

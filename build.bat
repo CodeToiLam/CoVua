@@ -175,6 +175,11 @@ echo [DONG GOI] Dang bien dich ChessAssistant.exe (Shiro v4.8.1 + Stickers + qwe
     --hidden-import "shiro_commentary_director" ^
     --hidden-import "shiro_lichess_gate" ^
     --hidden-import "fair_play_monitor" ^
+    --hidden-import "fair_play_baseline" ^
+    --hidden-import "config_store" ^
+    --hidden-import "overlay_widgets" ^
+    --hidden-import "auto_player" ^
+    --hidden-import "engine_core" ^
     --hidden-import "generate_phantom_icon" ^
     --hidden-import "sqlite3" ^
     --exclude-module "torch" ^

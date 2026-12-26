@@ -86,15 +86,16 @@
   animation: shiro-sticker-swap 0.22s cubic-bezier(0.22, 1, 0.36, 1) 1;
 }
 
-/* Katana ZERO inspired dialogue box — Dark Zinc slate, subtle scanlines, calm kinetic text */
+/* Katana ZERO inspired dialogue box — crisp Dark Zinc slate, clean neon rail, shatter-ready */
 .shiro-katana-box {
   position: relative;
-  background-color: #121215;
+  background-color: #0e0e12;
   border: 1px solid #27272a;
   border-left: 3px solid var(--accent, #6366f1);
   border-radius: 4px 10px 10px 4px;
   clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
   overflow: hidden;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 
 .shiro-katana-box::before {
@@ -105,51 +106,91 @@
   background-image: repeating-linear-gradient(
     to bottom,
     transparent 0px,
-    transparent 2px,
-    rgba(255, 255, 255, 0.018) 3px
+    transparent 3px,
+    rgba(255, 255, 255, 0.012) 4px
   );
   z-index: 0;
 }
 
 .shiro-katana-box-yandere {
-  border-color: rgba(239, 68, 68, 0.42);
+  border-color: rgba(239, 68, 68, 0.48);
   border-left-color: #ef4444;
-  background-color: #181113;
+  background-color: #160f12;
 }
 
-/* Smooth Askiisoft-style wave: gentle ripple, zero eye strain */
+.shiro-katana-box-redzone {
+  border-color: rgba(239, 68, 68, 0.65);
+  border-left-color: #ef4444;
+}
+
+/* Smooth per-character wave float */
 @keyframes shiro-text-wave {
   0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-1.8px); }
+  50% { transform: translateY(-4px); }
 }
 
-/* Restrained micro-tremor for emphasized words ONLY (no violent whole-box vibration) */
+/* Fear/tension independent per-character shake jitter + subtle tilt */
 @keyframes shiro-text-shake {
-  0% { transform: translate(0px, 0px); }
-  25% { transform: translate(-0.6px, 0.45px); }
-  50% { transform: translate(0.6px, -0.45px); }
-  75% { transform: translate(-0.4px, -0.35px); }
-  100% { transform: translate(0px, 0px); }
+  0% { transform: translate(0px, 0px) rotate(0deg); }
+  16% { transform: translate(-2.2px, 1.6px) rotate(-3deg); }
+  33% { transform: translate(2.3px, -1.8px) rotate(2.8deg); }
+  50% { transform: translate(-1.9px, -1.5px) rotate(-2.2deg); }
+  66% { transform: translate(1.8px, 1.8px) rotate(2.1deg); }
+  83% { transform: translate(-1.2px, 1px) rotate(-1.4deg); }
+  100% { transform: translate(0px, 0px) rotate(0deg); }
 }
 
-/* Composed chromatic split pulse (rare brief spike, readable rest state) */
+/* Crisp rare chromatic glitch split (only 12% of cycle, never muddy!) */
 @keyframes shiro-text-glitch {
-  0%, 88%, 100% {
+  0%, 84%, 100% {
     transform: translateX(0px);
     text-shadow: none;
   }
-  91% {
-    transform: translateX(-1px);
-    text-shadow: -1.5px 0 rgba(239, 68, 68, 0.78), 1.5px 0 rgba(99, 102, 241, 0.85);
+  88% {
+    transform: translateX(-1.8px);
+    text-shadow: -1.8px 0 rgba(239, 68, 68, 0.85), 1.8px 0 rgba(34, 211, 238, 0.85);
   }
-  94% {
-    transform: translateX(1px);
-    text-shadow: 1.5px 0 rgba(239, 68, 68, 0.72), -1.5px 0 rgba(56, 189, 248, 0.82);
+  92% {
+    transform: translateX(1.6px);
+    text-shadow: 1.8px 0 rgba(239, 68, 68, 0.8), -1.8px 0 rgba(99, 102, 241, 0.85);
   }
   96% {
     transform: translateX(0px);
     text-shadow: none;
   }
+}
+
+/* Word-level impact slam down onto screen */
+@keyframes shiro-word-slam {
+  0% { transform: scale(2.15) translateY(-6px); opacity: 0.25; }
+  48% { transform: scale(0.92) translateY(1.5px); opacity: 1; }
+  76% { transform: scale(1.06) translateY(0px); }
+  100% { transform: scale(1) translateY(0px); opacity: 1; }
+}
+
+@keyframes shiro-impact-shake {
+  0%, 100% { transform: translate(0px, 0px); }
+  18% { transform: translate(-2.6px, 2px); }
+  36% { transform: translate(2.6px, -1.8px); }
+  54% { transform: translate(-1.8px, -1px); }
+  72% { transform: translate(1.6px, 1px); }
+}
+
+/* Glass shatter shard flyout physics */
+@keyframes shiro-shard-fall {
+  0% {
+    transform: translate(0px, 0px) rotate(0deg) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--sx, 0px), var(--sy, 90px)) rotate(var(--sr, 120deg)) scale(0.72);
+    opacity: 0;
+  }
+}
+
+@keyframes shiro-respond-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
 }
 
 @keyframes shiro-cursor-blink {
@@ -159,43 +200,64 @@
 
 @keyframes shiro-slash-flash {
   0% {
-    opacity: 0.85;
-    transform: translateX(-110%) skewX(-24deg);
+    opacity: 0.92;
+    transform: translateX(-110%) skewX(-28deg);
   }
   100% {
     opacity: 0;
-    transform: translateX(220%) skewX(-24deg);
+    transform: translateX(220%) skewX(-28deg);
   }
 }
 
 @keyframes shiro-box-settle {
-  0% { transform: translateX(-1.5px); }
-  50% { transform: translateX(1px); }
+  0% { transform: translateX(-2px); }
+  50% { transform: translateX(1.5px); }
   100% { transform: translateX(0px); }
 }
 
 .shiro-tag-shake {
   display: inline-block;
-  color: #fca5a5;
-  font-weight: 600;
-  animation: shiro-text-shake 0.28s steps(2, end) infinite;
+  color: #ff5f6d;
+  font-weight: 700;
+  animation: shiro-text-shake 0.19s steps(2, end) infinite;
+  animation-delay: calc(var(--char-idx, 0) * -41ms);
 }
 
 .shiro-tag-wave {
   display: inline-block;
-  color: #e0e7ff;
-  animation: shiro-text-wave 1.65s ease-in-out infinite;
+  color: #67e8f9;
+  animation: shiro-text-wave 1.05s ease-in-out infinite;
+  animation-delay: calc(var(--char-idx, 0) * 62ms);
 }
 
 .shiro-tag-glitch {
   display: inline-block;
   color: #fafafa;
-  font-weight: 600;
-  animation: shiro-text-glitch 3.4s infinite;
+  font-weight: 700;
+  animation: shiro-text-glitch 2.2s infinite;
+  animation-delay: calc(var(--char-idx, 0) * -110ms);
+}
+
+.shiro-tag-slam {
+  display: inline-block;
+  color: #fbbf24;
+  font-weight: 800;
+  border-bottom: 1.5px solid rgba(251, 191, 36, 0.72);
+  padding-inline: 1px;
+  animation: shiro-word-slam 0.28s cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+
+.shiro-tag-slow {
+  color: #d4d4d8;
+  letter-spacing: 0.015em;
+}
+
+.shiro-impact-shake {
+  animation: shiro-impact-shake 0.26s ease-out 1;
 }
 
 .shiro-tag-whisper {
-  color: #a1a1aa;
+  color: #9ca3af;
   font-style: italic;
   font-size: 0.92em;
 }
@@ -209,14 +271,47 @@
   color: #fca5a5;
 }
 
+.shiro-shard-char {
+  position: absolute;
+  pointer-events: none;
+  font-weight: 700;
+  font-size: 13px;
+  will-change: transform, opacity;
+  animation: shiro-shard-fall 0.68s cubic-bezier(0.18, 0.65, 0.38, 1) forwards;
+}
+
+.shiro-slash-overlay {
+  position: absolute;
+  inset: -4px 0;
+  width: 34%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.85), rgba(239, 68, 68, 0.55), transparent);
+  animation: shiro-slash-flash 0.22s ease-out forwards;
+  z-index: 4;
+}
+
+.shiro-respond-redzone {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(239, 68, 68, 0.42),
+    rgba(239, 68, 68, 0.42) 5px,
+    rgba(127, 29, 29, 0.52) 5px,
+    rgba(127, 29, 29, 0.52) 10px
+  );
+}
+
+.shiro-respond-btn-hot {
+  animation: shiro-respond-pulse 0.75s ease-in-out infinite;
+}
+
 .shiro-type-cursor {
   display: inline-block;
-  width: 0.44em;
-  height: 0.9em;
+  width: 0.42em;
+  height: 0.92em;
   margin-left: 2px;
   vertical-align: -0.1em;
   background-color: var(--accent, #6366f1);
-  animation: shiro-cursor-blink 0.72s steps(1, end) infinite;
+  animation: shiro-cursor-blink 0.68s steps(1, end) infinite;
 }
 
 .shiro-slash-overlay {

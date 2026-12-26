@@ -28,10 +28,32 @@ export const StreamerCursorOverlay: React.FC<StreamerCursorOverlayProps> = ({
 }) => {
   if (!frame) return null;
   const palette = EMOTION_ACCENT[emotion] ?? EMOTION_ACCENT.playful;
-  const isCircling = frame.gesture === 'circle';
+  const isCircling = frame.gesture === 'circle' || frame.gesture === 'swirl';
   const isDrawing = frame.gesture === 'drawArrow';
-  const isPointing = frame.gesture === 'point' || frame.gesture === 'celebrate';
-  const ringRadius = frame.clicking ? 26 : isCircling ? 22 : isDrawing ? 18 : 13;
+  const isDoubleTake = frame.gesture === 'doubleTake';
+  const isHeadShake = frame.gesture === 'headShake';
+  const isScramble = frame.gesture === 'hoverScan';
+  const isDanger = frame.gesture === 'dangerTrace';
+  const isPointing =
+    frame.gesture === 'point' ||
+    frame.gesture === 'celebrate' ||
+    frame.gesture === 'nod' ||
+    isDoubleTake ||
+    isScramble ||
+    isDanger;
+  const ringRadius = frame.clicking
+    ? isDoubleTake
+      ? 36
+      : 28
+    : isCircling
+      ? 24
+      : isScramble
+        ? 30
+        : isDrawing
+          ? 18
+          : isDanger
+            ? 26
+            : 14;
 
   return (
     <svg
@@ -62,23 +84,31 @@ export const StreamerCursorOverlay: React.FC<StreamerCursorOverlayProps> = ({
           );
         })}
 
-      {/* Expressive click / right-click / tap ring */}
-      {(frame.pressing || frame.clicking || isPointing) && (
+      {/* Expressive double-take / danger / scramble / swirl / click ring */}
+      {(frame.pressing || frame.clicking || isPointing || isHeadShake) && (
         <circle
           cx={frame.x.toFixed(1)}
           cy={frame.y.toFixed(1)}
           r={ringRadius}
-          fill={frame.clicking ? palette.glow : 'none'}
-          fillOpacity={frame.clicking ? 0.32 : 0}
-          stroke={palette.ring}
-          strokeWidth={frame.clicking ? 4.2 : 3.2}
-          strokeDasharray={isCircling ? '9 5' : undefined}
-          strokeOpacity={frame.clicking ? 0.96 : frame.pressing ? 0.85 : 0.55}
+          fill={frame.clicking ? (isDoubleTake ? '#EF4444' : palette.glow) : (isScramble ? '#EF4444' : 'none')}
+          fillOpacity={frame.clicking ? (isDoubleTake ? 0.36 : 0.32) : (isScramble ? 0.16 : 0)}
+          stroke={isDoubleTake || isDanger || isScramble ? '#EF4444' : isHeadShake ? '#F59E0B' : palette.ring}
+          strokeWidth={frame.clicking || isDoubleTake || isScramble ? 4.8 : 3.2}
+          strokeDasharray={isCircling ? '9 5' : (isHeadShake || isScramble) ? '4 4' : undefined}
+          strokeOpacity={frame.clicking ? 0.96 : (frame.pressing || isScramble) ? 0.88 : 0.62}
         />
       )}
 
-      {/* Celebratory spark burst on brilliant !! double-tap */}
-      {frame.gesture === 'celebrate' && frame.clicking && (
+      {/* Rapid horizontal NO head-shake indicator */}
+      {isHeadShake && (
+        <g stroke="#F59E0B" strokeWidth="3.2" strokeLinecap="round" strokeOpacity="0.88">
+          <line x1={frame.x - 28} y1={frame.y - 6} x2={frame.x - 16} y2={frame.y - 6} />
+          <line x1={frame.x + 16} y1={frame.y - 6} x2={frame.x + 28} y2={frame.y - 6} />
+        </g>
+      )}
+
+      {/* Celebratory spark burst on brilliant !! double-tap or victory swirl */}
+      {(frame.gesture === 'celebrate' || frame.gesture === 'swirl') && (frame.clicking || frame.pressing) && (
         <g stroke={palette.ring} strokeWidth="3.2" strokeLinecap="round" strokeOpacity="0.95">
           <line x1={frame.x - 24} y1={frame.y - 24} x2={frame.x - 36} y2={frame.y - 36} />
           <line x1={frame.x + 24} y1={frame.y - 24} x2={frame.x + 36} y2={frame.y - 36} />

@@ -1,0 +1,283 @@
+{
+  "source": "artemlepin/chess-fraud (CC-BY-4.0, KDD 2026) — 1010 player-games, 49 players",
+  "multipv_enriched": true,
+  "method": "two-stage standardized non-negative L2 logistic regression (5-fold GroupKFold by player_id)",
+  "l2": 0.25,
+  "bias": -0.4801,
+  "weights": {
+    "top1Rate": 1.3317,
+    "top3Rate": 2.3826,
+    "acplCp": 0.0339,
+    "zeroLossRate": 0.0452,
+    "criticalTop1Rate": 0.5144,
+    "longestTop1Streak": 0.1316,
+    "lowClockHigh": 0.2645
+  },
+  "cv_metrics_all": {
+    "auc": 0.7754,
+    "brier": 0.1917,
+    "precision": 0.7309,
+    "recall": 0.4939
+  },
+  "metrics_cheat_ge_10_moves": {
+    "auc": 0.833,
+    "brier": 0.1696,
+    "precision": 0.7132,
+    "recall": 0.5935
+  },
+  "kaladin": {
+    "l2": 0.25,
+    "bias": -0.4368,
+    "weights": {
+      "flatTimingScore": 0.2147,
+      "cadenceTerm": 0.297,
+      "entropyTerm": 0.0,
+      "shiftFlag": 0.4155
+    },
+    "cv_metrics_all": {
+      "auc": 0.4789,
+      "brier": 0.2409,
+      "precision": 0.3571,
+      "recall": 0.0123
+    },
+    "cv_metrics_ge10": {
+      "auc": 0.4753,
+      "brier": 0.2287,
+      "precision": 0.3077,
+      "recall": 0.0129
+    }
+  },
+  "synergy_standalone": {
+    "cv_metrics_all": {
+      "auc": 0.5883,
+      "brier": 0.284,
+      "precision": 0.476,
+      "recall": 0.3415
+    },
+    "cv_metrics_ge10": {
+      "auc": 0.6089,
+      "brier": 0.2582,
+      "precision": 0.4183,
+      "recall": 0.3548
+    }
+  },
+  "fusion": {
+    "l2": 0.05,
+    "bias": -2.5859,
+    "raw_weights": {
+      "irwinProb": 5.2269,
+      "kaladinProb": 0.0,
+      "synergyProb": 0.1113
+    },
+    "normalized_live_weights": {
+      "fusionIrwinWeight": 1.0,
+      "fusionKaladinWeight": 0.0,
+      "synergyFusionWeight": 0.0213
+    },
+    "cv_metrics_all": {
+      "auc": 0.7704,
+      "brier": 0.1898,
+      "precision": 0.7162,
+      "recall": 0.5332
+    },
+    "cv_metrics_ge10": {
+      "auc": 0.8278,
+      "brier": 0.1658,
+      "precision": 0.6918,
+      "recall": 0.6226
+    }
+  },
+  "comparison_before_vs_after": {
+    "before_current_constants": {
+      "irwin_all": {
+        "auc": 0.7796,
+        "brier": 0.1901,
+        "precision": 0.7393,
+        "recall": 0.5086
+      },
+      "irwin_ge10": {
+        "auc": 0.8381,
+        "brier": 0.168,
+        "precision": 0.7214,
+        "recall": 0.6097
+      },
+      "kaladin_all": {
+        "auc": 0.5158,
+        "brier": 0.3128,
+        "precision": 0.7143,
+        "recall": 0.0123
+      },
+      "kaladin_ge10": {
+        "auc": 0.5209,
+        "brier": 0.2659,
+        "precision": 0.7143,
+        "recall": 0.0161
+      },
+      "fusion_all": {
+        "auc": 0.77,
+        "brier": 0.1937,
+        "precision": 0.7286,
+        "recall": 0.5012
+      },
+      "fusion_ge10": {
+        "auc": 0.8261,
+        "brier": 0.1725,
+        "precision": 0.7043,
+        "recall": 0.5839
+      }
+    },
+    "after_groupkfold_oof": {
+      "irwin_all": {
+        "auc": 0.7754,
+        "brier": 0.1917,
+        "precision": 0.7309,
+        "recall": 0.4939
+      },
+      "irwin_ge10": {
+        "auc": 0.833,
+        "brier": 0.1696,
+        "precision": 0.7132,
+        "recall": 0.5935
+      },
+      "kaladin_all": {
+        "auc": 0.4789,
+        "brier": 0.2409,
+        "precision": 0.3571,
+        "recall": 0.0123
+      },
+      "kaladin_ge10": {
+        "auc": 0.4753,
+        "brier": 0.2287,
+        "precision": 0.3077,
+        "recall": 0.0129
+      },
+      "synergy_all": {
+        "auc": 0.5883,
+        "brier": 0.284,
+        "precision": 0.476,
+        "recall": 0.3415
+      },
+      "synergy_ge10": {
+        "auc": 0.6089,
+        "brier": 0.2582,
+        "precision": 0.4183,
+        "recall": 0.3548
+      },
+      "fusion_all": {
+        "auc": 0.7704,
+        "brier": 0.1898,
+        "precision": 0.7162,
+        "recall": 0.5332
+      },
+      "fusion_ge10": {
+        "auc": 0.8278,
+        "brier": 0.1658,
+        "precision": 0.6918,
+        "recall": 0.6226
+      }
+    }
+  },
+  "feature_diagnostics": {
+    "top1Rate": {
+      "cleanMean": 0.422,
+      "cheatMean": 0.5441,
+      "delta": 0.1221
+    },
+    "top3Rate": {
+      "cleanMean": 0.6928,
+      "cheatMean": 0.8226,
+      "delta": 0.1298
+    },
+    "acplCp": {
+      "cleanMean": 29.3872,
+      "cheatMean": 20.9619,
+      "delta": -8.4253
+    },
+    "zeroLossRate": {
+      "cleanMean": 0.6101,
+      "cheatMean": 0.6477,
+      "delta": 0.0377
+    },
+    "criticalTop1Rate": {
+      "cleanMean": 0.5232,
+      "cheatMean": 0.6492,
+      "delta": 0.1259
+    },
+    "longestTop1Streak": {
+      "cleanMean": 3.6285,
+      "cheatMean": 5.4889,
+      "delta": 1.8604
+    },
+    "meanThinkSec": {
+      "cleanMean": 6.3526,
+      "cheatMean": 5.6702,
+      "delta": -0.6824
+    },
+    "timeCv": {
+      "cleanMean": 0.9751,
+      "cheatMean": 0.9186,
+      "delta": -0.0565
+    },
+    "complexityCorr": {
+      "cleanMean": 0.1666,
+      "cheatMean": 0.1392,
+      "delta": -0.0274
+    },
+    "flatTimingScore": {
+      "cleanMean": 0.0854,
+      "cheatMean": 0.0918,
+      "delta": 0.0064
+    },
+    "cadenceClusterRatio": {
+      "cleanMean": 0.2801,
+      "cheatMean": 0.2861,
+      "delta": 0.006
+    },
+    "timeEntropy": {
+      "cleanMean": 0.7943,
+      "cheatMean": 0.7804,
+      "delta": -0.0139
+    },
+    "synergyScore": {
+      "cleanMean": 31.0232,
+      "cheatMean": 38.887,
+      "delta": 7.8638
+    }
+  },
+  "note": "Full MultiPV=3 Stockfish 19 cache active (criticalTop1Rate & synergy unlocked).",
+  "previous_deployed_constants_baseline": {
+    "sf15_no_multipv_report": {
+      "irwin_all_auc": 0.741,
+      "irwin_all_brier": 0.1995,
+      "irwin_ge10_auc": 0.81,
+      "irwin_ge10_brier": 0.1726
+    },
+    "sf19_multipv_eval_old_constants": {
+      "irwin_all_auc": 0.7581,
+      "irwin_all_brier": 0.1932,
+      "irwin_ge10_auc": 0.812,
+      "irwin_ge10_brier": 0.1674,
+      "fusion_all_auc": 0.745,
+      "fusion_ge10_auc": 0.7949
+    },
+    "l2_0_02_peak_collinear": {
+      "irwin_all_auc": 0.7826,
+      "irwin_ge10_auc": 0.8419,
+      "fallback_no_multipv_auc": 0.6803,
+      "top1Rate": 0.8484,
+      "top3Rate": 5.566,
+      "criticalTop1Rate": 0.2322,
+      "zeroLossRate": 0.0
+    }
+  },
+  "deployed_production_choice": {
+    "irwin_l2": 0.25,
+    "reason": "L2=0.25 prevents top3Rate collinearity spike (5.566 -> 2.3826), strongly unlocks criticalTop1Rate (0.5144) & zeroLossRate (0.0452), keeps MultiPV AUC high (0.7754 all / 0.8330 ge10), and preserves fallback no-MultiPV AUC >= 0.7098.",
+    "kaladin_note": "Raw KDD 2026 Kaladin fit had AUC ~0.48 because artemlepin/chess-fraud uses human-noisy browser hints (clean timeCv=0.975 vs cheat timeCv=0.919, 40.3% cheat base rate). Kept existing KALADIN_* prior (-2.35, 3.1, 1.9, 1.0, 1.35) so clean humans stay ~11% while flat auto-bots still trigger ~95%.",
+    "fusion_weights": {
+      "FUSION_IRWIN_WEIGHT": 0.85,
+      "FUSION_KALADIN_WEIGHT": 0.15,
+      "SYNERGY_FUSION_WEIGHT": 0.18
+    }
+  }
+}

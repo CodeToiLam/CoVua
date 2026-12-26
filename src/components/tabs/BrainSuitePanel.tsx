@@ -759,6 +759,24 @@ export const BrainSuitePanel: React.FC<BrainSuitePanelProps> = ({
                     />
                   </div>
                 </div>
+                <div className="space-y-1" data-testid={`fair-play-synergy-${rep.side}`}>
+                  <div className="flex items-center justify-between text-[10px] font-mono-num">
+                    <span className={rep.synergyTriggered ? 'text-[#FCA5A5] font-semibold' : 'text-[#94A3B8]'}>
+                      Synergy (Crit×Speed)
+                    </span>
+                    <span className={rep.synergyTriggered ? 'text-[#FCA5A5] font-bold' : 'text-[#94A3B8]'}>
+                      {rep.irwinKaladinSynergyScore}{rep.synergyHits > 0 ? ` · ${rep.synergyHits} snipe` : ''}
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-[#18181b] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        rep.synergyTriggered ? 'bg-[#ef4444]' : 'bg-[#475569]'
+                      }`}
+                      style={{ width: `${Math.max(rep.irwinKaladinSynergyScore > 0 ? 3 : 0, rep.irwinKaladinSynergyScore)}%` }}
+                    />
+                  </div>
+                </div>
                 {rep.flags.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-0.5">
                     {rep.flags.slice(0, 3).map((fl) => (

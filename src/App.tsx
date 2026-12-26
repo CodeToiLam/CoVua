@@ -19,6 +19,7 @@ import {
 } from './engine/humiliationEngine';
 import {
   computeHumanThinkClockV46,
+  computeUnifiedSelfModulation,
   EARLY_PRECISION_SHIELD_MAX_MOVE,
   HumanMimicrySession,
   PERSONA_ARCHETYPES,
@@ -108,7 +109,7 @@ import {
   WeaknessPuzzleRecord,
   WeaknessPuzzleStore,
 } from './engine/shiroRelationalMemory';
-import { decorateOfflineDialogue } from './engine/shiroDialogueTags';
+import { autoInjectKatanaTags, decorateOfflineDialogue } from './engine/shiroDialogueTags';
 import {
   buildInstantCoachReaction,
   buildPostGameMiniReview,
@@ -120,7 +121,7 @@ import {
 import { CommandHubDock, HubTab } from './components/tabs/CommandHubDock';
 import { CloudHealthSnapshot, GateApiPanel, LlmProviderMode } from './components/tabs/GateApiPanel';
 import { BrainSuitePanel } from './components/tabs/BrainSuitePanel';
-import { BoardArrow, BoardCircle, ChessBoardView } from './components/board/ChessBoardView';
+import { BoardArrow, BoardCircle, ChessBoardView, QueuedPremoveItem } from './components/board/ChessBoardView';
 import {
   buildMultiPlyIntentSequence,
   reconcileBoardArrows,
@@ -139,6 +140,8 @@ import {
 import { StreamerCursorOverlay } from './components/board/StreamerCursorOverlay';
 import { pickIdleChatterLine } from './engine/shiroTauntBanks';
 import {
+  LOCAL_LLM_HARD_TIMEOUT_MS,
+  RECENT_LINES_BUFFER_SIZE,
   SHIRO_IDLE_CHATTER_MAX_MS,
   SHIRO_IDLE_CHATTER_MIN_MS,
 } from './engine/shiroTalkEngine';
@@ -158,16 +161,20 @@ import { SettingsDrawer } from './components/modals/SettingsDrawer';
 import { GameOverModal, PauseModal } from './components/modals/GameModals';
 import {
   AdaptiveMemoryData,
-  buildIdleEmotionCursorScript,
+  buildEmoteCursorScript,
   buildStreamerCursorScript,
   clearAdaptiveMemory,
   estimateFittsDurationMs,
+  extractMentionedSquaresFromText,
   generateBallisticInertiaPath,
   generateReleaseGlidePath,
+  generateWindMousePath,
   loadAdaptiveMemory,
   saveAdaptiveGame,
+  selectStreamerMouseEmote,
   squareToBoardXY,
   type StreamerCursorFrame,
+  type StreamerCursorScript,
 } from './engine/sigmaDriftCursor';
 import { soundFx } from './utils/soundFx';
 import { Eye, RotateCcw } from 'lucide-react';
@@ -315,6 +322,8 @@ export default function App() {
   const [pingSummary, setPingSummary] = useState<{ activeRoute: 'local' | 'offline'; latencyMs: number } | null>(null);
   const [sfxBlip, setSfxBlip] = useState<boolean>(false);
   const [sketchArrowsEnabled, setSketchArrowsEnabled] = useState<boolean>(true);
+  const sketchArrowsEnabledRef = useRef<boolean>(sketchArrowsEnabled);
+  sketchArrowsEnabledRef.current = sketchArrowsEnabled;
   const arrowsWereActiveRef = useRef<boolean>(true);
   const [streamerCursorAnim, setStreamerCursorAnim] = useState<{
     frame: StreamerCursorFrame | null;
@@ -577,6 +586,47 @@ export default function App() {
   const [isBotTypingChat, setIsBotTypingChat] = useState<boolean>(false);
   const [queuedPremove, setQueuedPremove] = useState<SafePremoveResult | null>(null);
   const queuedPremoveRef = useRef<SafePremoveResult | null>(null);
+  const [userPremoveQueue, setUserPremoveQueue] = useState<QueuedPremoveItem[]>([]);
+  const userPremoveQueueRef = useRef<QueuedPremoveItem[]>([]);
+  const [shiroTextSource, setShiroTextSource] = useState<string | null>(null);
+  const recentShiroLinesRef = useRef<string[]>(
+    (() => {
+      try {
+        const raw = window.localStorage.getItem('shiro_recent_lines_v1');
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.slice(0, RECENT_LINES_BUFFER_SIZE) : [];
+      } catch {
+        return [];
+      }
+    })()
+  );
+  const [isSketchAnimating, setIsSketchAnimating] = useState<boolean>(false);
+  const shiroRotationRef = useRef<number>(1);
+  const pushRecentShiroLine = useCallback((line: string) => {
+    const clean = String(line || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!clean) return;
+    const prev = recentShiroLinesRef.current;
+    const next = [clean, ...prev.filter((x) => x !== clean)].slice(0, RECENT_LINES_BUFFER_SIZE);
+    recentShiroLinesRef.current = next;
+    try {
+      window.localStorage.setItem('shiro_recent_lines_v1', JSON.stringify(next));
+    } catch {
+      // Ignore quota errors
+    }
+  }, []);
+  const handleQueuePremove = useCallback((from: Square, to: Square, promotion?: PieceSymbol) => {
+    setUserPremoveQueue((prev) => {
+      if (prev.length >= 3) return prev;
+      if (prev.some((pm) => pm.from === from && pm.to === to)) return prev;
+      const next = [...prev, { from, to, promotion }];
+      userPremoveQueueRef.current = next;
+      return next;
+    });
+  }, []);
+  const handleClearPremoves = useCallback(() => {
+    setUserPremoveQueue([]);
+    userPremoveQueueRef.current = [];
+  }, []);
   const [bulletTelemetry, setBulletTelemetry] = useState<BulletTelemetrySnapshot | null>(null);
   const [thinkingLabel, setThinkingLabel] = useState<string>('Sẵn sàng đối đầu');
   const [activeOpeningLine, setActiveOpeningLine] = useState<string | null>(null);
@@ -736,6 +786,123 @@ export default function App() {
     timersRef.current.push(id);
     return id;
   }, []);
+
+  const playOverlayCursorScript = useCallback((script: StreamerCursorScript, fadeMs = 360) => {
+    if (!script.frames.length) return;
+    if (streamerRafRef.current !== null) {
+      window.cancelAnimationFrame(streamerRafRef.current);
+      streamerRafRef.current = null;
+    }
+    if (streamerFadeTimerRef.current !== null) {
+      window.clearTimeout(streamerFadeTimerRef.current);
+      streamerFadeTimerRef.current = null;
+    }
+    const tStart = performance.now();
+    let fIdx = 0;
+    const trailBuf: Array<{ x: number; y: number }> = [];
+    const step = (now: number) => {
+      const elapsed = Math.max(0, now - tStart);
+      while (fIdx < script.frames.length - 1 && script.frames[fIdx].tMs < elapsed) {
+        fIdx++;
+      }
+      const fr = script.frames[fIdx];
+      if (!fr) return;
+      streamerCursorPosRef.current = { x: fr.x, y: fr.y };
+      trailBuf.push({ x: fr.x, y: fr.y });
+      if (trailBuf.length > 12) trailBuf.shift();
+      setStreamerCursorAnim({
+        frame: fr,
+        trail: [...trailBuf],
+        revealedArrows: fr.revealedArrows,
+        activeArrowIdx: fr.activeArrowIdx,
+        arrowProgress: fr.arrowProgress,
+        revealedCircles: fr.revealedCircles,
+        activeCircleIdx: fr.activeCircleIdx,
+        circleProgress: fr.circleProgress,
+        emotion: script.emotion,
+      });
+      if (elapsed < script.totalDurationMs) {
+        streamerRafRef.current = window.requestAnimationFrame(step);
+      } else {
+        streamerRafRef.current = null;
+        streamerFadeTimerRef.current = window.setTimeout(() => {
+          setStreamerCursorAnim((prev) => ({ ...prev, frame: null, trail: [] }));
+        }, fadeMs);
+      }
+    };
+    streamerRafRef.current = window.requestAnimationFrame(step);
+  }, []);
+
+  const playShowAndTellFromText = useCallback(
+    (text: string) => {
+      if (!sketchArrowsEnabledRef.current || gameStateRef.current !== 'playing') return;
+      if (streamerSketchEndTsRef.current > performance.now() + 80) return;
+      const mentioned = extractMentionedSquaresFromText(text, 1);
+      if (!mentioned.length) return;
+      const target = squareToBoardXY(mentioned[0], orientationRef.current === 'b');
+      const start = streamerCursorPosRef.current;
+      const seg = generateWindMousePath(start.x, start.y, target.x, target.y, Math.random, {
+        timeScramble: botSecsRef.current < 15,
+      });
+      const dt = Math.max(10, seg.durationMs / Math.max(1, seg.points.length - 1));
+      let tMs = 0;
+      const frames: StreamerCursorFrame[] = seg.points.slice(1).map((pt) => {
+        tMs += Math.round(dt);
+        return {
+          x: pt.x,
+          y: pt.y,
+          tMs,
+          gesture: 'move',
+          pressing: false,
+          clicking: false,
+          tiltDeg: 0,
+          activeArrowIdx: -1,
+          arrowProgress: 0,
+          revealedArrows: 0,
+          activeCircleIdx: -1,
+          circleProgress: 0,
+          revealedCircles: 0,
+          pulseIntensity: 0.85,
+        };
+      });
+      tMs += 60;
+      frames.push({
+        x: target.x,
+        y: target.y,
+        tMs,
+        gesture: 'doubleTake',
+        pressing: true,
+        clicking: true,
+        tiltDeg: 0,
+        activeArrowIdx: -1,
+        arrowProgress: 0,
+        revealedArrows: 0,
+        activeCircleIdx: -1,
+        circleProgress: 0,
+        revealedCircles: 0,
+        pulseIntensity: 1,
+      });
+      tMs += 260;
+      frames.push({
+        x: target.x,
+        y: target.y,
+        tMs,
+        gesture: 'point',
+        pressing: false,
+        clicking: false,
+        tiltDeg: 0,
+        activeArrowIdx: -1,
+        arrowProgress: 0,
+        revealedArrows: 0,
+        activeCircleIdx: -1,
+        circleProgress: 0,
+        revealedCircles: 0,
+        pulseIntensity: 0.7,
+      });
+      playOverlayCursorScript({ frames, totalDurationMs: tMs, emotion: 'playful' }, 380);
+    },
+    [playOverlayCursorScript]
+  );
 
   const handleLocateChatBox = useCallback(() => {
     setChatBoxStatus('scanning');
@@ -1305,6 +1472,19 @@ export default function App() {
         const effectiveTilt =
           nextFacet.facet === 'YANDERE_BERSERK' ? Math.max(curBs.soul.tilt, 8.2) : curBs.soul.tilt;
 
+        const botFpReportPre = fairPlayMonitorRef.current.snapshot().bot;
+        const botLastMovePre = simChess.history({ verbose: true }).slice(-1)[0];
+        const botUnifiedMod = computeUnifiedSelfModulation(
+          botFpReportPre,
+          mimicryRef.current.persona.elo,
+          botSecsRef.current > 0 ? botSecsRef.current : 180,
+          {
+            isForcedRecapture: Boolean(botLastMovePre?.captured && posAnalysis.candidates[0]?.move.captured && posAnalysis.candidates[0]?.move.to === botLastMovePre.to),
+            isMateIn1: Boolean(posAnalysis.candidates[0]?.myMate === 1),
+            tension: posAnalysis.tension,
+          }
+        );
+
         const decision = mimicryRef.current.chooseMove({
           chess: simChess,
           analysis: posAnalysis,
@@ -1330,6 +1510,7 @@ export default function App() {
           shiroFlavorFromChat: activeFlavorFromChat,
           neuralYandereSpike: nReadout.yandereSpike,
           neuralYandereRefractory: nReadout.yandereRefractory,
+          unifiedModulation: botUnifiedMod,
         });
 
         if (!decision) {
@@ -1358,7 +1539,6 @@ export default function App() {
         const botIncrementMs = isUntimedBotClock || timeControlMinsRef.current === 3 ? 2000 : 0;
         const botLastMove = simChess.history({ verbose: true }).slice(-1)[0];
         const botProbs = estimateCandidateHumanProbs(posAnalysis.candidates);
-        const botKaladin = fairPlayMonitorRef.current.snapshot().bot.kaladin;
         const clkV46Bot = computeHumanThinkClockV46({
           fen: currentFen,
           ply: simChess.history().length,
@@ -1382,8 +1562,9 @@ export default function App() {
           tilt: effectiveTilt,
           fatigue: curBs.soul.fatigue,
           isQuietPosition: !decision.candidate.move.captured && !decision.candidate.san.includes('+'),
-          kaladinFlatTimingScore: botKaladin.flatTimingScore,
-          kaladinCadenceClusterRatio: botKaladin.cadenceClusterRatio,
+          kaladinFlatTimingScore: botUnifiedMod.kaladinFlatInput,
+          kaladinCadenceClusterRatio: botUnifiedMod.kaladinClusterInput,
+          deepTankBoostMult: botUnifiedMod.deepTankBoostMult,
         });
         const elapsedEngineMs = Math.max(0, Math.round(performance.now() - engineStartMs));
         const targetThinkMs = isBullet1m
@@ -1488,6 +1669,15 @@ export default function App() {
           setLastMove({ from: applied.from, to: applied.to });
           setLastMoveBadge({ square: applied.to, classification: botClass });
           setIsBotThinking(false);
+          if (sketchArrowsEnabledRef.current && (botClass.sym === '!!' || liveChess.isCheckmate())) {
+            const celScript = buildEmoteCursorScript({
+              emoteId: 'brilliant_showman',
+              orientation: orientationRef.current,
+              primarySquare: applied.to,
+              startPos: streamerCursorPosRef.current,
+            });
+            playOverlayCursorScript(celScript, 420);
+          }
           setLastDecisionMeta({
             pacingTagVi: decision.pacingTagVi,
             delayFactors: isBullet1m
@@ -2157,6 +2347,10 @@ export default function App() {
       setIsBotTypingChat(false);
       setQueuedPremove(null);
       queuedPremoveRef.current = null;
+      setUserPremoveQueue([]);
+      userPremoveQueueRef.current = [];
+      setShiroTextSource(null);
+      setIsSketchAnimating(false);
       setLiveTypingState(null);
       setThinkingLabel('Sẵn sàng đối đầu');
       setActiveOpeningLine(null);
@@ -2757,6 +2951,31 @@ export default function App() {
         appendOverlayLog(
           `[BULLET-1P AUTO] ${aRes.logTagVi} → Hủy dự đoán cũ & tính chuẩn 1 nước mới!`
         );
+      }
+    }
+
+    // Instant User Multi-Premove Queue Snap (supports 2-3 chained premoves)
+    if (userPremoveQueueRef.current.length > 0) {
+      const [head, ...rest] = userPremoveQueueRef.current;
+      userPremoveQueueRef.current = rest;
+      setUserPremoveQueue(rest);
+      const legalMatch = chess
+        .moves({ verbose: true })
+        .find((m) => m.from === head.from && m.to === head.to && (!head.promotion || m.promotion === head.promotion));
+      if (legalMatch) {
+        autoClickBusyRef.current = true;
+        const tokenUpm = turnTokenRef.current;
+        appendOverlayLog(`[PREMOVE] Thực thi premove hàng đợi: ${legalMatch.san} (còn ${rest.length}).`);
+        scheduleTimer(() => {
+          autoClickBusyRef.current = false;
+          if (turnTokenRef.current !== tokenUpm || gameStateRef.current !== 'playing') return;
+          handlePlayerMove(legalMatch.from, legalMatch.to, head.promotion ?? (legalMatch.promotion as PieceSymbol | undefined));
+        }, 40);
+        return;
+      } else {
+        userPremoveQueueRef.current = [];
+        setUserPremoveQueue([]);
+        appendOverlayLog(`[PREMOVE] Premove ${head.from}${head.to} không còn hợp lệ -> Xóa hàng đợi an toàn.`);
       }
     }
 
@@ -3421,18 +3640,21 @@ export default function App() {
 
       if (!check.ok) {
         setStreamingThought(null);
+        setShiroTextSource('offline');
+        pushRecentShiroLine(offlineFallback);
+        const styledOff = autoInjectKatanaTags(styledOfflineFallback, curFacetSnap.facet, { eventKind: katanaEventKind });
         setChatMessages((prev) => [
           ...prev,
           {
             id: `shiro-off-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             sender: 'bot',
             senderLabel: 'Kurogane Shiro',
-            text: styledOfflineFallback,
+            text: styledOff,
             moveNum,
             severity: 'smirk',
           },
         ]);
-        publishChatBubble(styledOfflineFallback);
+        publishChatBubble(styledOff);
         appendOverlayLog(`[AI-CHAT] Offline reply (${check.reason}): "${offlineFallback}"`);
         return;
       }
@@ -3475,15 +3697,30 @@ export default function App() {
               : 'Anh vừa chủ động trò chuyện với em trong lúc chơi cờ',
           userMessage: msg,
           recentHistory,
+          recentLines: recentShiroLinesRef.current,
+          moveSan: moveHistoryRef.current[moveHistoryRef.current.length - 1]?.san,
+          evalDeltaCp: Math.round((analysis?.evalWhite ?? 0) * 100),
+          clockSecsLeft: botSecsRef.current,
+          tacticalMotif: activeOpeningLine || undefined,
+          rotationSeed: shiroRotationRef.current++,
           chatLanguage: shiroLang,
         },
         offlineFallbackText: offlineFallback,
-        timeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
-        onDelta: (_d, fullSoFar) => setStreamingThought(fullSoFar),
+        timeoutMs: LOCAL_LLM_HARD_TIMEOUT_MS,
+        onDelta: (_d, fullSoFar) => {
+          setShiroTextSource('local');
+          setStreamingThought(fullSoFar);
+        },
       }).then((res) => {
         setStreamingThought(null);
         if (res.text) {
-          const styledText = decorateOfflineDialogue(res.text, curFacetSnap.facet, katanaEventKind);
+          setShiroTextSource(res.usedLlm ? `local: ${res.modelName || 'ollama'}` : 'offline');
+          pushRecentShiroLine(res.text);
+          const styledText = autoInjectKatanaTags(
+            decorateOfflineDialogue(res.text, curFacetSnap.facet, katanaEventKind),
+            curFacetSnap.facet,
+            { eventKind: katanaEventKind }
+          );
           setChatMessages((prev) => [
             ...prev,
             {
@@ -3502,10 +3739,11 @@ export default function App() {
             },
           ]);
           publishChatBubble(styledText);
+          playShowAndTellFromText(res.text);
           appendOverlayLog(
             res.usedLlm
-              ? `[AI-CHAT] Cloud (${res.elapsedMs}ms): "${res.text}"`
-              : `[AI-CHAT] Fallback Offline (${res.fallbackReason}): "${res.text}"`
+              ? `[AI-CHAT] LOCAL AI (${res.elapsedMs}ms): "${res.text}"`
+              : `[AI-CHAT] OFFLINE BANK (${res.fallbackReason}): "${res.text}"`
           );
         }
       });
@@ -3655,50 +3893,65 @@ export default function App() {
       lastArrowSigRef.current = '';
       streamerSketchEndTsRef.current = 0;
       streamerSketchPostponedRef.current = false;
-      if (isBotThinking && sketchArrowsEnabled && lastMove && gameState === 'playing') {
-        const idleScript = buildIdleEmotionCursorScript({
-          orientation,
-          emotion: snap.emotion,
-          focusSquare: lastMove.to,
-          startPos: streamerCursorPosRef.current,
+      if (isBotThinking && sketchArrowsEnabled && gameState === 'playing') {
+        let inChkNow = false;
+        let kingSqNow: Square | undefined;
+        try {
+          const bNow = new Chess(fen);
+          inChkNow = bNow.inCheck();
+          if (inChkNow) {
+            const sideNow = bNow.turn();
+            const brd = bNow.board();
+            for (let r = 0; r < 8; r++) {
+              for (let c = 0; c < 8; c++) {
+                const pc = brd[r][c];
+                if (pc && pc.type === 'k' && pc.color === sideNow) {
+                  kingSqNow = pc.square;
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore invalid transient FEN
+        }
+        const candsNow = analysisRef.current?.candidates ?? [];
+        const evalGapCp =
+          candsNow.length >= 2 ? Math.abs(candsNow[0].evalWhite - candsNow[1].evalWhite) * 100 : null;
+        const emoteMod = computeUnifiedSelfModulation(
+          fairPlayMonitorRef.current.snapshot().bot,
+          mimicryRef.current.persona.elo,
+          botSecsRef.current,
+          { tension: analysisRef.current?.tension ?? 0 }
+        );
+        const emoteId = selectStreamerMouseEmote({
+          secsLeft: botSecsRef.current,
+          oppSym: lastMoveBadge?.classification.sym ?? '',
+          hasMate: analysisRef.current?.mate !== null && analysisRef.current?.mate !== undefined,
+          inCheck: inChkNow,
+          kingDanger: inChkNow,
+          isDeepTank: botSecsRef.current >= 45 && candsNow.length >= 2,
+          hasAltCandidate: candsNow.length >= 2,
+          evalGapCp,
+          forceHesitation: emoteMod.forceHesitationEmote,
         });
-        const tStart = performance.now();
-        let fIdx = 0;
-        const trailBuf: Array<{ x: number; y: number }> = [];
-        const stepIdle = (now: number) => {
-          const elapsed = Math.max(0, now - tStart);
-          while (fIdx < idleScript.frames.length - 1 && idleScript.frames[fIdx].tMs < elapsed) {
-            fIdx++;
-          }
-          const fr = idleScript.frames[fIdx];
-          if (!fr) return;
-          streamerCursorPosRef.current = { x: fr.x, y: fr.y };
-          trailBuf.push({ x: fr.x, y: fr.y });
-          if (trailBuf.length > 10) trailBuf.shift();
-          setStreamerCursorAnim({
-            frame: fr,
-            trail: [...trailBuf],
-            revealedArrows: 0,
-            activeArrowIdx: -1,
-            arrowProgress: 0,
-            revealedCircles: 0,
-            activeCircleIdx: -1,
-            circleProgress: 0,
-            emotion: snap.emotion,
+        if (emoteId !== 'calm_rest') {
+          const emoteScript = buildEmoteCursorScript({
+            emoteId,
+            orientation,
+            primarySquare: (candsNow[0]?.move.from as Square | undefined) ?? lastMove?.to,
+            altSquare: candsNow[1]?.move.from as Square | undefined,
+            kingSquare: kingSqNow,
+            attackerSquare: lastMove?.to,
+            startPos: streamerCursorPosRef.current,
           });
-          if (elapsed < idleScript.totalDurationMs) {
-            streamerRafRef.current = window.requestAnimationFrame(stepIdle);
-          } else {
-            streamerFadeTimerRef.current = window.setTimeout(() => {
-              setStreamerCursorAnim((prev) => ({ ...prev, frame: null, trail: [] }));
-            }, 280);
+          if (emoteScript.frames.length > 0) {
+            playOverlayCursorScript(emoteScript, 320);
+            return () => {
+              if (streamerRafRef.current !== null) window.cancelAnimationFrame(streamerRafRef.current);
+              if (streamerFadeTimerRef.current !== null) window.clearTimeout(streamerFadeTimerRef.current);
+            };
           }
-        };
-        streamerRafRef.current = window.requestAnimationFrame(stepIdle);
-        return () => {
-          if (streamerRafRef.current !== null) window.cancelAnimationFrame(streamerRafRef.current);
-          if (streamerFadeTimerRef.current !== null) window.clearTimeout(streamerFadeTimerRef.current);
-        };
+        }
       }
 
       setStreamerCursorAnim({
@@ -3716,6 +3969,10 @@ export default function App() {
     }
 
     lastArrowSigRef.current = intentSig;
+    const altCandSq =
+      analysisRef.current?.candidates && analysisRef.current.candidates.length >= 2
+        ? analysisRef.current.candidates[1].move.from
+        : undefined;
     const script = buildStreamerCursorScript({
       orientation,
       emotion: snap.emotion,
@@ -3729,7 +3986,10 @@ export default function App() {
       })),
       circles: snap.circles.map((c) => ({ square: c.square, kind: c.kind })),
       startPos: streamerCursorPosRef.current,
+      candidateSquare: altCandSq,
+      timeScramble: botSecsRef.current < 15,
     });
+    setIsSketchAnimating(true);
 
     const tStart = performance.now();
     streamerSketchEndTsRef.current = tStart + script.totalDurationMs + 650;
@@ -3763,6 +4023,8 @@ export default function App() {
       if (elapsed < script.totalDurationMs) {
         streamerRafRef.current = window.requestAnimationFrame(tick);
       } else {
+        streamerRafRef.current = null;
+        setIsSketchAnimating(false);
         setStreamerCursorAnim({
           frame: fr,
           trail: [],
@@ -3782,10 +4044,14 @@ export default function App() {
 
     streamerRafRef.current = window.requestAnimationFrame(tick);
     return () => {
-      if (streamerRafRef.current !== null) window.cancelAnimationFrame(streamerRafRef.current);
+      if (streamerRafRef.current !== null) {
+        window.cancelAnimationFrame(streamerRafRef.current);
+        streamerRafRef.current = null;
+      }
       if (streamerFadeTimerRef.current !== null) window.clearTimeout(streamerFadeTimerRef.current);
+      setIsSketchAnimating(false);
     };
-  }, [gameState, intentSig, isBotThinking, lastMove, orientation, sketchArrowsEnabled]);
+  }, [fen, gameState, intentSig, isBotThinking, lastMove, lastMoveBadge?.classification.sym, orientation, playOverlayCursorScript, sketchArrowsEnabled]);
 
   const progressiveIntentArrows: BoardArrow[] = useMemo(() => {
     if (!intentSketch.shouldSketch || intentSketch.arrows.length === 0) return [];
@@ -3795,13 +4061,13 @@ export default function App() {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const isSyncing =
       !prefersReduced &&
-      streamerRafRef.current !== null &&
+      isSketchAnimating &&
       Boolean(intentSig) &&
       lastArrowSigRef.current === intentSig;
     const revCount = isSyncing ? streamerCursorAnim.revealedArrows : intentSketch.arrows.length;
     const actIdx = isSyncing ? streamerCursorAnim.activeArrowIdx : -1;
     const actProg = isSyncing ? streamerCursorAnim.arrowProgress : 0;
-    return intentSketch.arrows.slice(0, 4).map((a, idx) => {
+    return intentSketch.arrows.slice(0, 6).map((a, idx) => {
       let drawProgress = 1;
       if (isSyncing) {
         drawProgress = 0;
@@ -3820,7 +4086,7 @@ export default function App() {
         drawProgress,
       };
     });
-  }, [intentSig, intentSketch, streamerCursorAnim.activeArrowIdx, streamerCursorAnim.arrowProgress, streamerCursorAnim.revealedArrows]);
+  }, [intentSig, intentSketch, isSketchAnimating, streamerCursorAnim.activeArrowIdx, streamerCursorAnim.arrowProgress, streamerCursorAnim.revealedArrows]);
 
   const progressiveIntentCircles: BoardCircle[] = useMemo(() => {
     if (!intentSketch.shouldSketch || intentSketch.circles.length === 0) return [];
@@ -3830,7 +4096,7 @@ export default function App() {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const isSyncing =
       !prefersReduced &&
-      streamerRafRef.current !== null &&
+      isSketchAnimating &&
       Boolean(intentSig) &&
       lastArrowSigRef.current === intentSig;
     const revCount = isSyncing ? streamerCursorAnim.revealedCircles : intentSketch.circles.length;
@@ -3918,7 +4184,9 @@ export default function App() {
       };
 
       if (!aiChatEnabledRef.current || llmProviderRef.current === 'offline' || !cloudShiroConfiguredRef.current) {
-        commitLine(fallbackLine);
+        setShiroTextSource('offline');
+        pushRecentShiroLine(fallbackLine);
+        commitLine(autoInjectKatanaTags(fallbackLine, curFacet));
         return;
       }
 
@@ -3935,14 +4203,24 @@ export default function App() {
           bondMemoryLine: formatGambitLoreBlock(rel, activeOpeningLine || '', null),
           llmProvider: llmProviderRef.current,
           chatLanguage: curLang,
+          recentLines: recentShiroLinesRef.current,
+          clockSecsLeft: botSecsRef.current,
+          rotationSeed: shiroRotationRef.current++,
           recentHistory: recentAssistant.slice(-4).map((c) => ({ role: 'assistant' as const, content: c.slice(0, 140) })),
         },
         offlineFallbackText: fallbackLine,
-        timeoutMs: SHIRO_ASYNC_TALK_TIMEOUT_MS,
-        onDelta: (_d, full) => setStreamingThought(full),
+        timeoutMs: LOCAL_LLM_HARD_TIMEOUT_MS,
+        onDelta: (_d, full) => {
+          setShiroTextSource('local');
+          setStreamingThought(full);
+        },
       }).then((res) => {
         setStreamingThought(null);
-        commitLine(res.text || fallbackLine);
+        setShiroTextSource(res.usedLlm ? `local: ${res.modelName || 'ollama'}` : 'offline');
+        const chosen = res.text || fallbackLine;
+        pushRecentShiroLine(chosen);
+        commitLine(autoInjectKatanaTags(chosen, curFacet));
+        playShowAndTellFromText(chosen);
       });
     }, delayMs);
     return () => window.clearTimeout(tId);
@@ -4007,7 +4285,7 @@ export default function App() {
       : null;
 
     return reconcileBoardArrows({
-      maxArrows: 4,
+      maxArrows: 6,
       premoveArrow,
       grudgeHintArrow,
       intentArrows: progressiveIntentArrows,
@@ -4274,6 +4552,9 @@ export default function App() {
               intentTrigger={intentSketch.reason}
               hangingSquares={hangingSquares}
               onPlayerMove={handlePlayerMove}
+              premoveQueue={userPremoveQueue}
+              onQueuePremove={handleQueuePremove}
+              onClearPremoves={handleClearPremoves}
               overlayChildren={virtualArrowCursorNode}
             />
             {intentSketch.shouldSketch && intentSketch.summaryPvSan && (
@@ -4317,6 +4598,7 @@ export default function App() {
             sfxBlip={sfxBlip}
             onToggleSfxBlip={handleToggleSfxBlip}
             onInterrupt={handleShiroInterrupt}
+            onPlayerReaction={handlePlayerReaction}
             onTypingChange={handleShiroTypingChange}
             interruptSignal={interruptSignal}
             customPortraitUrl={customPortraitUrl}
@@ -4343,6 +4625,14 @@ export default function App() {
             dynamicAvatarMood={dynamicAvatarState.mood}
             dynamicAvatarReaction={dynamicAvatarState.reactionClipId}
             dynamicAvatarContextKey={`${dynamicAvatarState.contextTag}-${moveHistory.length}-${gameOutcome}`}
+            textSource={shiroTextSource}
+            localAiReady={cloudShiroConfigured}
+            chatMessages={chatMessages}
+            onSendShiroChat={handleSendShiroChat}
+            fairPlaySnapshot={fairPlaySnapshot}
+            onOpenHubTab={setActiveTab}
+            queuedPremoveCount={userPremoveQueue.length}
+            onClearPremoves={handleClearPremoves}
           />
         </main>
       )}

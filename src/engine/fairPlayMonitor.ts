@@ -44,6 +44,23 @@ export interface FairPlayMoveSample {
   isRecapture: boolean;
   /** Whether the move was played while in check. */
   inCheck: boolean;
+  /** Optional Phase 1 unified snapshot fields (omitted by legacy callers -> synergy defaults to 0). */
+  complexity?: number;
+  isCritical?: boolean;
+  isForced?: boolean;
+  isMateIn1?: boolean;
+  top1Uniqueness?: number;
+  hasTimingSnapshot?: boolean;
+}
+
+/** Unified per-move feature snapshot extracted once per ply in O(1). */
+export interface MoveFeatureSnapshot extends FairPlayMoveSample {
+  complexity: number;
+  isCritical: boolean;
+  isForced: boolean;
+  isMateIn1: boolean;
+  top1Uniqueness: number;
+  hasTimingSnapshot: boolean;
 }
 
 export interface IrwinMetrics {
@@ -108,7 +125,8 @@ export interface FairPlayFlag {
     | 'ZERO_COMPLEXITY_SCALING'
     | 'CADENCE_CLUSTERING'
     | 'MIDGAME_ENGINE_SHIFT'
-    | 'LOW_CLOCK_PRECISION';
+    | 'LOW_CLOCK_PRECISION'
+    | 'CRITICAL_SPEED_SYNERGY';
   source: 'irwin' | 'kaladin' | 'hybrid';
   severity: 'info' | 'warn' | 'high';
   label: string;
@@ -129,6 +147,11 @@ export interface SideFairPlayReport {
   riskLevel: FairPlayRiskLevel;
   irwin: IrwinMetrics;
   kaladin: KaladinMetrics;
+  /** Joint non-linear Irwin x Kaladin cross-interaction score [0..100] (0 when snapshot timing fields absent). */
+  irwinKaladinSynergyScore: number;
+  synergyHits: number;
+  synergyTriggered: boolean;
+  hasSnapshotData: boolean;
   flags: FairPlayFlag[];
   summary: string;
 }
@@ -145,14 +168,14 @@ export const FULL_CONFIDENCE_SAMPLES = 18;
 export const MAX_CPL_CLAMP = 600;
 export const TIME_BUCKET_EDGES_SEC: readonly number[] = [0.6, 1.2, 2.0, 3.2, 5.0, 8.0, 14.0, 25.0];
 
-export const IRWIN_BIAS = -2.55;
-export const IRWIN_W_TOP1 = 5.2;
-export const IRWIN_W_TOP3 = 1.4;
-export const IRWIN_W_ACPL = 1.25;
-export const IRWIN_W_ZERO_LOSS = 2.1;
-export const IRWIN_W_CRITICAL = 2.4;
-export const IRWIN_W_STREAK = 0.28;
-export const IRWIN_W_LOW_CLOCK = 0.65;
+export const IRWIN_BIAS = -0.4801;
+export const IRWIN_W_TOP1 = 1.3317;
+export const IRWIN_W_TOP3 = 2.3826;
+export const IRWIN_W_ACPL = 0.0339;
+export const IRWIN_W_ZERO_LOSS = 0.0452;
+export const IRWIN_W_CRITICAL = 0.5144;
+export const IRWIN_W_STREAK = 0.1316;
+export const IRWIN_W_LOW_CLOCK = 0.2645;
 
 export const KALADIN_BIAS = -2.35;
 export const KALADIN_W_FLAT = 3.1;
@@ -160,8 +183,15 @@ export const KALADIN_W_CADENCE = 1.9;
 export const KALADIN_W_ENTROPY = 1.0;
 export const KALADIN_W_SHIFT = 1.35;
 
-export const FUSION_IRWIN_WEIGHT = 0.66;
-export const FUSION_KALADIN_WEIGHT = 0.34;
+export const FUSION_IRWIN_WEIGHT = 0.85;
+export const FUSION_KALADIN_WEIGHT = 0.15;
+export const SYNERGY_MIN_COMPLEXITY = 0.42;
+export const SYNERGY_MIN_GAP_CP = 35;
+export const SYNERGY_GAP_SCALE_CP = 120;
+export const SYNERGY_FAST_THRESHOLD_SEC = 2.8;
+export const SYNERGY_SPEED_RATIO_REF = 0.72;
+export const SYNERGY_FUSION_WEIGHT = 0.18;
+export const SYNERGY_ALERT_THRESHOLD = 40;
 export const RISK_HIGH_THRESHOLD = 72;
 export const RISK_ELEVATED_THRESHOLD = 54;
 export const RISK_MODERATE_THRESHOLD = 36;
@@ -237,6 +267,119 @@ function computePositionComplexity(sample: FairPlayMoveSample): number {
 function isCriticalSample(sample: FairPlayMoveSample): boolean {
   if (sample.isBook || sample.isRecapture || sample.legalMoveCount < 5) return false;
   return sample.pv1GapCp >= 70 || (sample.tension >= 0.45 && sample.phase !== 'OPENING');
+}
+
+function roundTo(x: number, decimals: number): number {
+  const scale = 10 ** decimals;
+  const v = Math.round(x * scale) / scale;
+  return v === 0 ? 0 : v;
+}
+
+function computeTop1Uniqueness(sample: FairPlayMoveSample, isForced: boolean): number {
+  if (sample.isBook || sample.isRecapture || isForced || sample.legalMoveCount < 4) return 0;
+  const isTop1 = sample.pvRank !== null ? sample.pvRank === 1 : clamp(sample.cpLoss, 0, MAX_CPL_CLAMP) <= 3;
+  if (!isTop1) return 0;
+  const gapNorm = clamp((sample.pv1GapCp - 15) / SYNERGY_GAP_SCALE_CP, 0, 1);
+  const tenNorm = sample.tension >= 0.55 ? clamp((sample.tension - 0.35) / 0.55, 0, 1) : 0;
+  return roundTo(clamp(Math.max(gapNorm, tenNorm), 0, 1), 4);
+}
+
+/**
+ * Phase 1: Single-pass O(1) MoveFeatureSnapshot extractor shared by
+ * FairPlayMonitor and Shiro's closed-loop self-modulation pipeline.
+ * Legacy callers omitting `hasTimingSnapshot` keep `hasTimingSnapshot=false`
+ * so legacy baselines remain untouched.
+ */
+export function buildMoveFeatureSnapshot(
+  sample: FairPlayMoveSample,
+  explicitHasTiming?: boolean
+): MoveFeatureSnapshot {
+  const legalMoveCount = Math.max(1, Math.round(sample.legalMoveCount || 1));
+  const tension = clamp(sample.tension, 0, 1);
+  const cpLoss = clamp(sample.cpLoss, 0, MAX_CPL_CLAMP);
+  const epLoss = clamp(sample.epLoss, 0, 1);
+  const pv1GapCp = Math.max(0, Number.isFinite(sample.pv1GapCp) ? sample.pv1GapCp : 0);
+  const thinkTimeMs = Number.isFinite(sample.thinkTimeMs) ? clamp(sample.thinkTimeMs, 0, 180000) : 0;
+  const clockSecsLeft = Number.isFinite(sample.clockSecsLeft) ? clamp(sample.clockSecsLeft, 0, 36000) : 180;
+  const isForced = sample.isForced !== undefined ? Boolean(sample.isForced) : legalMoveCount <= 1;
+  const isMateIn1 = Boolean(sample.isMateIn1) || (sample.san.endsWith('#') && cpLoss <= 1);
+  const normalized: FairPlayMoveSample = {
+    ...sample,
+    legalMoveCount,
+    tension,
+    cpLoss,
+    epLoss,
+    pv1GapCp,
+    thinkTimeMs,
+    clockSecsLeft,
+    isBook: Boolean(sample.isBook),
+    isRecapture: Boolean(sample.isRecapture),
+    inCheck: Boolean(sample.inCheck),
+  };
+  const complexity =
+    sample.complexity !== undefined && Number.isFinite(sample.complexity)
+      ? roundTo(clamp(sample.complexity, 0, 1.25), 4)
+      : roundTo(computePositionComplexity(normalized), 4);
+  const isCritical =
+    sample.isCritical !== undefined ? Boolean(sample.isCritical) : isCriticalSample(normalized);
+  const hasTimingSnapshot =
+    explicitHasTiming !== undefined
+      ? Boolean(explicitHasTiming) && thinkTimeMs > 0
+      : Boolean(sample.hasTimingSnapshot) && thinkTimeMs > 0;
+  const top1Uniqueness =
+    sample.top1Uniqueness !== undefined && Number.isFinite(sample.top1Uniqueness)
+      ? roundTo(clamp(sample.top1Uniqueness, 0, 1), 4)
+      : computeTop1Uniqueness(normalized, isForced);
+  return {
+    ...normalized,
+    complexity,
+    isCritical,
+    isForced,
+    isMateIn1,
+    top1Uniqueness,
+    hasTimingSnapshot,
+  };
+}
+
+/** Instantaneous complexity x top1_uniqueness x speed_anomaly score [0..1]. */
+export function computeInstantSynergy(snap: MoveFeatureSnapshot, routineMeanSec: number): number {
+  if (
+    !snap.hasTimingSnapshot ||
+    snap.isBook ||
+    snap.isRecapture ||
+    snap.isForced ||
+    snap.isMateIn1 ||
+    snap.legalMoveCount < 4
+  ) {
+    return 0;
+  }
+  if (snap.complexity < SYNERGY_MIN_COMPLEXITY) return 0;
+  const snapIsTop1 = snap.pvRank !== null ? snap.pvRank === 1 : snap.cpLoss <= 3;
+  if (!snapIsTop1 || snap.cpLoss > 12) return 0;
+  if (snap.pv1GapCp < SYNERGY_MIN_GAP_CP && snap.tension < 0.55) return 0;
+
+  const compNorm = clamp(
+    (snap.complexity - SYNERGY_MIN_COMPLEXITY) / (1.05 - SYNERGY_MIN_COMPLEXITY),
+    0,
+    1
+  );
+  const uniqNorm = clamp(snap.top1Uniqueness, 0, 1);
+  if (compNorm <= 0 || uniqNorm <= 0) return 0;
+
+  const thinkSec = clamp(snap.thinkTimeMs / 1000, 0.05, 180);
+  const absSpeedAnom = clamp(
+    (SYNERGY_FAST_THRESHOLD_SEC - thinkSec) / (SYNERGY_FAST_THRESHOLD_SEC - 0.35),
+    0,
+    1
+  );
+  const relSpeedAnom =
+    routineMeanSec > 0.25 ? clamp((SYNERGY_SPEED_RATIO_REF - thinkSec / routineMeanSec) / 0.55, 0, 1) : 0;
+  const flatCritAnom =
+    routineMeanSec >= 1.5 && Math.abs(thinkSec - routineMeanSec) <= 0.45 && snap.complexity >= 0.72
+      ? 0.55
+      : 0;
+  const speedAnom = clamp(Math.max(absSpeedAnom, relSpeedAnom, flatCritAnom), 0, 1);
+  return roundTo(clamp(compNorm * uniqNorm * speedAnom, 0, 1), 4);
 }
 
 function computeCadenceClusterRatio(timesSec: number[]): number {
@@ -335,6 +478,10 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
         midGameAccuracyJump: 0,
         midGameTempoDrop: 0,
       },
+      irwinKaladinSynergyScore: 0,
+      synergyHits: 0,
+      synergyTriggered: false,
+      hasSnapshotData: false,
       flags: [],
       summary: 'Chưa đủ nước đi ngoài khai cuộc để đánh giá Fair-Play.',
     };
@@ -359,7 +506,7 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
     const cpl = clamp(s.cpLoss, 0, MAX_CPL_CLAMP);
     cpls.push(cpl);
     epLosses.push(clamp(s.epLoss, 0, 1));
-    const isTop1 = s.pvRank === 1 || cpl <= 3;
+    const isTop1 = s.pvRank !== null ? s.pvRank === 1 : cpl <= 3;
     const isTop2 = s.pvRank !== null ? s.pvRank <= 2 : cpl <= 18;
     const isTop3 = s.pvRank !== null ? s.pvRank <= 3 : cpl <= 35;
 
@@ -374,7 +521,7 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
     if (isTop3) top3Hits++;
     if (cpl <= 8) zeroLossHits++;
 
-    if (isCriticalSample(s)) {
+    if (s.isCritical !== undefined ? Boolean(s.isCritical) : isCriticalSample(s)) {
       critTotal++;
       if (isTop1) critTop1++;
     }
@@ -439,8 +586,12 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
     const split = Math.floor(effCount / 2);
     const first = eff.slice(0, split);
     const second = eff.slice(split);
-    const r1 = first.filter((s) => s.pvRank === 1 || s.cpLoss <= 3).length / Math.max(1, first.length);
-    const r2 = second.filter((s) => s.pvRank === 1 || s.cpLoss <= 3).length / Math.max(1, second.length);
+    const r1 =
+      first.filter((s) => (s.pvRank !== null ? s.pvRank === 1 : s.cpLoss <= 3)).length /
+      Math.max(1, first.length);
+    const r2 =
+      second.filter((s) => (s.pvRank !== null ? s.pvRank === 1 : s.cpLoss <= 3)).length /
+      Math.max(1, second.length);
     midGameAccuracyJump = r2 - r1;
 
     const t1 = first.map((s) => clamp(s.thinkTimeMs / 1000, 0.05, 180));
@@ -459,15 +610,45 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
 
   const kaladinScore = tSamples.length >= 4 ? Math.round(clamp(sigmoid(kaladinLogit) * 100, 0, 100)) : 12;
 
-  // ---- 3. Hybrid Meta-Fusion with Confidence Dampening ----
+  // ---- 3. Joint Non-Linear Irwin x Kaladin Cross-Interaction & Meta-Fusion ----
+  const snapEff = eff.map((s) =>
+    s.hasTimingSnapshot !== undefined && s.complexity !== undefined
+      ? (s as MoveFeatureSnapshot)
+      : buildMoveFeatureSnapshot(s)
+  );
+  const routineTimes = snapEff
+    .filter((s) => s.hasTimingSnapshot && s.complexity < 0.72)
+    .map((s) => clamp(s.thinkTimeMs / 1000, 0.05, 180));
+  const routineMeanSec =
+    routineTimes.length >= 2
+      ? mean(routineTimes)
+      : tSamples.length >= 3
+        ? meanThinkSec
+        : 0;
+  const hasSnapshotData = snapEff.some((s) => s.hasTimingSnapshot);
+  let irwinKaladinSynergyScore = 0;
+  let synergyHits = 0;
+  if (hasSnapshotData) {
+    const instScores = snapEff.map((s) => computeInstantSynergy(s, routineMeanSec));
+    synergyHits = instScores.filter((v) => v >= 0.35).length;
+    const meanInst = mean(instScores);
+    const top3Sorted = [...instScores].sort((a, b) => b - a).slice(0, 3);
+    const top3Mean = mean(top3Sorted);
+    const rawSyn = clamp(meanInst * 1.45 + top3Mean * 0.72 + Math.min(0.35, synergyHits * 0.08), 0, 1);
+    irwinKaladinSynergyScore = Math.round(rawSyn * 100);
+  }
+  const synergyTriggered = hasSnapshotData && irwinKaladinSynergyScore >= SYNERGY_ALERT_THRESHOLD;
+
   // Move quality (Irwin) cannot be fooled by deliberately randomizing clocks;
-  // Behavioral anomaly (Kaladin) boosts suspicion strongly when paired with high accuracy
-  // and still flags suspiciously robotic timing even before deep engine analysis.
+  // Behavioral anomaly (Kaladin) boosts suspicion strongly when paired with high accuracy;
+  // Joint cross-interaction (irwinKaladinSynergyScore) catches selective critical-moment fast snipes.
   const synergyBonus =
     irwinScore >= 60 && kaladinScore >= 55
       ? Math.min(18, ((irwinScore - 50) * (kaladinScore - 45)) / 140)
       : 0;
-  const rawComposite = irwinScore * FUSION_IRWIN_WEIGHT + kaladinScore * FUSION_KALADIN_WEIGHT + synergyBonus;
+  const crossTerm = hasSnapshotData ? (irwinKaladinSynergyScore / 100) * (SYNERGY_FUSION_WEIGHT * 100) : 0;
+  const rawComposite =
+    irwinScore * FUSION_IRWIN_WEIGHT + kaladinScore * FUSION_KALADIN_WEIGHT + synergyBonus + crossTerm;
 
   // Smooth sample-size confidence ramp so 2-3 lucky moves never trigger a false accusation
   const dampened = rawComposite * (0.35 + 0.65 * confidence);
@@ -570,6 +751,15 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
       detail: `${Math.round(lowClockTop1Rate * 100)}% Top-1 trong áp lực đồng hồ.`,
     });
   }
+  if (synergyTriggered) {
+    flags.push({
+      code: 'CRITICAL_SPEED_SYNERGY',
+      source: 'hybrid',
+      severity: irwinKaladinSynergyScore >= 65 ? 'high' : 'warn',
+      label: 'Tương tác PV1 × Tốc độ bất thường',
+      detail: `Synergy ${irwinKaladinSynergyScore}/100 (${synergyHits} nước phức tạp đi đúng duy nhất quá nhanh).`,
+    });
+  }
 
   let summary = '';
   if (riskLevel === 'INSUFFICIENT_DATA') {
@@ -619,6 +809,10 @@ function evaluateSide(side: FairPlaySide, acc: SideAccumulator): SideFairPlayRep
       midGameAccuracyJump: Number(midGameAccuracyJump.toFixed(3)),
       midGameTempoDrop: Number(midGameTempoDrop.toFixed(3)),
     },
+    irwinKaladinSynergyScore,
+    synergyHits,
+    synergyTriggered,
+    hasSnapshotData,
     flags,
     summary,
   };
@@ -656,7 +850,7 @@ export class FairPlayMonitor {
     if (!acc) return this.snapshot();
     acc.all.push(sample);
 
-    const isForced = sample.legalMoveCount <= 1;
+    const isForced = sample.isForced !== undefined ? Boolean(sample.isForced) : sample.legalMoveCount <= 1;
     if (!sample.isBook && !isForced) {
       acc.effective.push(sample);
     }
@@ -715,30 +909,35 @@ export function buildFairPlaySampleFromAnalysis(params: {
   candidates: Array<{ uci: string; myEval: number }>;
   cpLossPawns: number;
   epLoss: number;
-}): FairPlayMoveSample {
+  isMateIn1?: boolean;
+}): MoveFeatureSnapshot {
   const rankIdx = params.candidates.findIndex((c) => c.uci === params.uci);
   const pvRank = rankIdx >= 0 ? rankIdx + 1 : null;
   const pv1GapCp =
     params.candidates.length >= 2
       ? Math.max(0, Math.round((params.candidates[0].myEval - params.candidates[1].myEval) * 100))
       : 0;
-  return {
-    ply: params.ply,
-    moveNumber: params.moveNumber,
-    side: params.side,
-    san: params.san,
-    uci: params.uci,
-    thinkTimeMs: Math.max(50, Math.round(params.thinkTimeMs)),
-    clockSecsLeft: Number.isFinite(params.clockSecsLeft) ? Math.max(0, params.clockSecsLeft) : 180,
-    phase: params.phase,
-    legalMoveCount: Math.max(1, params.legalMoveCount),
-    tension: clamp(params.tension, 0, 1),
-    pvRank,
-    cpLoss: Math.max(0, Math.round(params.cpLossPawns * 100)),
-    epLoss: clamp(params.epLoss, 0, 1),
-    pv1GapCp,
-    isBook: params.isBook,
-    isRecapture: params.isRecapture,
-    inCheck: params.inCheck,
-  };
+  return buildMoveFeatureSnapshot(
+    {
+      ply: params.ply,
+      moveNumber: params.moveNumber,
+      side: params.side,
+      san: params.san,
+      uci: params.uci,
+      thinkTimeMs: Math.max(50, Math.round(params.thinkTimeMs)),
+      clockSecsLeft: Number.isFinite(params.clockSecsLeft) ? Math.max(0, params.clockSecsLeft) : 180,
+      phase: params.phase,
+      legalMoveCount: Math.max(1, params.legalMoveCount),
+      tension: clamp(params.tension, 0, 1),
+      pvRank,
+      cpLoss: Math.max(0, Math.round(params.cpLossPawns * 100)),
+      epLoss: clamp(params.epLoss, 0, 1),
+      pv1GapCp,
+      isBook: params.isBook,
+      isRecapture: params.isRecapture,
+      inCheck: params.inCheck,
+      isMateIn1: Boolean(params.isMateIn1),
+    },
+    true
+  );
 }

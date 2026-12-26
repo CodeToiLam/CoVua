@@ -585,6 +585,8 @@ export class HumanMimicrySession {
     shiroFlavorFromChat?: boolean;
     neuralYandereSpike?: boolean;
     neuralYandereRefractory?: boolean;
+    /** Optional Phase 3 unified self-modulation report deltas (clamped, zero blunder risk). */
+    unifiedModulation?: UnifiedSelfModulation | null;
   }): CognitiveDecision | null {
     const {
       chess,
@@ -606,6 +608,7 @@ export class HumanMimicrySession {
       shiroFlavorFromChat = false,
       neuralYandereSpike = false,
       neuralYandereRefractory = false,
+      unifiedModulation = null,
     } = params;
 
     const cands = analysis.candidates;
@@ -754,13 +757,18 @@ export class HumanMimicrySession {
     const eloNorm = clamp((effMaiaElo - 1100) / 1400, 0.05, 1.08);
     const post50Fatigue = clamp((mvNum * 2 - 50) / 40, 0, 1);
     const overconfBonus = best.myEval >= 2.5 ? 0.05 : 0;
+    const unifiedTolBump =
+      unifiedModulation && unifiedModulation.active ? clamp(unifiedModulation.mistakeToleranceBumpPawns, 0, UNIFIED_MOD_MISTAKE_CAP_PAWNS) : 0;
+    const unifiedTempBump =
+      unifiedModulation && unifiedModulation.active ? clamp(unifiedModulation.moveTempBump, 0, UNIFIED_MOD_TEMP_BUMP_MAX) : 0;
     const naturalInaccuracyBudget = oppBlundered
       ? 0.24
       : clamp(
           (0.42 - eloNorm * 0.16 + (this.emotion.fatigue / 100) * 0.08 + post50Fatigue * 0.09 + overconfBonus) *
-            prof.mistakeBudgetMult,
+            prof.mistakeBudgetMult +
+            unifiedTolBump,
           0.22,
-          0.55
+          0.58
         );
     const calmInaccuracyBudget = isTacticalShieldActive
       ? 0.18
@@ -808,10 +816,10 @@ export class HumanMimicrySession {
     const temp = isWinningEndgameTaper
       ? baseTemp
       : isTacticalShieldActive
-        ? clamp(baseTemp * 0.88, 0.88, 1.15)
+        ? clamp(baseTemp * 0.88 + unifiedTempBump * 0.5, 0.88, 1.24)
         : isEarlyShieldActive
-          ? clamp(baseTemp * 0.94, 0.88, 1.24)
-          : baseTemp;
+          ? clamp(baseTemp * 0.94 + unifiedTempBump * 0.65, 0.88, 1.30)
+          : clamp(baseTemp + unifiedTempBump, 0.88, 1.48);
 
     const legalCount = chess.moves().length;
     const isSoundSacFlags = cands.map((c) => isCandidateSoundSac(c, best.myEval, isAnyShieldActive, false));
@@ -1372,6 +1380,147 @@ export const THINK_CLOCK_KALADIN_FLAT_THRESHOLD = 0.45;
 export const THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD = 0.50;
 export const THINK_CLOCK_KALADIN_SIGMA_BOOST_MAX = 0.28;
 export const THINK_CLOCK_KALADIN_JITTER_MS_MAX = 950;
+export const UNIFIED_MOD_MIN_SAMPLES = 6;
+export const UNIFIED_MOD_SCRAMBLE_SEC = 15;
+export const UNIFIED_MOD_TEMP_BUMP_MAX = 0.24;
+export const UNIFIED_MOD_MISTAKE_CAP_PAWNS = 0.14;
+export const UNIFIED_MOD_DEEP_TANK_BOOST_MAX = 1.38;
+
+export interface UnifiedSelfModulation {
+  active: boolean;
+  reason: 'ok' | 'warmup' | 'time_scramble' | 'forced_or_mate' | 'within_band';
+  targetElo: number;
+  effectiveSamples: number;
+  expectedIrwinBand: number;
+  irwinExcess: number;
+  kaladinPressure: number;
+  synergyPressure: number;
+  moveTempBump: number;
+  mistakeToleranceBumpPawns: number;
+  preferPracticalTopK: boolean;
+  deepTankBoostMult: number;
+  kaladinFlatInput: number;
+  kaladinClusterInput: number;
+  forceHesitationEmote: boolean;
+  dampingStrength: number;
+}
+
+function roundToFixed(x: number, decimals: number): number {
+  const scale = 10 ** decimals;
+  const v = Math.floor(x * scale + 0.5) / scale;
+  return v === 0 ? 0 : v;
+}
+
+/**
+ * Pure, deterministic 1-Core -> 3-Outputs closed-loop self-modulation helper.
+ * ZERO RNG calls; exact 1:1 parity with Python compute_unified_self_modulation().
+ */
+export function computeUnifiedSelfModulation(
+  botFairPlayReport: {
+    effectiveSamples?: number;
+    suspicionScore?: number;
+    irwin?: { score?: number };
+    kaladin?: { score?: number; flatTimingScore?: number; cadenceClusterRatio?: number };
+    irwinKaladinSynergyScore?: number;
+  } | null | undefined,
+  targetElo: number,
+  clockSecsLeft: number,
+  opts?: { isForcedRecapture?: boolean; isMateIn1?: boolean; tension?: number }
+): UnifiedSelfModulation {
+  const elo = clamp(Number.isFinite(targetElo) ? targetElo : 2000, 800, 3000);
+  const clk = Number.isFinite(clockSecsLeft) ? Math.max(0, clockSecsLeft) : 180;
+  const rep = botFairPlayReport ?? {};
+  const effSamples = Math.max(0, Math.round(rep.effectiveSamples ?? 0));
+  const irwinScore = clamp(rep.irwin?.score ?? 0, 0, 100);
+  const suspScore = clamp(rep.suspicionScore ?? 0, 0, 100);
+  const kalScore = clamp(rep.kaladin?.score ?? 0, 0, 100);
+  const kFlat = clamp(rep.kaladin?.flatTimingScore ?? 0, 0, 1);
+  const kCluster = clamp(rep.kaladin?.cadenceClusterRatio ?? 0, 0, 1);
+  const synScore = clamp(rep.irwinKaladinSynergyScore ?? 0, 0, 100);
+  const expectedIrwinBand = roundToFixed(clamp(24 + ((elo - 1200) / 1400) * 32, 22, 62), 3);
+
+  const neutral = (reason: UnifiedSelfModulation['reason']): UnifiedSelfModulation => ({
+    active: false,
+    reason,
+    targetElo: Math.round(elo),
+    effectiveSamples: effSamples,
+    expectedIrwinBand,
+    irwinExcess: 0,
+    kaladinPressure: 0,
+    synergyPressure: 0,
+    moveTempBump: 0,
+    mistakeToleranceBumpPawns: 0,
+    preferPracticalTopK: false,
+    deepTankBoostMult: 1.0,
+    kaladinFlatInput: kFlat,
+    kaladinClusterInput: kCluster,
+    forceHesitationEmote: false,
+    dampingStrength: 0,
+  });
+
+  if (clk < UNIFIED_MOD_SCRAMBLE_SEC) return neutral('time_scramble');
+  if (opts?.isForcedRecapture || opts?.isMateIn1) return neutral('forced_or_mate');
+  if (effSamples < UNIFIED_MOD_MIN_SAMPLES) return neutral('warmup');
+
+  const irwinExcess = roundToFixed(Math.max(0, irwinScore - expectedIrwinBand), 3);
+  const suspExcess = Math.max(0, suspScore - (expectedIrwinBand + 6));
+  const qualityHot = clamp((irwinExcess * 0.65 + suspExcess * 0.55) / 36, 0, 1);
+  const kaladinPressure = roundToFixed(
+    clamp(
+      Math.max(
+        clamp((kFlat - THINK_CLOCK_KALADIN_FLAT_THRESHOLD) / (1 - THINK_CLOCK_KALADIN_FLAT_THRESHOLD), 0, 1),
+        clamp((kCluster - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD) / (1 - THINK_CLOCK_KALADIN_CLUSTER_THRESHOLD), 0, 1),
+        clamp((kalScore - 48) / 42, 0, 1)
+      ),
+      0,
+      1
+    ),
+    3
+  );
+  const synergyPressure = roundToFixed(clamp(synScore / 75, 0, 1), 3);
+  if (qualityHot <= 0 && kaladinPressure <= 0 && synergyPressure <= 0) {
+    return neutral('within_band');
+  }
+
+  const dampingStrength = roundToFixed(
+    clamp(Math.max(qualityHot, synergyPressure * 0.85) * 0.72 + kaladinPressure * 0.28, 0, 1),
+    3
+  );
+  const moveTempBump = roundToFixed(
+    clamp(qualityHot * 0.20 + synergyPressure * 0.06, 0, UNIFIED_MOD_TEMP_BUMP_MAX),
+    3
+  );
+  const mistakeToleranceBumpPawns = roundToFixed(
+    clamp(qualityHot * 0.12 + synergyPressure * 0.03, 0, UNIFIED_MOD_MISTAKE_CAP_PAWNS),
+    3
+  );
+  const preferPracticalTopK = irwinExcess >= 8 || synergyPressure >= 0.45;
+  const deepTankBoostMult = roundToFixed(
+    clamp(1.0 + kaladinPressure * 0.16 + synergyPressure * 0.24, 1.0, UNIFIED_MOD_DEEP_TANK_BOOST_MAX),
+    3
+  );
+  const tension = clamp(opts?.tension ?? 0, 0, 1);
+  const forceHesitationEmote = dampingStrength >= 0.35 && (tension >= 0.42 || synergyPressure >= 0.35);
+
+  return {
+    active: true,
+    reason: 'ok',
+    targetElo: Math.round(elo),
+    effectiveSamples: effSamples,
+    expectedIrwinBand,
+    irwinExcess,
+    kaladinPressure,
+    synergyPressure,
+    moveTempBump,
+    mistakeToleranceBumpPawns,
+    preferPracticalTopK,
+    deepTankBoostMult,
+    kaladinFlatInput: kFlat,
+    kaladinClusterInput: kCluster,
+    forceHesitationEmote,
+    dampingStrength,
+  };
+}
 
 export const WEAKNESS_MOTIFS = [
   'HUNG_PIECE',
@@ -1415,6 +1564,8 @@ export interface HumanThinkClockInput {
   kaladinFlatTimingScore?: number;
   /** Live Kaladin ±0.45s cadence clustering ratio [0..1] from Shiro's rolling move-time history. */
   kaladinCadenceClusterRatio?: number;
+  /** Optional Phase 3 deep-tank latency multiplier from computeUnifiedSelfModulation [1.0..1.38]. */
+  deepTankBoostMult?: number;
 }
 
 export interface HumanThinkClockResult {
@@ -1655,11 +1806,13 @@ export function computeHumanThinkClockV46(input: HumanThinkClockInput): HumanThi
         : baseSigma;
     if (isDeepTank) {
       mode = 'CRITICAL_DEEP_TANK';
+      const boostRaw = Number(input.deepTankBoostMult);
+      const deepBoost = Number.isFinite(boostRaw) ? clamp(boostRaw, 1.0, UNIFIED_MOD_DEEP_TANK_BOOST_MAX) : 1.0;
       const tankMult =
         THINK_CLOCK_DEEP_TANK_MULT_MIN +
         uTank * (THINK_CLOCK_DEEP_TANK_MULT_MAX - THINK_CLOCK_DEEP_TANK_MULT_MIN);
       const jitter = clamp(Math.exp(zNormal * (sigma * 0.45)), 0.85, 1.2);
-      tierMs = baseMs * tankMult * jitter;
+      tierMs = baseMs * tankMult * jitter * (timeScramble ? 1.0 : deepBoost);
       if (remainingMs > THINK_CLOCK_NORMAL_CLOCK_MIN_MS) {
         tierMs = clamp(tierMs, THINK_CLOCK_DEEP_TANK_MIN_MS, THINK_CLOCK_DEEP_TANK_MAX_MS);
       }

@@ -115,6 +115,7 @@ export const ShiroLayeredAvatar: React.FC<ShiroLayeredAvatarProps> = ({
   const [activeReactionId, setActiveReactionId] = useState<string>('');
   const [isDozingBlink, setIsDozingBlink] = useState<boolean>(false);
   const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
+  const [reactionResetTick, setReactionResetTick] = useState<number>(0);
 
   // Dual-layer crossfade state so expression swaps transition smoothly without unmounting <img>
   const [displayLayer, setDisplayLayer] = useState<{ front: string; back: string | null; faded: boolean }>({
@@ -138,7 +139,9 @@ export const ShiroLayeredAvatar: React.FC<ShiroLayeredAvatarProps> = ({
     const now = Date.now();
     dir.setFacet(facet, now);
     dir.setTalking(isTalking, now);
-    if (reactionClipId && reactionTriggerKey !== lastTriggerRef.current) {
+    if (reactionTriggerKey === 0) {
+      lastTriggerRef.current = 0;
+    } else if (reactionClipId && reactionTriggerKey !== lastTriggerRef.current) {
       lastTriggerRef.current = reactionTriggerKey;
       dir.triggerReaction(reactionClipId, now);
     }
@@ -150,7 +153,8 @@ export const ShiroLayeredAvatar: React.FC<ShiroLayeredAvatarProps> = ({
       expiryTimer = window.setTimeout(() => {
         const nextSnap = dir.step(Date.now());
         setActiveReactionId(nextSnap.activeReaction);
-      }, snap.remainingReactionMs + 25);
+        setReactionResetTick((t) => t + 1);
+      }, snap.remainingReactionMs + 35);
     }
 
     const clipUrl = `/assets/shiro_clips/${snap.filename}`;
@@ -206,7 +210,7 @@ export const ShiroLayeredAvatar: React.FC<ShiroLayeredAvatarProps> = ({
       cancelled = true;
       if (expiryTimer !== null) window.clearTimeout(expiryTimer);
     };
-  }, [facet, isTalking, reactionClipId, reactionTriggerKey, customPortraitUrl]);
+  }, [facet, isTalking, reactionClipId, reactionTriggerKey, customPortraitUrl, reactionResetTick]);
 
   // Natural blinking / doze cycle when Shiro is idle (alternates rest <-> blink cleanly)
   useEffect(() => {
@@ -314,7 +318,7 @@ export const ShiroLayeredAvatar: React.FC<ShiroLayeredAvatarProps> = ({
       ? 'shiro-talk-pop'
       : 'shiro-breath';
 
-  const imgLayoutClass = isUsingSticker
+  const imgLayoutClass = isUsingSticker || Boolean(activeClipUrl)
     ? 'w-full h-full object-contain object-center p-0.5 block'
     : 'w-full h-full object-cover object-[50%_10%] block';
 

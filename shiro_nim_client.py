@@ -53,9 +53,60 @@ SHIRO_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 LOCAL_LLM_DEFAULT_URL = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
 LOCAL_PROBE_TIMEOUT_SEC = 0.25
+LOCAL_LLM_PROBE_TIMEOUT_SEC = 1.5
+LOCAL_LLM_TTFT_TIMEOUT_SEC = 5.5
+LOCAL_LLM_HARD_TIMEOUT_SEC = 6.0
+LOCAL_LLM_WARM_TIMEOUT_SEC = 10.0
+LOCAL_LLM_COLD_TIMEOUT_SEC = 24.0
+RECENT_LINES_BUFFER_SIZE = 20
+_PERSISTED_RECENT_LINES_FILE = "shiro_recent_lines.json"
+
+
+def load_persisted_recent_lines(base_dir: str = "", max_items: int = RECENT_LINES_BUFFER_SIZE) -> list[str]:
+    """Load persisted spoken lines ring buffer so Shiro avoids repeats across games/restarts."""
+    try:
+        folder = base_dir or os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(folder, _PERSISTED_RECENT_LINES_FILE)
+        if not os.path.isfile(path):
+            return []
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, list):
+            return []
+        out: list[str] = []
+        for item in data:
+            s = re.sub(r"\s+", " ", str(item or "")).strip()[:80]
+            if s and s not in out:
+                out.append(s)
+            if len(out) >= max(1, int(max_items)):
+                break
+        return out
+    except Exception:
+        return []
+
+
+def save_persisted_recent_lines(lines: list[str], base_dir: str = "", max_items: int = RECENT_LINES_BUFFER_SIZE) -> None:
+    """Persist spoken lines ring buffer safely without altering memory.db schema."""
+    try:
+        folder = base_dir or os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(folder, _PERSISTED_RECENT_LINES_FILE)
+        clean: list[str] = []
+        for item in lines:
+            s = re.sub(r"\s+", " ", str(item or "")).strip()[:80]
+            if s and s not in clean:
+                clean.append(s)
+            if len(clean) >= max(1, int(max_items)):
+                break
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(clean, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
 LOCAL_LLM_KEEP_ALIVE = "30m"
 LOCAL_LLM_NUM_CTX = 2048
 LOCAL_TOKEN_CEILING = 380
+LOCAL_LLM_STREAM_TOKEN_CEILING = 960
 LOCAL_CHAT_MIN_INTERVAL_SEC = 1.5
 LLM_PROVIDERS: tuple[str, ...] = ("local", "offline")
 MODEL_COOLDOWN_SEC = 180.0
@@ -1379,6 +1430,8 @@ def build_shiro_payload(
     frequency_penalty: float = FREQUENCY_PENALTY,
     presence_penalty: float = PRESENCE_PENALTY,
     style_angle: str = "",
+    recent_lines: Optional[list[str]] = None,
+    rotation_seed: Optional[int] = None,
     commentary_tier: str = "",
     use_few_shot_v47: bool = False,
 ) -> dict:
@@ -1440,15 +1493,29 @@ def build_shiro_payload(
         if tier_clean:
             facet_norm = _shiro_cd.normalize_commentary_facet(facet_u) if _shiro_cd is not None else facet_u
             parts.append(f"[TIER:{tier_clean}|FACET:{facet_norm}]")
-        recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=42, skip_vietnamese=True)
-        if recent_lines:
-            joined = "|".join(f'"{ln}"' for ln in recent_lines)
-            parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{joined}")
+        if isinstance(recent_lines, list) and recent_lines:
+            dedup_rl: list[str] = []
+            for rl in reversed(recent_lines):
+                s_rl = re.sub(r"\s+", " ", str(rl or "")).strip()[:52]
+                if s_rl and (not contains_vietnamese_text(s_rl)) and s_rl not in dedup_rl:
+                    dedup_rl.append(s_rl)
+                if len(dedup_rl) >= RECENT_LINES_BUFFER_SIZE:
+                    break
+            if dedup_rl:
+                parts.append("React to THIS move freshly (do not echo example replies).")
+                parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{'|'.join(json.dumps(x, ensure_ascii=False) for x in dedup_rl)}")
+        else:
+            r_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=42, skip_vietnamese=True)
+            if r_lines:
+                joined = "|".join(f'"{ln}"' for ln in r_lines)
+                parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]:{joined}")
         if use_few_shot_v47 and _shiro_cd is not None:
+            # Keep system prompt stable per (lang, tier, facet) so Ollama reuses its KV-cache (~40ms vs ~17s!).
             sys_prompt = _shiro_cd.build_v47_system_prompt(
                 lang="en",
                 tier=tier_clean or "CASUAL_PRO",
                 facet=facet_u,
+                rotation_seed=None,
             )
         else:
             sys_prompt = SHIRO_SYSTEM_PROMPT_EN
@@ -1506,10 +1573,21 @@ def build_shiro_payload(
             parts.append(f"[ĐIỂM YẾU:{wm_vi}]{fix_sfx}")
         angle = str(style_angle or "").strip() or pick_next_dialogue_angle()
         parts.append(f"Nhịp:{angle[:48]}")
-        recent_lines = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=44, skip_vietnamese=False)
-        if recent_lines:
-            joined = "|".join(f'"{ln}"' for ln in recent_lines)
-            parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]: {joined}")
+        if isinstance(recent_lines, list) and recent_lines:
+            dedup_vi: list[str] = []
+            for rl in reversed(recent_lines):
+                s_rl = re.sub(r"\s+", " ", str(rl or "")).strip()[:64]
+                if s_rl and s_rl not in dedup_vi:
+                    dedup_vi.append(s_rl)
+                if len(dedup_vi) >= RECENT_LINES_BUFFER_SIZE:
+                    break
+            if dedup_vi:
+                parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]: {'|'.join(json.dumps(x, ensure_ascii=False) for x in dedup_vi)}")
+        else:
+            r_lines_vi = extract_recent_assistant_lines(recent_history, max_items=4, max_chars=44, skip_vietnamese=False)
+            if r_lines_vi:
+                joined = "|".join(f'"{ln}"' for ln in r_lines_vi)
+                parts.append(f"[RECENT_LINES_DO_NOT_REPEAT]: {joined}")
         openings = extract_recent_openings(recent_history, max_items=3)
         if openings:
             banned = "|".join(f'"{o}"' for o in openings)
@@ -1520,10 +1598,12 @@ def build_shiro_payload(
             parts.append(f"[TẦNG:{tier_clean_vi}|MẶT_NẠ:{facet_norm_vi}]")
         parts.append("Chỉ trả về đúng 1 câu ngắn 6–18 từ tiếng Việt cờ vua đời thường, không JSON.")
         if use_few_shot_v47 and _shiro_cd is not None:
+            # Keep system prompt stable per (lang, tier, facet) so Ollama reuses its KV-cache (~40ms vs ~17s!).
             sys_prompt = _shiro_cd.build_v47_system_prompt(
                 lang="vi",
                 tier=tier_clean_vi or "CASUAL_PRO",
                 facet=facet_u,
+                rotation_seed=None,
             )
         else:
             sys_prompt = SHIRO_SYSTEM_PROMPT
@@ -2149,20 +2229,98 @@ def _validate_local_llm_url(base_url: str) -> tuple[bool, str]:
     return True, url_clean
 
 
+_EMBED_MODEL_RE = re.compile(r"embed|bge-|e5-|nomic-|mxbai-|whisper|tts", re.IGNORECASE)
+
+
 def _pick_lightweight_local_model(available: list[str], preferred: str) -> str:
     if not available:
         return preferred
+    chat_models = [m for m in available if not _EMBED_MODEL_RE.search(m)]
+    pool = chat_models if chat_models else available
     pref_low = str(preferred or "").strip().lower()
-    for m in available:
+    for m in pool:
         if m.lower() == pref_low or m.lower().startswith(pref_low):
             return m
-    # Prefer small quantized models (3b/4b/7b/8b/e4b/mini) to keep laptops cool
+    # Prefer installed chat model families (qwen3/qwen2.5/qwen/llama3/gemma/mistral/phi/deepseek)
+    for fam in ("qwen3", "qwen2.5", "qwen", "llama3", "gemma", "mistral", "phi", "deepseek"):
+        for m in pool:
+            if fam in m.lower():
+                return m
+    # Fallback: prefer small quantized sizes for smooth laptop performance
     small_hints = ("3b", "4b", "e4b", "2b", "1.5b", "1b", "mini", "7b", "8b")
     for hint in small_hints:
-        for m in available:
+        for m in pool:
             if hint in m.lower():
                 return m
-    return available[0]
+    return pool[0]
+
+
+class _LocalKeepAlivePool:
+    """Thread-safe persistent HTTP keep-alive pool for local Ollama/LM Studio (zero extra deps)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int, str], list[http.client.HTTPConnection]] = {}
+
+    def acquire(self, scheme: str, host: str, port: int, role: str, timeout_sec: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, int(port), role)
+        with self._lock:
+            bucket = self._idle.get(key)
+            if bucket:
+                conn = bucket.pop()
+                conn.timeout = timeout_sec
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.settimeout(timeout_sec)
+                    except OSError:
+                        pass
+                return conn, True
+        conn = (
+            http.client.HTTPSConnection(host, port, timeout=timeout_sec)
+            if scheme == "https"
+            else http.client.HTTPConnection(host, port, timeout=timeout_sec)
+        )
+        return conn, False
+
+    def release(self, scheme: str, host: str, port: int, role: str, conn: http.client.HTTPConnection, *, reusable: bool) -> None:
+        if not reusable:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        key = (scheme, host, int(port), role)
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) < 2:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+_LOCAL_HTTP_POOL = _LocalKeepAlivePool()
+_LOCAL_TRANSIENT_ERR_TAGS = (
+    "local_empty",
+    "local_err:RemoteDisconnected",
+    "local_err:ConnectionResetError",
+    "local_err:BrokenPipeError",
+    "local_err:CannotSendRequest",
+)
 
 
 def probe_local_llm(
@@ -2171,8 +2329,8 @@ def probe_local_llm(
     timeout_sec: float = LOCAL_PROBE_TIMEOUT_SEC,
 ) -> dict:
     """
-    Fast 250ms probe for local Ollama (/api/tags) or LM Studio (/v1/models).
-    Never hangs if local daemon is off.
+    Probe local Ollama (/api/tags) or LM Studio (/v1/models) using a pooled keep-alive connection.
+    Retries once automatically if a reused keep-alive socket was closed by the server.
     """
     ok_url, url_or_err = _validate_local_llm_url(base_url)
     if not ok_url:
@@ -2187,70 +2345,79 @@ def probe_local_llm(
     url_clean = url_or_err
     is_lm = _is_lm_studio_url(url_clean)
     parsed = urlparse(url_clean)
+    scheme = parsed.scheme or "http"
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port or (443 if scheme == "https" else 80)
     prefix = parsed.path.rstrip("/")
     probe_path = f"{prefix}/models" if (is_lm and prefix.endswith("/v1")) else (f"{prefix}/v1/models" if is_lm else f"{prefix}/api/tags")
     t0 = time.monotonic()
-    conn = None
-    try:
-        t_out = max(0.05, min(2.0, float(timeout_sec)))
-        if parsed.scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=t_out)
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=t_out)
-        conn.request("GET", probe_path, headers={"Host": host, "Accept": "application/json"})
-        resp = conn.getresponse()
-        status = int(getattr(resp, "status", 0))
-        body_raw = resp.read().decode("utf-8", errors="ignore")
-        if status < 200 or status >= 300:
+    t_out = max(0.05, min(5.0, float(timeout_sec)))
+    last_exc: Optional[BaseException] = None
+    for attempt in range(2):
+        conn = None
+        reused = False
+        reusable = False
+        try:
+            conn, reused = _LOCAL_HTTP_POOL.acquire(scheme, host, port, "probe", t_out)
+            conn.request(
+                "GET",
+                probe_path,
+                headers={"Host": host, "Accept": "application/json", "Connection": "keep-alive"},
+            )
+            resp = conn.getresponse()
+            status = int(getattr(resp, "status", 0))
+            body_raw = resp.read().decode("utf-8", errors="ignore")
+            conn_hdr = str(resp.getheader("Connection") or "").lower()
+            reusable = (conn_hdr != "close") and (not getattr(resp, "will_close", False))
+            if status < 200 or status >= 300:
+                return {
+                    "ok": False,
+                    "engine": "lmstudio" if is_lm else "ollama",
+                    "url": url_clean,
+                    "model": "",
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "reason": f"http_{status}",
+                }
+            data = json.loads(body_raw)
+            names: list[str] = []
+            if is_lm:
+                for item in data.get("data", []) if isinstance(data, dict) else []:
+                    if isinstance(item, dict) and item.get("id"):
+                        names.append(str(item["id"]))
+            else:
+                for item in data.get("models", []) if isinstance(data, dict) else []:
+                    if isinstance(item, dict) and item.get("name"):
+                        names.append(str(item["name"]))
+            chosen = _pick_lightweight_local_model(names, preferred_model)
             return {
-                "ok": False,
+                "ok": bool(names),
                 "engine": "lmstudio" if is_lm else "ollama",
                 "url": url_clean,
-                "model": "",
+                "model": chosen if names else "",
+                "available_count": len(names),
                 "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                "reason": f"http_{status}",
+                "reason": "" if names else "no_models_pulled",
             }
-        data = json.loads(body_raw)
-        names: list[str] = []
-        if is_lm:
-            for item in data.get("data", []) if isinstance(data, dict) else []:
-                if isinstance(item, dict) and item.get("id"):
-                    names.append(str(item["id"]))
-        else:
-            for item in data.get("models", []) if isinstance(data, dict) else []:
-                if isinstance(item, dict) and item.get("name"):
-                    names.append(str(item["name"]))
-        chosen = _pick_lightweight_local_model(names, preferred_model)
-        return {
-            "ok": bool(names),
-            "engine": "lmstudio" if is_lm else "ollama",
-            "url": url_clean,
-            "model": chosen if names else "",
-            "available_count": len(names),
-            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            "reason": "" if names else "no_models_pulled",
-        }
-    except Exception as exc:
-        return {
-            "ok": False,
-            "engine": "lmstudio" if is_lm else "ollama",
-            "url": url_clean,
-            "model": "",
-            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
-            "reason": type(exc).__name__,
-        }
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        except Exception as exc:
+            last_exc = exc
+            if reused and attempt == 0 and isinstance(exc, (http.client.HTTPException, OSError)):
+                continue
+            break
+        finally:
+            if conn is not None:
+                _LOCAL_HTTP_POOL.release(scheme, host, port, "probe", conn, reusable=reusable)
+    return {
+        "ok": False,
+        "engine": "lmstudio" if is_lm else "ollama",
+        "url": url_clean,
+        "model": "",
+        "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "reason": type(last_exc).__name__ if last_exc is not None else "probe_failed",
+    }
 
 
 def trim_payload_to_ceiling(payload: dict, ceiling_tokens: int) -> dict:
-    """Drop oldest history and trim user prompt cleanly so payload stays under ceiling_tokens."""
+    """Drop oldest history, then oldest RECENT_LINES entries one-by-one before hard-trimming."""
     p = dict(payload)
     msgs = [dict(m) for m in (payload.get("messages") or []) if isinstance(m, dict)]
     p["messages"] = msgs
@@ -2259,7 +2426,20 @@ def trim_payload_to_ceiling(payload: dict, ceiling_tokens: int) -> dict:
         msgs.pop(1)
     if msgs and estimate_payload_tokens(p) >= cap:
         last = msgs[-1]
-        last["content"] = re.sub(r"\s*\[RECENT_LINES_DO_NOT_REPEAT\]:.*$", "", str(last.get("content", ""))).strip()
+        content = str(last.get("content", ""))
+        marker = "[RECENT_LINES_DO_NOT_REPEAT]:"
+        idx = content.find(marker)
+        if idx >= 0:
+            head = content[:idx].rstrip()
+            tail = content[idx + len(marker):].strip()
+            # Drop oldest pipe-delimited anti-repeat entries one at a time
+            entries = [seg for seg in tail.split("|") if seg.strip()]
+            while entries and estimate_payload_tokens(p) >= cap:
+                entries.pop()
+                if entries:
+                    last["content"] = f"{head} {marker}{'|'.join(entries)}".strip()
+                else:
+                    last["content"] = head
     if msgs and estimate_payload_tokens(p) >= cap:
         sys_len = len(str(msgs[0].get("content", ""))) if len(msgs) > 1 else 0
         max_u = max(60, (cap - 1) * 3 - sys_len - 30)
@@ -2267,8 +2447,13 @@ def trim_payload_to_ceiling(payload: dict, ceiling_tokens: int) -> dict:
     return p
 
 
-def is_near_duplicate_reply(candidate: str, recent_history: Optional[list], threshold: float = 0.62) -> bool:
-    """Detect when a small local LLM repeats an opening or sentence nearly verbatim."""
+def is_near_duplicate_reply(
+    candidate: str,
+    recent_history: Optional[list],
+    threshold: float = 0.62,
+    recent_lines: Optional[list[str]] = None,
+) -> bool:
+    """Detect when a small local LLM repeats recent chat history OR the persisted 20-line ring buffer."""
     c_clean = re.sub(r"\[[^\]]+\]", " ", str(candidate or "").lower())
     c_clean = re.sub(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]", " ", c_clean)
     c_toks = [t for t in c_clean.split() if len(t) >= 2]
@@ -2276,10 +2461,17 @@ def is_near_duplicate_reply(candidate: str, recent_history: Optional[list], thre
         return False
     c_set = set(c_toks)
     c_norm = " ".join(c_toks)
+
+    prior_texts: list[str] = []
     for item in list(recent_history or [])[-8:]:
-        if not isinstance(item, dict) or item.get("role") != "assistant":
-            continue
-        p_clean = re.sub(r"\[[^\]]+\]", " ", str(item.get("content", "")).lower())
+        if isinstance(item, dict) and item.get("role") == "assistant":
+            prior_texts.append(str(item.get("content", "")))
+    for ln in list(recent_lines or [])[:RECENT_LINES_BUFFER_SIZE]:
+        if isinstance(ln, str) and ln.strip():
+            prior_texts.append(ln)
+
+    for raw_prev in prior_texts:
+        p_clean = re.sub(r"\[[^\]]+\]", " ", str(raw_prev or "").lower())
         p_clean = re.sub(r"[^a-z0-9\u00c0-\u024f\u1e00-\u1eff\s]", " ", p_clean)
         p_toks = [t for t in p_clean.split() if len(t) >= 2]
         if not p_toks:
@@ -2293,6 +2485,72 @@ def is_near_duplicate_reply(candidate: str, recent_history: Optional[list], thre
         if jacc >= threshold:
             return True
     return False
+
+
+def warmup_local_llm(
+    base_url: str = LOCAL_LLM_DEFAULT_URL,
+    model: str = DEFAULT_LOCAL_MODEL,
+    lang: str = "en",
+    facet: str = "TRICKSTER",
+    timeout_sec: float = LOCAL_LLM_COLD_TIMEOUT_SEC,
+) -> dict:
+    """Pre-load Ollama weights & warm the static system-prompt KV-cache in VRAM (prevents 17-35s first-move timeouts)."""
+    t0 = time.monotonic()
+    ok_url, url_or_err = _validate_local_llm_url(base_url)
+    if not ok_url:
+        return {"ok": False, "reason": url_or_err, "elapsed_sec": 0.0}
+    url_clean = url_or_err
+    if _is_lm_studio_url(url_clean):
+        return {"ok": True, "reason": "lm_studio_skip", "elapsed_sec": 0.0}
+    parsed = urlparse(url_clean)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    chat_path = f"{prefix}/api/chat"
+    l_key = "vi" if normalize_chat_language(lang) == "vi" else "en"
+    if _shiro_cd is not None:
+        sys_prompt = _shiro_cd.build_v47_system_prompt(
+            lang=l_key, tier="CASUAL_PRO", facet=facet, rotation_seed=None
+        )
+    else:
+        sys_prompt = SHIRO_SYSTEM_PROMPT if l_key == "vi" else SHIRO_SYSTEM_PROMPT_EN
+    req_obj = {
+        "model": model or DEFAULT_LOCAL_MODEL,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Ready?"},
+        ],
+        "stream": False,
+        "think": False,
+        "keep_alive": LOCAL_LLM_KEEP_ALIVE,
+        "options": {"num_ctx": LOCAL_LLM_NUM_CTX, "num_predict": 2, "temperature": 0.1},
+    }
+    conn = None
+    try:
+        t_out = max(5.0, min(60.0, float(timeout_sec)))
+        conn = (
+            http.client.HTTPSConnection(host, port, timeout=t_out)
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection(host, port, timeout=t_out)
+        )
+        conn.request(
+            "POST",
+            chat_path,
+            body=json.dumps(req_obj, ensure_ascii=False).encode("utf-8"),
+            headers={"Host": host, "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        ok = 200 <= int(getattr(resp, "status", 0)) < 300
+        return {"ok": ok, "reason": "" if ok else f"http_{resp.status}", "elapsed_sec": round(time.monotonic() - t0, 3)}
+    except Exception as exc:
+        return {"ok": False, "reason": f"warmup_err:{type(exc).__name__}", "elapsed_sec": round(time.monotonic() - t0, 3)}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def stream_local_llm_thought(
@@ -2329,7 +2587,7 @@ def stream_local_llm_thought(
     prefix = parsed.path.rstrip("/")
     chat_path = f"{prefix}/chat/completions" if (is_lm and prefix.endswith("/v1")) else (f"{prefix}/v1/chat/completions" if is_lm else f"{prefix}/api/chat")
 
-    trimmed = trim_payload_to_ceiling(payload, LOCAL_TOKEN_CEILING)
+    trimmed = trim_payload_to_ceiling(payload, LOCAL_LLM_STREAM_TOKEN_CEILING)
     fb_clean, fb_hes = extract_hesitate_marker(strip_thinking_blocks(offline_fallback_text))
     if _shiro_fp is not None:
         fb_clean = _shiro_fp.sanitize_facet_text(fb_clean, facet)
@@ -2358,101 +2616,144 @@ def stream_local_llm_thought(
             "keep_alive": LOCAL_LLM_KEEP_ALIVE,
             "options": {
                 "num_ctx": LOCAL_LLM_NUM_CTX,
-                "num_predict": max_tok,
+                "num_predict": max(48, min(80, max_tok)),
                 "temperature": temp,
                 "top_p": TOP_P,
-                "repeat_penalty": 1.18,
-                "repeat_last_n": 128,
-                "frequency_penalty": freq_p,
-                "presence_penalty": pres_p,
+                # Qwen 3.5 / Ollama docs: moderate repeat_penalty avoids mid-word truncation
+                "repeat_penalty": 1.08,
+                "repeat_last_n": 64,
+                "frequency_penalty": min(0.25, freq_p),
+                "presence_penalty": min(0.25, pres_p),
             },
         }
 
-    conn = None
+    scheme = parsed.scheme or "http"
+    t_out = max(0.5, min(24.0, float(timeout_sec)))
+    body_bytes = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
     acc_parts: list[str] = []
     last_clean = ""
-    try:
-        t_out = max(0.5, min(6.0, float(timeout_sec)))
-        if parsed.scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=t_out)
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=t_out)
-        body_bytes = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
-        conn.request(
-            "POST",
-            chat_path,
-            body=body_bytes,
-            headers={
-                "Host": host,
-                "Content-Type": "application/json",
-                "Accept": "application/x-ndjson, text/event-stream",
-            },
-        )
-        resp = conn.getresponse()
-        status = int(getattr(resp, "status", 0))
-        if status < 200 or status >= 300:
+    api_error = ""
+    done_reason = ""
+    thinking_seen = False
+
+    for attempt in range(2):
+        conn = None
+        reused = False
+        reusable = False
+        stream_done = False
+        acc_parts = []
+        last_clean = ""
+        api_error = ""
+        done_reason = ""
+        thinking_seen = False
+        try:
+            conn, reused = _LOCAL_HTTP_POOL.acquire(scheme, host, port, "chat", t_out)
+            conn.request(
+                "POST",
+                chat_path,
+                body=body_bytes,
+                headers={
+                    "Host": host,
+                    "Content-Type": "application/json",
+                    "Accept": "application/x-ndjson, text/event-stream",
+                    "Connection": "keep-alive",
+                },
+            )
+            resp = conn.getresponse()
+            status = int(getattr(resp, "status", 0))
+            conn_hdr = str(resp.getheader("Connection") or "").lower()
+            if status < 200 or status >= 300:
+                try:
+                    resp.read()
+                    reusable = (conn_hdr != "close") and (not getattr(resp, "will_close", False))
+                except Exception:
+                    reusable = False
+                return {
+                    "text": fb_clean,
+                    "used_llm": False,
+                    "provider": "local",
+                    "has_hesitate": fb_hes,
+                    "fallback_reason": f"local_http_{status}",
+                    "model": model,
+                    "elapsed_sec": round(time.monotonic() - t0, 3),
+                }
+            for raw_b in resp:
+                if abort_check is not None and abort_check():
+                    break
+                if (time.monotonic() - t0) >= t_out:
+                    break
+                line = raw_b.decode("utf-8", errors="ignore").strip() if isinstance(raw_b, (bytes, bytearray)) else str(raw_b or "").strip()
+                if not line:
+                    continue
+                delta = None
+                is_done = False
+                if is_lm:
+                    delta, is_done = parse_sse_delta_line(line)
+                else:
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            if obj.get("error"):
+                                api_error = str(obj.get("error") or "").strip()[:80]
+                                is_done = True
+                            else:
+                                msg = obj.get("message") or {}
+                                if isinstance(msg, dict):
+                                    c = msg.get("content")
+                                    if isinstance(c, str) and c:
+                                        delta = c
+                                    if msg.get("thinking"):
+                                        thinking_seen = True
+                                if obj.get("done_reason"):
+                                    done_reason = str(obj.get("done_reason") or "").strip()
+                                is_done = bool(obj.get("done"))
+                    except Exception:
+                        continue
+                if delta:
+                    acc_parts.append(delta)
+                    stripped = strip_thinking_blocks("".join(acc_parts), hide_partial_tag=True)
+                    clean_now, _ = extract_hesitate_marker(stripped)
+                    if _shiro_fp is not None:
+                        clean_now = _shiro_fp.sanitize_facet_text(clean_now, facet)
+                    if on_delta is not None and clean_now and clean_now != last_clean:
+                        last_clean = clean_now
+                        try:
+                            on_delta(delta, clean_now)
+                        except Exception:
+                            pass
+                if is_done:
+                    stream_done = True
+                    break
+            # Only return connection to keep-alive pool when stream completed cleanly
+            reusable = stream_done and (conn_hdr != "close") and (not getattr(resp, "will_close", False))
+            break
+        except Exception as exc:
+            reusable = False
+            if reused and attempt == 0 and (not acc_parts) and isinstance(exc, (http.client.HTTPException, OSError)):
+                continue
             return {
                 "text": fb_clean,
                 "used_llm": False,
                 "provider": "local",
                 "has_hesitate": fb_hes,
-                "fallback_reason": f"local_http_{status}",
+                "fallback_reason": f"local_err:{type(exc).__name__}",
                 "model": model,
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
-        for raw_b in resp:
-            if abort_check is not None and abort_check():
-                break
-            if (time.monotonic() - t0) >= t_out:
-                break
-            line = raw_b.decode("utf-8", errors="ignore").strip() if isinstance(raw_b, (bytes, bytearray)) else str(raw_b or "").strip()
-            if not line:
-                continue
-            delta = None
-            is_done = False
-            if is_lm:
-                delta, is_done = parse_sse_delta_line(line)
-            else:
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        msg = obj.get("message") or {}
-                        c = msg.get("content") if isinstance(msg, dict) else None
-                        if isinstance(c, str) and c:
-                            delta = c
-                        is_done = bool(obj.get("done"))
-                except Exception:
-                    continue
-            if delta:
-                acc_parts.append(delta)
-                stripped = strip_thinking_blocks("".join(acc_parts), hide_partial_tag=True)
-                clean_now, _ = extract_hesitate_marker(stripped)
-                if _shiro_fp is not None:
-                    clean_now = _shiro_fp.sanitize_facet_text(clean_now, facet)
-                if on_delta is not None and clean_now and clean_now != last_clean:
-                    last_clean = clean_now
-                    try:
-                        on_delta(delta, clean_now)
-                    except Exception:
-                        pass
-            if is_done:
-                break
-    except Exception as exc:
+        finally:
+            if conn is not None:
+                _LOCAL_HTTP_POOL.release(scheme, host, port, "chat", conn, reusable=reusable)
+
+    if api_error and not acc_parts:
         return {
             "text": fb_clean,
             "used_llm": False,
             "provider": "local",
             "has_hesitate": fb_hes,
-            "fallback_reason": f"local_err:{type(exc).__name__}",
+            "fallback_reason": f"local_api_err:{api_error}",
             "model": model,
             "elapsed_sec": round(time.monotonic() - t0, 3),
         }
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
     full_raw = strip_thinking_blocks("".join(acc_parts))
     full_text, has_hes = extract_hesitate_marker(full_raw)
@@ -2468,12 +2769,17 @@ def stream_local_llm_thought(
             "model": model,
             "elapsed_sec": round(time.monotonic() - t0, 3),
         }
+    empty_reason = (
+        "local_thinking_only"
+        if thinking_seen
+        else ("local_load_only" if done_reason == "load" else "local_empty")
+    )
     return {
         "text": fb_clean,
         "used_llm": False,
         "provider": "local",
         "has_hesitate": fb_hes,
-        "fallback_reason": "local_empty",
+        "fallback_reason": empty_reason,
         "model": model,
         "elapsed_sec": round(time.monotonic() - t0, 3),
     }
@@ -2524,20 +2830,47 @@ def stream_hybrid_shiro_thought(
     _probe = probe_fn or probe_local_llm
     _local_stream = local_stream_fn or stream_local_llm_thought
 
-    pr = _probe(u_local, m_local, LOCAL_PROBE_TIMEOUT_SEC)
+    pr = _probe(u_local, m_local, LOCAL_LLM_PROBE_TIMEOUT_SEC)
     if pr.get("ok") and pr.get("model"):
+        loc_budget = max(float(timeout_sec), LOCAL_LLM_WARM_TIMEOUT_SEC)
         res_loc = _local_stream(
             base_url=u_local,
             model=str(pr["model"]),
             payload=payload,
             on_delta=on_delta,
-            timeout_sec=timeout_sec,
+            timeout_sec=loc_budget,
             offline_fallback_text=offline_fallback_text,
             facet=facet,
             abort_check=abort_check,
         )
         if res_loc.get("used_llm"):
             return res_loc
+        # Prioritize Local AI over canned bank: retry once on empty/transient socket disconnect
+        _rsn_loc = str(res_loc.get("fallback_reason") or "")
+        if _rsn_loc in _LOCAL_TRANSIENT_ERR_TAGS and not (abort_check and abort_check()):
+            if log_fn is not None:
+                try:
+                    log_fn(f"Retry local stream after {_rsn_loc} ({res_loc.get('elapsed_sec', 0):.2f}s)")
+                except Exception:
+                    pass
+            res_retry = _local_stream(
+                base_url=u_local,
+                model=str(pr["model"]),
+                payload=payload,
+                on_delta=on_delta,
+                timeout_sec=loc_budget,
+                offline_fallback_text=offline_fallback_text,
+                facet=facet,
+                abort_check=abort_check,
+            )
+            if res_retry.get("used_llm"):
+                return res_retry
+            res_loc = res_retry
+        if log_fn is not None:
+            try:
+                log_fn(f"Local stream failed: {res_loc.get('fallback_reason') or 'local_empty'} ({res_loc.get('elapsed_sec', 0):.2f}s)")
+            except Exception:
+                pass
         return {
             "text": fb_clean,
             "used_llm": False,
@@ -2548,6 +2881,11 @@ def stream_hybrid_shiro_thought(
             "elapsed_sec": float(res_loc.get("elapsed_sec", 0.0)),
         }
 
+    if log_fn is not None:
+        try:
+            log_fn(f"Local probe failed: {pr.get('reason') or 'local_unreachable'} ({pr.get('latency_ms', 0):.0f}ms)")
+        except Exception:
+            pass
     return {
         "text": fb_clean,
         "used_llm": False,

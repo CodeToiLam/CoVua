@@ -1,5 +1,5 @@
 # [PHANTOM_V41_BRAIN_SOUL_ARM_APPLIED]
-import sys, os, json, html, time, math, random, ctypes, shutil, sqlite3, subprocess, threading, traceback
+import sys, os, re, json, html, time, math, random, ctypes, shutil, sqlite3, subprocess, threading, traceback
 # Chống xung đột OpenMP DLL giữa PyTorch, OpenCV và PyQt6 trên Windows
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
@@ -32,9 +32,22 @@ try:
 except Exception:
     pass
 # ---------------------------------------------------------------------------------
+from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import datetime
 from collections import deque, OrderedDict
+import config_store as _config_store
+from config_store import log_suppressed
+from overlay_widgets import (
+    BoardCanvasOverlay,
+    KatanaZeroDialogueWidget,
+    RespondBarWidget,
+    _set_style_if_changed,
+    _set_text_if_changed,
+    exclude_window_from_capture,
+    get_physical_window_rect,
+    set_window_click_through,
+)
 
 import numpy as np
 import cv2
@@ -74,13 +87,21 @@ try:
 except Exception:
     _shiro_avatar = None
 try:
+    import shiro_commentary_director as _shiro_cd
+except Exception:
+    _shiro_cd = None
+try:
     import fair_play_monitor as _fair_play
 except Exception:
     _fair_play = None
+try:
+    import fair_play_baseline as _fp_baseline
+except Exception:
+    _fp_baseline = None
 import webbrowser
-from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox, QTabWidget, QSlider, QFileDialog, QProgressBar, QFrame, QGridLayout, QScrollArea, QSplitter, QSizeGrip
-from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QSize, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QPolygonF, QRegion, QPainterPath, QMovie, QPixmap, QLinearGradient, QBrush
+from PyQt6.QtWidgets import QApplication, QWidget, QPushButton, QLabel, QHBoxLayout, QVBoxLayout, QPlainTextEdit, QTextBrowser, QLineEdit, QComboBox, QTabWidget, QSlider, QFileDialog, QProgressBar, QFrame, QGridLayout, QScrollArea, QSplitter, QStackedWidget, QSizeGrip
+from PyQt6.QtCore import Qt, QRect, QRectF, QPoint, QPointF, QSize, QTimer, QThread, pyqtSignal, QObject
+from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics, QPolygonF, QRegion, QPainterPath, QMovie, QPixmap, QLinearGradient, QBrush
 
 # ==============================================================================
 # 1. CẤU HÌNH & TIỆN ÍCH HỆ THỐNG
@@ -147,38 +168,11 @@ def cleanup_orphaned_mei_temp():
 
 
 def load_config() -> dict:
-    cfg = {}
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    cfg = loaded
-        except Exception:
-            pass
-    cfg.setdefault("chat_language", "en")
-    cfg.setdefault("voice_enabled", False)
-    cfg.setdefault("sfx_blip", False)
-    cfg.setdefault("llm_provider", "local")
-    cfg.setdefault("local_llm_url", "http://127.0.0.1:11434")
-    cfg.setdefault("local_llm_model", "qwen3.5:4b")
-    cfg.setdefault("sketch_arrows_enabled", True)
-    cfg.setdefault("idle_chatter_enabled", True)
-    cfg.setdefault("lichess_gate_enabled", False)
-    cfg.setdefault("lichess_bot_token", "")
-    cfg.setdefault("lichess_auto_matchmaking", False)
-    cfg.setdefault("lichess_time_control", "3+2")
-    return cfg
+    return _config_store.load_config(CONFIG_FILE)
 
 
 def save_config(data: dict):
-    try:
-        cfg = load_config()
-        cfg.update(data)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+    return _config_store.save_config(CONFIG_FILE, data)
 
 
 def find_stockfish(saved_path: str = "") -> str:
@@ -212,54 +206,17 @@ def find_stockfish(saved_path: str = "") -> str:
     return ""
 
 
-def exclude_window_from_capture(widget) -> bool:
-    if os.name != "nt":
-        return False
-    if not getattr(exclude_window_from_capture, "_timer_set", False):
-        try:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-            exclude_window_from_capture._timer_set = True
-        except Exception:
-            pass
-    try:
-        hwnd = int(widget.winId())
-        # Gan co WS_EX_NOACTIVATE (0x08000000) de click vao Overlay KHONG lam mat Focus trinh duyet (0 window.onblur)
-        ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
-        ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x08000000)
-        return bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011))
-    except Exception:
-        return False
+# [Extracted -> overlay_widgets.py] exclude_window_from_capture
 
 
-def set_window_click_through(widget, enable: bool):
-    if os.name != "nt":
-        return
-    try:
-        hwnd = int(widget.winId())
-        s = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
-        ctypes.windll.user32.SetWindowLongW(hwnd, -20, (s | 0x00000020 | 0x00080000) if enable else (s & ~0x00000020))
-    except Exception:
-        pass
+# [Extracted -> overlay_widgets.py] set_window_click_through
 
 
 def is_left_mouse_down() -> bool:
     return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000) if os.name == "nt" else False
 
 
-def get_physical_window_rect(widget) -> dict:
-    if os.name == "nt":
-        try:
-            r = wintypes.RECT()
-            if ctypes.windll.user32.GetWindowRect(int(widget.winId()), ctypes.byref(r)):
-                w, h = r.right - r.left, r.bottom - r.top
-                if w > 0 and h > 0:
-                    return {"left": int(r.left), "top": int(r.top), "width": int(w), "height": int(h)}
-        except Exception:
-            pass
-    dpr = widget.devicePixelRatioF()
-    tl = widget.mapToGlobal(QPoint(0, 0))
-    return {"left": int(round(tl.x() * dpr)), "top": int(round(tl.y() * dpr)),
-            "width": int(round(widget.width() * dpr)), "height": int(round(widget.height() * dpr))}
+# [Extracted -> overlay_widgets.py] get_physical_window_rect
 
 
 def format_move_vi(board: chess.Board, move: chess.Move) -> str:
@@ -1614,2649 +1571,14 @@ from concurrent.futures import ThreadPoolExecutor
 # ------------------------------------------------------------------------------
 # [2.1] DATA MODELS: AnalysisResult & EngineCandidate
 # ------------------------------------------------------------------------------
-EngineCandidate = namedtuple("EngineCandidate", "move ponder eval_white mate")
-_Cand = namedtuple("_Cand", "move ponder clamped_ev mate my_raw_ev my_mate human_prob matilda_prob")
-
-
-class AnalysisResult:
-    """Chuẩn hóa kết quả đầu ra của Bộ não (Best move, Evaluation, PV, Mate, Candidates)."""
-    __slots__ = (
-        "best_move", "alt_move", "ponder_move", "eval_white", "alt_eval_white",
-        "mate", "candidates", "maia_probs", "maia_logits", "matilda_probs",
-        "pacing", "stime", "is_human_sub",
-        "pv_moves", "true_best_ev", "true_second_ev", "true_best_uci", "true_best_mate"
-    )
-
-    def __init__(self, best_move=None, alt_move=None, ponder_move=None,
-                 eval_white=0.0, alt_eval_white=0.0, mate=None,
-                 candidates=None, maia_probs=None, maia_logits=None, matilda_probs=None,
-                 pacing="", stime="", is_human_sub=False,
-                 pv_moves=None, true_best_ev=None, true_second_ev=None,
-                 true_best_uci="", true_best_mate=None):
-        self.best_move = best_move
-        self.alt_move = alt_move
-        self.ponder_move = ponder_move
-        self.eval_white = eval_white
-        self.alt_eval_white = alt_eval_white
-        self.mate = mate
-        self.candidates = candidates or []
-        self.maia_probs = maia_probs or {}
-        self.maia_logits = maia_logits or {}
-        self.matilda_probs = matilda_probs or {}
-        self.pacing = pacing
-        self.stime = stime
-        self.is_human_sub = is_human_sub
-        self.pv_moves = pv_moves or []
-        self.true_best_ev = eval_white if true_best_ev is None else true_best_ev
-        self.true_second_ev = alt_eval_white if true_second_ev is None else true_second_ev
-        self.true_best_uci = true_best_uci
-        self.true_best_mate = mate if true_best_mate is None else true_best_mate
-
-    def to_tuple(self):
-        return (
-            self.best_move, self.alt_move, self.ponder_move,
-            self.eval_white, self.alt_eval_white, self.mate,
-            self.pacing, self.stime, self.is_human_sub
-        )
-
-
-def _clamp(v, lo, hi):
-    return max(lo, min(hi, v))
-
-
-# ------------------------------------------------------------------------------
-# [2.2] CHESS UTILS: Kiểm tra nước đi, thế cờ, quân treo (Độc lập 100% khỏi Human Layer)
-# ------------------------------------------------------------------------------
-class ChessUtils:
-    """Chứa các thuật toán kiểm tra chiến thuật bàn cờ thuần túy, không chứa yếu tố ngẫu nhiên con người."""
-
-    @staticmethod
-    def detect_game_phase(board: chess.Board) -> str:
-        npm = sum(_popcount(board.pieces_mask(pt, chess.WHITE) | board.pieces_mask(pt, chess.BLACK)) * PIECE_VALUES[pt]
-                  for pt in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN))
-        if npm <= 2600:
-            return "ENDGAME"
-        return "OPENING" if (board.fullmove_number <= 10 and npm >= 5200) else "MIDDLEGAME"
-
-    @staticmethod
-    def is_threatened(board: chess.Board, sq: int, color: chess.Color) -> bool:
-        p = board.piece_at(sq)
-        if not p or p.piece_type == chess.KING:
-            return False
-        atks = board.attackers(not color, sq)
-        if not atks:
-            return False
-        if not board.attackers(color, sq):
-            return True
-        return min((PIECE_VALUES.get(board.piece_at(a).piece_type, 100) for a in atks if board.piece_at(a)), default=100) < PIECE_VALUES.get(p.piece_type, 100)
-
-    @classmethod
-    def see_capture_gain(cls, board: chess.Board, move: chess.Move) -> int:
-        """
-        Static Exchange Evaluation (SEE) đệ quy chuẩn cờ vua (dùng trong WintrCat/freechess):
-        Tính điểm vật chất ròng (centipawns) mà bên đi `move` thu được tại ô `move.to_square`
-        sau chuỗi ăn đổi tối ưu hợp lệ của cả 2 bên (tự động tính cả quân bị ghim & X-ray).
-        """
-        if not board.is_capture(move):
-            return 0
-        to_sq = move.to_square
-        vp = board.piece_at(to_sq)
-        gain0 = PIECE_VALUES.get(vp.piece_type, 100) if vp else (100 if board.is_en_passant(move) else 0)
-        if move.promotion:
-            gain0 += PIECE_VALUES.get(move.promotion, 900) - 100
-
-        b_sim = board.copy(stack=False)
-        b_sim.push(move)
-        recaps = [
-            m for m in b_sim.legal_moves
-            if m.to_square == to_sq and b_sim.is_capture(m)
-        ]
-        if not recaps:
-            return gain0
-        recaps.sort(
-            key=lambda m: PIECE_VALUES.get(b_sim.piece_at(m.from_square).piece_type, 100) if b_sim.piece_at(m.from_square) else 100
-        )
-        return gain0 - max(0, cls.see_capture_gain(b_sim, recaps[0]))
-
-    @classmethod
-    def leaves_piece_hanging(cls, board: chess.Board, move: chess.Move) -> bool:
-        """
-        Kiem tra nuoc di co lam mat quan >= Ma/Tuong (320) mot cach vo ich khong.
-        Da tru gia tri quan dich vua an duoc (captured_val) de KHONG bao nham khi Doi quan (Trade)!
-        """
-        us = board.turn
-        mover_p = board.piece_at(move.from_square)
-        mover_val = PIECE_VALUES.get(mover_p.piece_type, 100) if mover_p else 100
-        cap_p = board.piece_at(move.to_square)
-        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
-
-        before = {
-            sq for sq in chess.SQUARES
-            if board.color_at(sq) == us and PIECE_VALUES.get(board.piece_type_at(sq), 0) >= 320 and cls.is_threatened(board, sq, us)
-        }
-        board.push(move)
-        try:
-            if board.is_check():
-                for opp_m in board.legal_moves:
-                    if board.is_capture(opp_m):
-                        victim = board.piece_at(opp_m.to_square)
-                        attacker = board.piece_at(opp_m.from_square)
-                        if victim and victim.color == us:
-                            v_val = PIECE_VALUES.get(victim.piece_type, 0)
-                            a_val = PIECE_VALUES.get(attacker.piece_type, 100) if attacker else 100
-                            is_king_cap = bool(attacker and attacker.piece_type == chess.KING)
-                            # Chi coi la mat quan neu gia tri quan bi an lon hon quan ta vua an duoc >= 180
-                            if (v_val - captured_val >= 180) and (
-                                is_king_cap
-                                or (not board.is_attacked_by(us, opp_m.to_square))
-                                or (v_val - a_val >= 180)
-                            ):
-                                return True
-                return False
-
-            # 1. Xet tai o dich (move.to_square): Neu ta vua an quan ngang gia hoac lon hon (captured_val >= mover_val - 50)
-            #    thi du doi thu an lai cung la DOI QUAN (Trade), KHONG PHAI treo quan!
-            if mover_val - captured_val >= 180:
-                if cls.is_threatened(board, move.to_square, us):
-                    return True
-                for opp_m in board.legal_moves:
-                    if opp_m.to_square == move.to_square and board.is_capture(opp_m):
-                        if cls.see_capture_gain(board, opp_m) - captured_val >= 180:
-                            return True
-
-            # 2. Xet cac quan khac tren ban co bi ho suon sau khi di
-            after = {
-                sq for sq in chess.SQUARES
-                if sq != move.to_square and board.color_at(sq) == us
-                and (PIECE_VALUES.get(board.piece_type_at(sq), 0) - captured_val >= 180)
-                and cls.is_threatened(board, sq, us)
-            }
-            return bool(after - before)
-        finally:
-            board.pop()
-
-    @staticmethod
-    def is_fast_reflex_position(board: chess.Board) -> bool:
-        legal = list(board.legal_moves)
-        if len(legal) == 1:
-            return True
-        if board.move_stack:
-            last_m = board.peek()
-            if any(m.to_square == last_m.to_square and board.is_capture(m) for m in legal):
-                return True
-        return False
-
-    @staticmethod
-    def compute_board_tension(board: chess.Board) -> float:
-        legal = list(board.legal_moves)
-        caps = sum(1 for m in legal if board.is_capture(m))
-        chks = sum(1 for m in legal if board.gives_check(m))
-        return float(min(1.0, (caps * 1.55 + chks * 1.25) / 14.0 + min(1.0, max(1, len(legal)) / 40.0) * 0.35))
-
-    @classmethod
-    def score_positional_prior(cls, board: chess.Board, move: chess.Move, phase: str) -> float:
-        """Hàm đánh giá Prior hình cờ cơ sở (Độc lập, dùng cho HybridReranker khi không có Maia logits)."""
-        p = board.piece_at(move.from_square)
-        if not p:
-            return -1.5
-        bonus, us, pt = 0.0, board.turn, p.piece_type
-        ff, fr = chess.square_file(move.from_square), chess.square_rank(move.from_square)
-        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
-        back = 0 if us == chess.WHITE else 7
-        adv = (tr - fr) if us == chess.WHITE else (fr - tr)
-        is_cap, chk = board.is_capture(move), board.gives_check(move)
-
-        if board.move_stack and move.to_square == board.move_stack[-1].to_square and is_cap:
-            bonus += 0.60
-        if board.is_castling(move):
-            bonus += 0.55
-        if phase == "OPENING":
-            if pt in (chess.KNIGHT, chess.BISHOP) and fr == back and adv > 0:
-                bonus += 0.40
-            if move.to_square in CENTER_SQUARES:
-                bonus += 0.30
-            elif move.to_square in EXTENDED_CENTER:
-                bonus += 0.16
-            if pt == chess.QUEEN and board.fullmove_number <= 6 and not is_cap:
-                bonus -= 0.32
-        elif phase == "MIDDLEGAME":
-            if move.to_square in EXTENDED_CENTER:
-                bonus += 0.15
-            if is_cap or chk:
-                bonus += 0.20
-        elif phase == "ENDGAME":
-            if pt in (chess.PAWN, chess.KING) and adv > 0:
-                bonus += 0.30
-        if adv < 0 and pt in (chess.KNIGHT, chess.BISHOP, chess.QUEEN) and not cls.is_threatened(board, move.from_square, us):
-            bonus -= 0.32
-        return bonus
-
-    @classmethod
-    def fallback_tactical_candidates(cls, board: chess.Board) -> list:
-        """Bộ đánh giá chiến thuật dự phòng (MVV-LVA + Checkmate + Stalemate + Safety) khi mất Stockfish."""
-        sign = 1.0 if board.turn == chess.WHITE else -1.0
-        cands = []
-        scored = []
-        for m in board.legal_moves:
-            sc = 0.0
-            victim = board.piece_at(m.to_square)
-            attacker = board.piece_at(m.from_square)
-            if victim:
-                v_val = PIECE_VALUES.get(victim.piece_type, 100) / 100.0
-                a_val = PIECE_VALUES.get(attacker.piece_type, 100) / 100.0 if attacker else 1.0
-                sc += v_val - 0.08 * a_val
-            elif board.is_en_passant(m):
-                sc += 1.0
-            if m.promotion:
-                sc += (PIECE_VALUES.get(m.promotion, 900) - 100) / 100.0
-            if m.to_square in CENTER_SQUARES:
-                sc += 0.25
-            elif m.to_square in EXTENDED_CENTER:
-                sc += 0.12
-            if board.is_castling(m):
-                sc += 0.45
-            board.push(m)
-            is_mate = board.is_checkmate()
-            is_stalemate = board.is_stalemate()
-            is_chk = board.is_check()
-            board.pop()
-            if is_mate:
-                cands.append(EngineCandidate(m, None, 99.0 * sign, 1 * int(sign)))
-                continue
-            if is_stalemate:
-                sc -= 5.0
-            if is_chk:
-                sc += 0.35
-            if cls.leaves_piece_hanging(board, m):
-                sc -= 2.8
-            scored.append((sc, m))
-        if not cands and scored:
-            scored.sort(key=lambda x: x[0], reverse=True)
-            cands = [EngineCandidate(m, None, _clamp(sc, -9.5, 9.5) * sign, None) for sc, m in scored[:6]]
-        return cands
-
-    @classmethod
-    def extract_tactical_fact(cls, board: chess.Board, move: chess.Move, mate=None) -> str:
-        """Deterministic Fact Extractor (~0.5ms): Giai thich ly do chien thuat cua nuoc di."""
-        if not move or move not in board.legal_moves:
-            return ""
-        us = board.turn
-        them = not us
-        sign = 1 if us == chess.WHITE else -1
-        if mate is not None and mate * sign > 0:
-            return "Chiếu hết!" if abs(int(mate)) == 1 else f"Chiếu hết {abs(int(mate))} nước"
-        mover = board.piece_at(move.from_square)
-        if not mover:
-            return ""
-        is_cap = board.is_capture(move)
-        was_threat = cls.is_threatened(board, move.from_square, us)
-        see_g = cls.see_capture_gain(board, move) if is_cap else 0
-        was_pinned_them = {sq for sq in chess.SQUARES if board.color_at(sq) == them and board.is_pinned(them, sq)}
-        b2 = board.copy(stack=False)
-        b2.push(move)
-        if b2.is_checkmate():
-            return "Chiếu hết!"
-        if move.promotion:
-            return "Phong cấp"
-        if board.is_castling(move):
-            return "Nhập thành an toàn"
-        m_val = PIECE_VALUES.get(mover.piece_type, 100)
-        fork_targets = 0
-        for sq_t in b2.attacks(move.to_square):
-            tp = b2.piece_at(sq_t)
-            if tp and tp.color == them:
-                t_val = PIECE_VALUES.get(tp.piece_type, 100)
-                if tp.piece_type == chess.KING or t_val > m_val or (t_val >= 320 and not b2.is_attacked_by(them, sq_t)):
-                    fork_targets += 1
-        if fork_targets >= 2:
-            return "Bắt đôi (Fork)"
-        if mover.piece_type in (chess.BISHOP, chess.ROOK, chess.QUEEN):
-            for sq_t in b2.attacks(move.to_square):
-                if b2.color_at(sq_t) == them and sq_t not in was_pinned_them and b2.is_pinned(them, sq_t):
-                    return "Ghim quân (Pin)"
-        if is_cap and see_g >= 180:
-            return "Ăn lời chất"
-        if b2.is_check():
-            if move.to_square not in b2.checkers():
-                return "Chiếu mở!"
-            return "Chiếu Vua"
-        if was_threat and not cls.is_threatened(b2, move.to_square, us):
-            return "Cứu quân"
-        if mover.piece_type == chess.PAWN:
-            tr = chess.square_rank(move.to_square)
-            if (us == chess.WHITE and tr >= 5) or (us == chess.BLACK and tr <= 2):
-                return "Đẩy Tốt phong cấp"
-        return ""
-
-
-# ------------------------------------------------------------------------------
-# [2.3] STOCKFISH CORE (Bắt buộc: Search, MultiPV, Eval, PV, Mate)
-# ------------------------------------------------------------------------------
-class StockfishCore:
-    """Lõi Engine Stockfish độc lập: Chỉ phụ trách UCI Search, MultiPV, Eval, PV và Mate."""
-
-    def __init__(self, saved_path: str = ""):
-        self.engine = None
-        self.engine_path = ""
-        self.sf_name = "SF"
-        self.last_error = ""
-        self.lock = threading.Lock()
-        self.cancel = threading.Event()
-        if saved_path:
-            self.load_engine(saved_path)
-
-    def _kill_unlocked(self):
-        eng, self.engine = self.engine, None
-        if eng:
-            try:
-                eng.quit()
-            except Exception:
-                try:
-                    proc = getattr(eng, "process", None) or getattr(getattr(eng, "transport", None), "_proc", None)
-                    if proc:
-                        proc.kill()
-                except Exception:
-                    pass
-
-    def _spawn_unlocked(self, sf_path: str) -> bool:
-        try:
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            eng = chess.engine.SimpleEngine.popen_uci(sf_path, creationflags=flags, timeout=4.0)
-            cpu_n = os.cpu_count() or 4
-            n_threads = min(4, max(1, min(2, cpu_n // 2)))
-            for k, v in (("Threads", n_threads), ("Hash", 128), ("Move Overhead", 10), ("UCI_LimitStrength", False)):
-                if k in eng.options:
-                    try:
-                        eng.configure({k: v})
-                    except Exception:
-                        pass
-            self.engine, self.engine_path = eng, sf_path
-            self.last_error = ""
-            return True
-        except Exception as e:
-            self.engine, self.last_error = None, f"Không thể chạy Engine: {e}"
-            return False
-
-    def load_engine(self, sf_path: str) -> bool:
-        if not sf_path or not (os.path.exists(sf_path) or shutil.which(sf_path)):
-            self.last_error = "Đường dẫn Stockfish không tồn tại!"
-            return False
-        self.cancel.set()
-        with self.lock:
-            self._kill_unlocked()
-            if self._spawn_unlocked(sf_path):
-                save_config({"stockfish_path": sf_path})
-                return True
-            return False
-
-    def clear_hash(self):
-        if self.lock.acquire(timeout=0.25):
-            try:
-                if self.engine and "Clear Hash" in self.engine.options:
-                    self.engine.configure({"Clear Hash": None})
-            except Exception:
-                pass
-            finally:
-                self.lock.release()
-
-    def search_multipv(self, board: chess.Board, depth: int, time_limit: float, multipv: int, should_abort=None) -> list:
-        """Chạy Stockfish MultiPV và trả về danh sách EngineCandidate(move, ponder, eval_white, mate)."""
-        cands = []
-        acquired = self.lock.acquire(timeout=max(1.5, float(time_limit) + 1.5))
-        if not acquired:
-            self.last_error = "Stockfish busy timeout"
-            return cands
-        try:
-            self.cancel.clear()
-            if should_abort and should_abort():
-                return cands
-            if self.engine is None and self.engine_path:
-                self._spawn_unlocked(self.engine_path)
-            if self.engine is not None:
-                try:
-                    pv_map, t0 = {}, time.perf_counter()
-                    hard_cap = max(1.2, float(time_limit) + 1.2)
-                    self.last_top_pv = []
-                    with self.engine.analysis(board, chess.engine.Limit(depth=depth, time=time_limit), multipv=multipv) as an:
-                        for info in an:
-                            if "pv" in info and "score" in info:
-                                pv_map[info.get("multipv", 1)] = info
-                            elapsed = time.perf_counter() - t0
-                            if (self.cancel.is_set() or (should_abort and should_abort())) and pv_map:
-                                break
-                            if elapsed >= (time_limit + 0.35) and pv_map:
-                                break
-                            if elapsed >= hard_cap:
-                                break
-                    if 1 in pv_map:
-                        self.last_top_pv = list(pv_map[1].get("pv", [])[:5])
-                    for idx in sorted(pv_map):
-                        pv = pv_map[idx].get("pv", [])
-                        if pv:
-                            sc = pv_map[idx]["score"].white()
-                            cp = sc.score(mate_score=10000)
-                            cands.append(EngineCandidate(
-                                pv[0],
-                                pv[1] if len(pv) >= 2 else None,
-                                (cp / 100.0) if cp is not None else 0.0,
-                                sc.mate()
-                            ))
-                except Exception:
-                    self._kill_unlocked()
-        finally:
-            self.lock.release()
-        return cands
-
-    def eval_specific_moves(self, board: chess.Board, moves: list, depth: int = 10, time_limit: float = 0.06, should_abort=None) -> list:
-        if not moves:
-            return []
-        cands = []
-        with self.lock:
-            self.cancel.clear()
-            if should_abort and should_abort():
-                return []
-            if self.engine is None and self.engine_path:
-                self._spawn_unlocked(self.engine_path)
-            if self.engine is None:
-                return []
-            try:
-                pv_map, t0 = {}, time.perf_counter()
-                with self.engine.analysis(board, chess.engine.Limit(depth=depth, time=time_limit), multipv=len(moves), root_moves=moves) as an:
-                    for info in an:
-                        if "pv" in info and "score" in info:
-                            pv_map[info.get("multipv", 1)] = info
-                        if (self.cancel.is_set() or (should_abort and should_abort())) and pv_map:
-                            break
-                        if (time.perf_counter() - t0) >= time_limit:
-                            break
-                for idx in sorted(pv_map):
-                    pv = pv_map[idx].get("pv", [])
-                    if pv:
-                        sc = pv_map[idx]["score"].white()
-                        cp = sc.score(mate_score=10000)
-                        cands.append(EngineCandidate(
-                            pv[0], pv[1] if len(pv) >= 2 else None,
-                            (cp / 100.0) if cp is not None else 0.0, sc.mate()
-                        ))
-            except Exception:
-                proc_obj = getattr(getattr(self.engine, "protocol", None), "transport", None)
-                proc_rc = None
-                try:
-                    proc_rc = proc_obj.get_returncode() if proc_obj is not None and hasattr(proc_obj, "get_returncode") else None
-                except Exception:
-                    proc_rc = -1
-                if proc_rc is not None:
-                    self._kill_unlocked()
-        return cands
-
-    def quick_eval_white(self, board: chess.Board) -> float | None:
-        info_t = self.quick_eval_details(board)
-        return info_t[0] if info_t is not None else None
-
-    def quick_eval_details(self, board: chess.Board) -> tuple | None:
-        """
-        Trả về (best_white_ev, second_white_ev, best_move_uci, best_white_mate) ở Depth 10 (MultiPV=2)
-        để chấm điểm nước đi của đối thủ chính xác tuyệt đối như Chess.com / WintrCat.
-        """
-        if not board.is_valid() or board.is_game_over():
-            return None
-        cands = self.search_multipv(board, depth=10, time_limit=0.065, multipv=2)
-        if not cands:
-            return None
-        top = cands[0]
-        sec = cands[1] if len(cands) > 1 else top
-        return (
-            _clamp(top.eval_white, -12.0, 12.0),
-            _clamp(sec.eval_white, -12.0, 12.0),
-            top.move.uci(),
-            top.mate,
-        )
-
-    def quick_threat_san(self, board: chess.Board, should_abort=None) -> str:
-        if not board.is_valid() or board.is_check() or board.is_game_over():
-            return ""
-        b_null = board.copy(stack=False)
-        try:
-            b_null.push(chess.Move.null())
-        except Exception:
-            return ""
-        if not b_null.is_valid() or b_null.is_game_over():
-            return ""
-        saved_pv = list(getattr(self, "last_top_pv", []))
-        try:
-            cands = self.search_multipv(b_null, depth=9, time_limit=0.04, multipv=1, should_abort=should_abort)
-            if not cands:
-                return ""
-            top = cands[0]
-            opp_sign = 1.0 if b_null.turn == chess.WHITE else -1.0
-            opp_mate = (top.mate * opp_sign) if top.mate is not None else None
-            opp_ev = top.eval_white * opp_sign
-            if (opp_mate is not None and 0 < opp_mate <= 4) or (opp_ev >= 2.2 and (b_null.is_capture(top.move) or b_null.gives_check(top.move))):
-                if top.move in b_null.legal_moves:
-                    m_tag = f" (M{abs(int(opp_mate))})" if (opp_mate is not None and opp_mate > 0) else ""
-                    return f"{b_null.san(top.move)}{m_tag}"
-            return ""
-        finally:
-            self.last_top_pv = saved_pv
-
-    def close(self):
-        self.cancel.set()
-        if self.lock.acquire(timeout=0.5):
-            try:
-                self._kill_unlocked()
-            finally:
-                self.lock.release()
-        else:
-            self._kill_unlocked()
-
-
-# ------------------------------------------------------------------------------
-# [2.4] MAIA POLICY (Tùy chọn: Move probabilities, Policy logits)
-# ------------------------------------------------------------------------------
-def _install_builtin_hf_hub_shim(default_model_dir: str):
-    """
-    Giả lập huggingface_hub bằng urllib.request có sẵn của Python nếu máy chưa cài huggingface-hub
-    (Giúp chạy hoàn hảo trên Python 3.15 mà không cần Microsoft Visual C++ 14.0 để build pyyaml).
-    """
-    try:
-        import huggingface_hub
-        return
-    except ImportError:
-        pass
-    import types, urllib.request
-    hf_mod = types.ModuleType("huggingface_hub")
-    hf_utils = types.ModuleType("huggingface_hub.utils")
-
-    class HfHubHTTPError(Exception):
-        pass
-
-    class EntryNotFoundError(Exception):
-        pass
-
-    class LocalEntryNotFoundError(FileNotFoundError):
-        pass
-
-    hf_utils.HfHubHTTPError = HfHubHTTPError
-    hf_utils.EntryNotFoundError = EntryNotFoundError
-    hf_utils.LocalEntryNotFoundError = LocalEntryNotFoundError
-    hf_mod.utils = hf_utils
-
-    def hf_hub_download(repo_id=None, filename=None, subfolder=None, revision=None,
-                        cache_dir=None, local_dir=None, local_files_only=False, **kwargs):
-        c_dir = str(cache_dir or local_dir or default_model_dir)
-        os.makedirs(c_dir, exist_ok=True)
-        rel_path = f"{subfolder.strip('/')}/{filename}" if subfolder else str(filename)
-        safe_repo = str(repo_id).replace("/", "__")
-        dest_dir = os.path.join(c_dir, safe_repo)
-        os.makedirs(dest_dir, exist_ok=True)
-        dest_path = os.path.join(dest_dir, rel_path.replace("/", os.sep))
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-
-        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-            return dest_path
-        for root, _, files in os.walk(c_dir):
-            for f in files:
-                if f == os.path.basename(rel_path):
-                    cand = os.path.join(root, f)
-                    if os.path.getsize(cand) > 0:
-                        return cand
-        if local_files_only:
-            raise LocalEntryNotFoundError(f"Offline mode: {rel_path} not found in {c_dir}")
-
-        rev = revision or "main"
-        url = f"https://huggingface.co/{repo_id}/resolve/{rev}/{rel_path}"
-        tmp_path = dest_path + ".downloading"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out_f:
-            shutil.copyfileobj(resp, out_f, length=1024 * 256)
-        os.replace(tmp_path, dest_path)
-        return dest_path
-
-    def snapshot_download(repo_id=None, revision=None, cache_dir=None, local_dir=None,
-                          local_files_only=False, **kwargs):
-        c_dir = str(cache_dir or local_dir or default_model_dir)
-        safe_repo = str(repo_id).replace("/", "__")
-        dest_dir = os.path.join(c_dir, safe_repo)
-        os.makedirs(dest_dir, exist_ok=True)
-        for root, _, files in os.walk(dest_dir):
-            for f in files:
-                if f.lower().endswith((".pt", ".pth", ".ckpt", ".safetensors", ".bin")):
-                    return dest_dir
-        if local_files_only:
-            raise LocalEntryNotFoundError(f"Offline snapshot not found for {repo_id}")
-        api_url = f"https://huggingface.co/api/models/{repo_id}"
-        req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            info = json.loads(resp.read().decode("utf-8"))
-        for sib in info.get("siblings", []):
-            rfile = sib.get("rfilename", "")
-            if rfile and not rfile.startswith("."):
-                hf_hub_download(repo_id=repo_id, filename=rfile, revision=revision, cache_dir=c_dir)
-        return dest_dir
-
-    hf_mod.hf_hub_download = hf_hub_download
-    hf_mod.snapshot_download = snapshot_download
-    sys.modules["huggingface_hub"] = hf_mod
-    sys.modules["huggingface_hub.utils"] = hf_utils
-
-
-_INLINE_MAIA_BRIDGE_CODE = r"""
-import os, sys, json, math, glob, re, types, shutil, urllib.request
-from collections import deque
-from functools import lru_cache
-
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-_REAL_STDOUT = sys.stdout
-sys.stdout = sys.stderr
-
-try:
-    import site
-    if getattr(sys.flags, "no_site", 0):
-        site.main()
-    _py_tag = f"Python{sys.version_info.major}{sys.version_info.minor}"
-    _py_dot = f"{sys.version_info.major}.{sys.version_info.minor}"
-    _la = os.environ.get("LOCALAPPDATA", "")
-    _ra = os.environ.get("APPDATA", "")
-    for _p in (
-        glob.glob(os.path.join(_la, "Python", f"pythoncore-{_py_dot}*", "Lib", "site-packages"))
-        + [os.path.join(_la, "Programs", "Python", _py_tag, "Lib", "site-packages")]
-        + [os.path.join(_ra, "Python", _py_tag, "site-packages")]
-    ):
-        if os.path.isdir(_p) and _p not in sys.path:
-            site.addsitedir(_p)
-except Exception:
-    pass
-
-MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else "maia3_models"
-
-try:
-    import huggingface_hub
-except ImportError:
-    hf_mod = types.ModuleType("huggingface_hub")
-    hf_utils = types.ModuleType("huggingface_hub.utils")
-    class LocalEntryNotFoundError(FileNotFoundError): pass
-    hf_utils.LocalEntryNotFoundError = LocalEntryNotFoundError
-    hf_utils.HfHubHTTPError = Exception
-    hf_utils.EntryNotFoundError = Exception
-    hf_mod.utils = hf_utils
-    def hf_hub_download(repo_id=None, filename=None, subfolder=None, revision=None,
-                        cache_dir=None, local_dir=None, local_files_only=False, **kwargs):
-        c_dir = str(cache_dir or local_dir or MODEL_DIR)
-        rel_path = f"{subfolder.strip('/')}/{filename}" if subfolder else str(filename)
-        dest_dir = os.path.join(c_dir, str(repo_id).replace("/", "__"))
-        dest_path = os.path.join(dest_dir, rel_path.replace("/", os.sep))
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-            return dest_path
-        for root, _, files in os.walk(c_dir):
-            for f in files:
-                if f == os.path.basename(rel_path) and os.path.getsize(os.path.join(root, f)) > 0:
-                    return os.path.join(root, f)
-        if local_files_only:
-            raise LocalEntryNotFoundError(rel_path)
-        url = f"https://huggingface.co/{repo_id}/resolve/{revision or 'main'}/{rel_path}"
-        tmp_p = dest_path + ".downloading"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=120) as r, open(tmp_p, "wb") as f_out:
-            shutil.copyfileobj(r, f_out, length=1024 * 256)
-        os.replace(tmp_p, dest_path)
-        return dest_path
-    hf_mod.hf_hub_download = hf_hub_download
-    sys.modules["huggingface_hub"] = hf_mod
-    sys.modules["huggingface_hub.utils"] = hf_utils
-
-import chess
-
-def _clamp(v, lo, hi): return max(lo, min(hi, v))
-def send_json(obj):
-    _REAL_STDOUT.write("MAIA_JSON:" + json.dumps(obj) + "\n")
-    _REAL_STDOUT.flush()
-
-def main():
-    try:
-        import torch
-        torch.set_num_threads(min(4, max(2, (os.cpu_count() or 4) // 4)))
-        try:
-            torch.set_flush_denormal(True)
-        except Exception:
-            pass
-        from maia3.uci import load_model, parse_args
-        from maia3.model_registry import resolve_checkpoint_path
-        from maia3.utils import get_all_possible_moves, mirror_move
-        from maia3.dataset import get_historical_tokens, tokenize_board
-
-        @lru_cache(maxsize=4096)
-        def _cached_tokenize(fen_str: str):
-            return tokenize_board(chess.Board(fen_str))
-
-        os.makedirs(MODEL_DIR, exist_ok=True)
-        cfg, tag_ver = None, "79M"
-        for _m_spec, _tv in (("maia3-79m", "79M"), ("maia3-23m", "23M"), ("maia3-5m", "5M")):
-            try:
-                _c = parse_args(["--model", _m_spec, "--device", "cpu"])
-                try:
-                    _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR, local_files_only=True)
-                except Exception:
-                    _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=MODEL_DIR)
-                cfg, tag_ver = _c, _tv
-                break
-            except Exception:
-                continue
-        if cfg is None:
-            raise RuntimeError("Khong tai duoc maia3-79m / maia3-23m / maia3-5m")
-        model = load_model(cfg)
-        model.eval()
-        index = {m: i for i, m in enumerate(get_all_possible_moves())}
-        with torch.inference_mode():
-            ht0 = deque([_cached_tokenize(chess.STARTING_FEN)], maxlen=8)
-            t0 = get_historical_tokens(ht0, cfg, base=180.0, inc=0.0, clk_left_before=180.0, clk_ponder=0.0).unsqueeze(0)
-            model(t0, torch.tensor([1900], dtype=torch.long), torch.tensor([1900], dtype=torch.long))
-        send_json({"ready": True, "tag": tag_ver})
-    except Exception as e:
-        send_json({"ready": False, "error": f"{type(e).__name__}: {e}"})
-        return
-
-    with torch.inference_mode():
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            if line == "QUIT":
-                break
-            req_id = 0
-            try:
-                req = json.loads(line)
-                req_id = int(req.get("id", 0))
-                init_fen = str(req.get("initial_fen") or req.get("fen") or "startpos").replace("\r", " ").replace("\n", " ").strip()
-                if init_fen.lower() in ("", "startpos"):
-                    b_c = chess.Board()
-                else:
-                    try:
-                        b_c = chess.Board(init_fen)
-                    except Exception:
-                        b_c = chess.Board(str(req.get("fen") or chess.STARTING_FEN))
-                hist_ucis = req.get("move_history_uci")
-                seq_ucis = hist_ucis if isinstance(hist_ucis, list) and hist_ucis else req.get("moves", [])
-                for u in seq_ucis:
-                    u_s = str(u).strip().lower()
-                    if not re.match(r"^[a-h][1-8][a-h][1-8][qrbn]?$", u_s):
-                        continue
-                    try:
-                        mv = chess.Move.from_uci(u_s)
-                        if mv in b_c.legal_moves:
-                            b_c.push(mv)
-                    except Exception:
-                        pass
-                revs = [b_c.fen()]
-                tmp = b_c.copy()
-                while tmp.move_stack and len(revs) < 8:
-                    tmp.pop()
-                    revs.append(tmp.fen())
-                ht = deque((_cached_tokenize(f_s) for f_s in reversed(revs)), maxlen=8)
-                raw_elo = float(req.get("elo", 2000))
-                if req.get("effective_elo") is not None:
-                    self_elo = int(_clamp(req.get("effective_elo"), 1100, 2600))
-                else:
-                    t_e = _clamp(raw_elo, 800.0, 2600.0)
-                    if t_e < 2200.0:
-                        shift_e = 150.0 + 100.0 * _clamp((2200.0 - t_e) / 1000.0, 0.0, 1.0)
-                    else:
-                        shift_e = max(0.0, 150.0 * (1.0 - (t_e - 2200.0) / 400.0))
-                    self_elo = int(round(_clamp(t_e + shift_e, 1100.0, 2600.0)))
-                oppo_elo = int(_clamp(req.get("oppo_elo", self_elo), 1100, 2600))
-                total_secs = float(req.get("total_secs", 180.0))
-                secs_left = float(req.get("secs_left", 180.0))
-                toks = get_historical_tokens(ht, cfg, base=total_secs, inc=0.0, clk_left_before=secs_left, clk_ponder=0.0).unsqueeze(0)
-                el_s = torch.tensor([self_elo], dtype=torch.long)
-                el_o = torch.tensor([oppo_elo], dtype=torch.long)
-                logits, val, _ = model(toks, el_s, el_o)
-                black = (b_c.turn == chess.BLACK)
-                valid_ucis, idx = [], []
-                for m in b_c.legal_moves:
-                    u = m.uci()
-                    k = mirror_move(u) if black else u
-                    if k in index:
-                        valid_ucis.append(u)
-                        idx.append(index[k])
-                if not idx:
-                    send_json({"id": req_id, "probs": {}, "logits": {}, "ev": 0.0})
-                    continue
-                sub_logits = logits.float()[0, idx]
-                raw_logits = [round(float(x), 4) for x in sub_logits.tolist()]
-                # Calibrated non-greedy softmax temperature (v4.8: never 0/argmax)
-                if req.get("temp_eff") is not None:
-                    temp = _clamp(float(req.get("temp_eff")), 0.88, 1.38)
-                else:
-                    raw_p = torch.softmax(sub_logits, dim=-1).tolist()
-                    top5_p = sorted([p for p in raw_p if p > 0.0], reverse=True)[:5]
-                    ent_n = 0.5
-                    if len(top5_p) >= 2:
-                        s5 = sum(top5_p) or 1.0
-                        ent_n = _clamp(-sum((p / s5) * math.log(max(1e-12, p / s5)) for p in top5_p) / math.log(len(top5_p)), 0.0, 1.0)
-                    low_clk = secs_left < 25.0 or (secs_left / max(10.0, total_secs)) < 0.14
-                    temp = 1.05 + _clamp((2150.0 - float(self_elo)) / 2600.0, -0.05, 0.12) + 0.18 * max(0.0, ent_n - 0.50) + (0.11 if low_clk else 0.0)
-                    if ent_n >= 0.72 or low_clk:
-                        temp = max(temp, 1.18)
-                    temp = _clamp(temp, 0.88, 1.30)
-                probs = [round(float(x), 5) for x in torch.softmax(sub_logits / temp, dim=-1).tolist()]
-                wdl = torch.softmax(val.float(), dim=-1)
-                ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
-                ws = _clamp((1.0 - ms) if black else ms, 0.005, 0.995)
-                ev = round(_clamp(2.6 * math.log(ws / (1.0 - ws)), -9.5, 9.5), 3)
-                send_json({"id": req_id, "probs": dict(zip(valid_ucis, probs)), "logits": dict(zip(valid_ucis, raw_logits)), "ev": ev})
-            except Exception as err:
-                send_json({"id": req_id, "probs": {}, "logits": {}, "ev": None, "error": str(err)})
-
-if __name__ == "__main__":
-    main()
-"""
-
-
-class MaiaPolicy:
-    """Module chính sách Maia-3 (79M / 23M / 5M): Tích hợp Built-in HF Downloader, LRU Token Cache & Request-ID Sync."""
-
-    def __init__(self):
-        self.available = False
-        self.ort_sess = None
-        self.ort_in_names = []
-        self.ort_elo_dtype = np.float32
-        self.ort_flip_rank = False
-        self.model = self.cfg = None
-        self.proc = None
-        self.proc_lock = threading.Lock()
-        self.index = {}
-        self.status_name = "Matilda-Human"
-        self.last_load_error = ""
-        if _phantom_bridge is not None and hasattr(_phantom_bridge, "resolve_local_maia3_dir"):
-            self.model_dir = _phantom_bridge.resolve_local_maia3_dir()
-        elif _phantom_bridge is not None:
-            self.model_dir = _phantom_bridge.resolve_local_maia3_23m_dir()
-        else:
-            self.model_dir = os.path.join(BASE_DIR, "maia3_models")
-        _install_builtin_hf_hub_shim(self.model_dir)
-        self._exec = ThreadPoolExecutor(max_workers=1)
-        self._loading = False
-        self._infer_busy = False
-        self._req_counter = 0
-        self._timeout_streak = 0
-        self._cache_lock = threading.Lock()
-        self._token_cache = OrderedDict()
-        self._pred_cache = OrderedDict()
-
-    def start_background_load(self, on_done=None):
-        if on_done is not None:
-            if not hasattr(self, "_callbacks"):
-                self._callbacks = []
-            if on_done not in self._callbacks:
-                self._callbacks.append(on_done)
-        if self.available:
-            if on_done is not None:
-                try:
-                    on_done(True, self.status_name)
-                except Exception:
-                    pass
-            return
-        if self._loading:
-            return
-        self._loading = True
-
-        def _job():
-            ok = False
-            try:
-                ok = self._exec.submit(self._load_sync).result()
-            except Exception as e:
-                self.last_load_error = f"{type(e).__name__}: {e}"
-            finally:
-                self._loading = False
-            for cb in list(getattr(self, "_callbacks", [])):
-                try:
-                    cb(ok, self.status_name)
-                except Exception:
-                    pass
-
-        threading.Thread(target=_job, daemon=True).start()
-
-    def _load_sync(self) -> bool:
-        _install_builtin_hf_hub_shim(self.model_dir)
-        errors = []
-        if not getattr(sys, "frozen", False):
-            try:
-                import torch
-                torch.set_num_threads(min(4, max(2, (os.cpu_count() or 4) // 4)))
-                try:
-                    torch.set_flush_denormal(True)
-                except Exception:
-                    pass
-                from maia3.uci import load_model, parse_args
-                from maia3.model_registry import resolve_checkpoint_path
-                from maia3.utils import get_all_possible_moves
-
-                os.makedirs(self.model_dir, exist_ok=True)
-                cfg, tag_ver = None, "79M"
-                for _ms, _tv in (("maia3-79m", "79M"), ("maia3-23m", "23M"), ("maia3-5m", "5M")):
-                    try:
-                        _c = parse_args(["--model", _ms, "--device", "cpu"])
-                        try:
-                            _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=self.model_dir, local_files_only=True)
-                        except Exception:
-                            _c.checkpoint_path = resolve_checkpoint_path(_c.model_spec, cache_dir=self.model_dir)
-                        cfg, tag_ver = _c, _tv
-                        break
-                    except Exception:
-                        continue
-                if cfg is None:
-                    raise RuntimeError("Khong nap duoc maia3-79m/23m/5m")
-                model = load_model(cfg)
-                model.eval()
-                self.index = {m: i for i, m in enumerate(get_all_possible_moves())}
-                self.cfg, self.model = cfg, model
-                self._infer_sync(chess.Board(), 1950, 180.0, 180.0)
-                self.available = True
-                self.last_load_error = ""
-                self.status_name = f"Maia3-{tag_ver}"
-                return True
-            except Exception as e:
-                errors.append(f"Direct({type(e).__name__}: {e})")
-
-        import glob as _glob
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        user_prof = os.environ.get("USERPROFILE", "")
-        py_candidates = [
-            sys.executable if not getattr(sys, "frozen", False) else None,
-            os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe"),
-            os.path.join(BASE_DIR, "venv", "Scripts", "python.exe"),
-        ]
-        if local_app:
-            py_candidates.extend(sorted(_glob.glob(os.path.join(local_app, "Python", "pythoncore-*", "python.exe")), reverse=True))
-            py_candidates.extend(sorted(_glob.glob(os.path.join(local_app, "Programs", "Python", "Python*", "python.exe")), reverse=True))
-        if user_prof:
-            for c_dir in ("miniconda3", "anaconda3"):
-                py_candidates.append(os.path.join(user_prof, c_dir, "python.exe"))
-        py_candidates.extend([shutil.which("python"), shutil.which("py")])
-
-        seen_py = set()
-        for py_exe in py_candidates:
-            if not py_exe or not os.path.exists(py_exe):
-                continue
-            norm_p = os.path.normcase(os.path.abspath(py_exe))
-            if norm_p in seen_py:
-                continue
-            seen_py.add(norm_p)
-            proc = None
-            try:
-                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                proc = subprocess.Popen(
-                    [py_exe, "-u", "-c", _INLINE_MAIA_BRIDGE_CODE, self.model_dir],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=flags
-                )
-                for _ in range(60):
-                    line = proc.stdout.readline()
-                    if not line:
-                        err_out = ""
-                        try:
-                            err_lines = (proc.stderr.read() or "").strip().splitlines()
-                            if err_lines:
-                                err_out = err_lines[-1]
-                        except Exception:
-                            pass
-                        if err_out:
-                            errors.append(f"{os.path.basename(py_exe)}: {err_out}")
-                        break
-                    line = line.strip()
-                    if "MAIA_JSON:" in line:
-                        js = json.loads(line.split("MAIA_JSON:", 1)[1])
-                        if js.get("ready"):
-                            self.proc = proc
-                            self.available = True
-                            self.last_load_error = ""
-                            _tag_b = str(js.get("tag") or "79M")
-                            self.status_name = f"Maia3-{_tag_b}"
-                            return True
-                        else:
-                            errors.append(f"{os.path.basename(py_exe)}: {js.get('error', 'Bridge init failed')}")
-                        break
-                proc.kill()
-            except Exception as e:
-                errors.append(f"{os.path.basename(py_exe)}({e})")
-                if proc is not None:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-
-        self.available = False
-        self.last_load_error = " | ".join(errors[:3]) if errors else "Không tìm thấy thư viện torch & maia3"
-        return False
-
-    def _tokenize_cached(self, fen_str: str):
-        with self._cache_lock:
-            if fen_str in self._token_cache:
-                self._token_cache.move_to_end(fen_str)
-                return self._token_cache[fen_str]
-        from maia3.dataset import tokenize_board
-        tok = tokenize_board(chess.Board(fen_str))
-        with self._cache_lock:
-            self._token_cache[fen_str] = tok
-            self._token_cache.move_to_end(fen_str)
-            while len(self._token_cache) > 512:
-                self._token_cache.popitem(last=False)
-        return tok
-
-    def _infer_sync(self, board: chess.Board, elo: int, secs_left: float, total_secs: float, oppo_elo: int = None):
-        if oppo_elo is None:
-            oppo_elo = elo
-        try:
-            from human_logic import compute_effective_maia_elo as _eff_maia_elo_fn, compute_calibrated_maia_temp as _calib_temp_fn
-            eff_elo_mapped = int(_eff_maia_elo_fn(elo, 0.0))
-        except Exception:
-            _calib_temp_fn = None
-            _t_e = _clamp(float(elo), 800.0, 2600.0)
-            _shift_e = (150.0 + 100.0 * _clamp((2200.0 - _t_e) / 1000.0, 0.0, 1.0)) if _t_e < 2200.0 else max(0.0, 150.0 * (1.0 - (_t_e - 2200.0) / 400.0))
-            eff_elo_mapped = int(round(_clamp(_t_e + _shift_e, 1100.0, 2600.0)))
-
-        if self.proc is not None:
-            with self.proc_lock:
-                if self.proc.poll() is not None:
-                    raise RuntimeError("Maia3 bridge process exited")
-                self._req_counter += 1
-                req_id = self._req_counter
-                b_c = board.copy()
-                moves = []
-                while b_c.move_stack and len(moves) < 8:
-                    moves.append(b_c.pop().uci())
-                moves.reverse()
-                b_root = board.copy()
-                while b_root.move_stack:
-                    b_root.pop()
-                init_fen = b_root.fen()
-                full_move_history_uci = [mv.uci() for mv in board.move_stack]
-                req = {
-                    "id": req_id,
-                    "fen": b_c.fen(),
-                    "initial_fen": init_fen,
-                    "moves": moves,
-                    "move_history_uci": full_move_history_uci,
-                    "elo": elo,
-                    "effective_elo": eff_elo_mapped,
-                    "oppo_elo": oppo_elo,
-                    "secs_left": secs_left,
-                    "total_secs": total_secs
-                }
-                self.proc.stdin.write(json.dumps(req) + "\n")
-                self.proc.stdin.flush()
-                for _ in range(8):
-                    raw_l = self.proc.stdout.readline()
-                    if not raw_l:
-                        raise RuntimeError("EOF from Maia3 bridge")
-                    raw_l = raw_l.strip()
-                    if "MAIA_JSON:" in raw_l:
-                        resp = json.loads(raw_l.split("MAIA_JSON:", 1)[-1])
-                        if int(resp.get("id", req_id)) == req_id:
-                            return resp.get("probs", {}), resp.get("logits", {}), resp.get("ev", None)
-                return {}, {}, None
-
-        import torch
-        from maia3.dataset import get_historical_tokens
-        from maia3.utils import mirror_move
-        with torch.inference_mode():
-            b_c = board.copy()
-            revs = [b_c.fen()]
-            while b_c.move_stack and len(revs) < 8:
-                b_c.pop()
-                revs.append(b_c.fen())
-            ht = deque((self._tokenize_cached(f_s) for f_s in reversed(revs)), maxlen=8)
-            eff_elo = int(_clamp(eff_elo_mapped, 1100, 2600))
-            eff_oppo = int(_clamp(oppo_elo, 1100, 2600))
-            toks = get_historical_tokens(ht, self.cfg, base=float(total_secs), inc=0.0, clk_left_before=float(secs_left), clk_ponder=0.0).unsqueeze(0)
-            el_s = torch.tensor([eff_elo], dtype=torch.long)
-            el_o = torch.tensor([eff_oppo], dtype=torch.long)
-            logits, val, _ = self.model(toks, el_s, el_o)
-            black = (board.turn == chess.BLACK)
-            valid_ucis, idx = [], []
-            for m in board.legal_moves:
-                u = m.uci()
-                mirrored = mirror_move(u) if black else u
-                if mirrored in self.index:
-                    valid_ucis.append(u)
-                    idx.append(self.index[mirrored])
-            if not idx:
-                return {}, {}, 0.0
-            sub_logits = logits.float()[0, idx]
-            raw_logits = sub_logits.tolist()
-            raw_p = torch.softmax(sub_logits, dim=-1).tolist()
-            top5_p = sorted([p for p in raw_p if p > 0.0], reverse=True)[:5]
-            ent_n = 0.5
-            if len(top5_p) >= 2:
-                s5 = sum(top5_p) or 1.0
-                ent_n = _clamp(-sum((p / s5) * math.log(max(1e-12, p / s5)) for p in top5_p) / math.log(len(top5_p)), 0.0, 1.0)
-            if _calib_temp_fn is not None:
-                temp = float(_calib_temp_fn(
-                    target_elo=float(elo),
-                    normalized_entropy=ent_n,
-                    secs_left=float(secs_left),
-                    total_secs=float(total_secs),
-                    ply=len(board.move_stack),
-                ))
-            else:
-                low_clk = secs_left < 25.0 or (secs_left / max(10.0, total_secs)) < 0.14
-                temp = 1.05 + _clamp((2150.0 - float(eff_elo)) / 2600.0, -0.05, 0.12) + 0.18 * max(0.0, ent_n - 0.50) + (0.11 if low_clk else 0.0)
-                if ent_n >= 0.72 or low_clk:
-                    temp = max(temp, 1.18)
-                temp = _clamp(temp, 0.88, 1.30)
-            probs = torch.softmax(sub_logits / temp, dim=-1).tolist()
-            wdl = torch.softmax(val.float(), dim=-1)
-            ms = float(wdl[0, 2] + 0.5 * wdl[0, 1])
-            ws = _clamp((1.0 - ms) if black else ms, 0.005, 0.995)
-            return dict(zip(valid_ucis, probs)), dict(zip(valid_ucis, raw_logits)), _clamp(2.6 * math.log(ws / (1.0 - ws)), -9.5, 9.5)
-
-    def submit_async(self, board: chess.Board, elo: int = 1950, secs_left: float = 180.0, total_secs: float = 180.0):
-        """Chạy Maia-3 bất đồng bộ song song với Stockfish để giảm 45% tổng độ trễ."""
-        if not self.available or (self.model is None and self.proc is None):
-            return None
-        hist_tail = tuple(mv.uci() for mv in board.move_stack[-7:])
-        cache_key = (board.board_fen(), int(board.turn), int(elo // 50), hist_tail)
-        if not hasattr(self, "_cache_lock"):
-            self._cache_lock = threading.Lock()
-        if not hasattr(self, "_pred_cache"):
-            self._pred_cache = OrderedDict()
-        with self._cache_lock:
-            if cache_key in self._pred_cache:
-                self._pred_cache.move_to_end(cache_key)
-                cached_val = self._pred_cache[cache_key]
-                return ("CACHED", cached_val)
-        if self._infer_busy:
-            return None
-        self._infer_busy = True
-        fut = self._exec.submit(self._infer_sync, board.copy(), elo, secs_left, total_secs)
-        fut.add_done_callback(lambda _f: setattr(self, "_infer_busy", False))
-        return (cache_key, fut)
-
-    def collect_async(self, token, timeout: float = 0.65):
-        if token is None:
-            return {}, {}, None
-        kind, payload = token
-        if kind == "CACHED":
-            return payload
-        try:
-            res = payload.result(timeout=timeout)
-            self._timeout_streak = 0
-            if res and res[0]:
-                with self._cache_lock:
-                    self._pred_cache[kind] = res
-                    self._pred_cache.move_to_end(kind)
-                    while len(self._pred_cache) > 512:
-                        self._pred_cache.popitem(last=False)
-            return res
-        except Exception:
-            self._timeout_streak += 1
-            proc_dead = (self.proc is not None and self.proc.poll() is not None)
-            if proc_dead or self._timeout_streak >= 4:
-                if self.proc is not None:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
-                    self.proc = None
-                self.available = False
-                self._timeout_streak = 0
-                self.start_background_load()
-            return {}, {}, None
-        finally:
-            if getattr(payload, "done", lambda: True)() or self.proc is None:
-                self._infer_busy = False
-
-    def predict(self, board: chess.Board, elo: int = 1950, secs_left: float = 180.0, total_secs: float = 180.0):
-        tok = self.submit_async(board, elo, secs_left, total_secs)
-        return self.collect_async(tok, timeout=0.85)
-
-    def close(self):
-        if self.proc is not None:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
-            self.proc = None
-        try:
-            self._exec.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
-
-Maia3LiteBrain = MaiaPolicy
-
-# ------------------------------------------------------------------------------
-# [2.5] MOVE ANALYSIS / HYBRID RERANKER (Matilda Độc lập - Không dính HumanMoveSelector)
-# ------------------------------------------------------------------------------
-class HybridReranker:
-    """
-    Kết hợp đánh giá của StockfishCore và MaiaPolicy (arXiv:2606.25176v3).
-    Hoàn toàn độc lập: Chỉ gọi ChessUtils, KHÔNG phụ thuộc vào HumanMoveSelector.
-    """
-    _rng = random.Random()
-    _style_vec = np.zeros(32, dtype=np.float32)
-    _style_sigma = 0.0
-    _proj_rng = np.random.RandomState(26062517)
-    _MOVE_U, _, _MOVE_VT = np.linalg.svd(_proj_rng.randn(32, 12), full_matrices=False)
-    _MOVE_PROJ = _MOVE_U.T.astype(np.float32)
-
-    @classmethod
-    def reset_player_style_embedding(cls):
-        """
-        Khởi tạo Vector DNA Phong cách Cá nhân (85% DNA cố định + 15% biến thiên theo ván):
-        Sử dụng seed xác định theo số thứ tự ván đấu (_games_played) để không bị reset ngoài ý muốn.
-        """
-        dna_12d = np.array([-0.18, 0.58, 0.40, -0.10, 0.28, -0.05, 0.38, 0.35, -0.45, 0.28, 0.25, 0.72], dtype=np.float32)
-        base_32d = np.tanh(dna_12d @ cls._MOVE_PROJ)
-        game_seed = 202605 + getattr(HumanMoveSelector, "_games_played", 0) * 97
-        local_rng = random.Random(game_seed)
-        noise_32d = np.array([local_rng.gauss(0.0, 0.15) for _ in range(32)], dtype=np.float32)
-        raw = 0.85 * base_32d + 0.15 * noise_32d
-        nrm = float(np.linalg.norm(raw))
-        cls._style_vec = (raw / nrm) if nrm > 1e-5 else base_32d
-
-    @staticmethod
-    def _win_prob(my_ev: float, my_mate: int | None) -> float:
-        if my_mate is not None:
-            return 0.999 if my_mate > 0 else 0.001
-        return 1.0 / (1.0 + math.exp(-0.40 * _clamp(my_ev, -12.0, 12.0)))
-
-    @classmethod
-    def encode_move_fingerprint_32d(cls, board: chess.Board, move: chess.Move, phase: str) -> np.ndarray:
-        p = board.piece_at(move.from_square)
-        pt = p.piece_type if p else chess.PAWN
-        us = board.turn
-        ff, fr = chess.square_file(move.from_square), chess.square_rank(move.from_square)
-        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
-        adv = ((tr - fr) if us == chess.WHITE else (fr - tr)) / 7.0
-        lat = abs(tf - ff) / 7.0
-        dist = math.hypot(tf - ff, tr - fr) / 9.9
-        is_cap = 1.0 if board.is_capture(move) else 0.0
-        is_chk = 1.0 if board.gives_check(move) else 0.0
-        is_cas = 1.0 if board.is_castling(move) else 0.0
-        to_ctr = 1.0 if move.to_square in CENTER_SQUARES else (0.5 if move.to_square in EXTENDED_CENTER else 0.0)
-        is_pawn_push = 1.0 if (pt == chess.PAWN and adv > 0 and not is_cap) else 0.0
-        victim = board.piece_at(move.to_square)
-        is_q_trade = 1.0 if (pt == chess.QUEEN and victim and victim.piece_type == chess.QUEEN) else 0.0
-        is_dev = 1.0 if (phase == "OPENING" and pt in (chess.KNIGHT, chess.BISHOP) and adv > 0) else 0.0
-        is_heavy = 1.0 if pt in (chess.ROOK, chess.QUEEN) else 0.0
-        flank = 1.0 if (pt == chess.PAWN and tf in (0, 1, 6, 7) and adv > 0) else 0.0
-
-        f12 = np.array([adv, lat, dist, is_cap, is_chk, is_cas, to_ctr, is_pawn_push, is_q_trade, is_dev, is_heavy, flank], dtype=np.float32)
-        phi = np.tanh(f12 @ cls._MOVE_PROJ)
-        nrm = float(np.linalg.norm(phi))
-        return (phi / nrm) if nrm > 1e-5 else phi
-
-    @classmethod
-    def compute_matilda_policy(cls, board: chess.Board, engine_cands: list, maia_logits: dict,
-                               phase: str, target_elo: int, secs_left: float, match_total_secs: float) -> dict:
-        legal = list(board.legal_moves)
-        if not legal:
-            return {}
-        sign = 1.0 if board.turn == chess.WHITE else -1.0
-
-        base_logits = {}
-        if maia_logits:
-            for m in legal:
-                base_logits[m.uci()] = float(maia_logits.get(m.uci(), -3.5))
-        else:
-            for m in legal:
-                base_logits[m.uci()] = ChessUtils.score_positional_prior(board, m, phase) * 2.2
-
-        sorted_prior = sorted(base_logits.items(), key=lambda x: x[1], reverse=True)
-        prior_rank = {u: rk + 1 for rk, (u, _) in enumerate(sorted_prior)}
-        max_prior_l = sorted_prior[0][1]
-
-        eng_map = {}
-        for rk, (mv, pd, rev, mate) in enumerate(engine_cands):
-            my_ev = rev * sign
-            my_m = None if mate is None else mate * sign
-            eng_map[mv.uci()] = (rk + 1, my_ev, my_m, cls._win_prob(my_ev, my_m))
-
-        best_eng_ev = max((v[1] for v in eng_map.values()), default=0.0)
-        best_eng_w = max((v[3] for v in eng_map.values()), default=0.5)
-
-        cand_ucis = list(dict.fromkeys(list(eng_map.keys()) + [u for u, _ in sorted_prior[:16]]))[:22]
-
-        log_b = math.log1p(max(30.0, match_total_secs)) / math.log1p(600.0)
-        clk_ratio = _clamp(secs_left / max(30.0, match_total_secs), 0.05, 1.0)
-        elo_norm = _clamp((target_elo - 1200.0) / 1650.0, 0.05, 1.15)
-        alpha_search = (0.85 + 2.75 * (elo_norm ** 1.35)) * (0.72 + 0.28 * log_b) * (0.70 + 0.30 * math.sqrt(clk_ratio))
-
-        if len(eng_map) >= 2:
-            evs = sorted([v[1] for v in eng_map.values()], reverse=True)
-            spread_gate = 1.18 if (evs[0] - evs[1]) >= 0.45 else 0.92
-        else:
-            spread_gate = 1.0
-
-        final_logits = dict(base_logits)
-        for u in cand_ucis:
-            mv_obj = chess.Move.from_uci(u)
-            if mv_obj not in board.legal_moves:
-                continue
-            p_rk = prior_rank.get(u, 16)
-            p_gap = max_prior_l - base_logits[u]
-            is_p_top1 = 1.0 if p_rk == 1 else 0.0
-
-            phi32 = cls.encode_move_fingerprint_32d(board, mv_obj, phase)
-            style_delta = (cls._style_sigma / math.sqrt(32.0)) * float(np.dot(phi32, cls._style_vec))
-
-            if u in eng_map:
-                e_rk, my_ev, my_m, w_i = eng_map[u]
-                cpl = max(0.0, best_eng_ev - my_ev)
-                dw = max(0.0, best_eng_w - w_i)
-                is_e_top1 = 1.0 if e_rk == 1 else 0.0
-
-                synergy = 0.32 * is_e_top1 + (0.24 if (e_rk <= 2 and p_rk <= 2) else 0.0)
-                loss_pen = alpha_search * spread_gate * (2.65 * dw + 0.42 * min(4.0, cpl))
-                if my_m is not None and my_m > 0:
-                    synergy += 2.20 / max(1, abs(my_m))
-                elif my_m is not None and my_m < 0:
-                    loss_pen += 5.50
-                if target_elo >= 1650 and cpl > 0.30 and ChessUtils.leaves_piece_hanging(board, mv_obj):
-                    loss_pen += 1.65 * elo_norm
-
-                delta_i = synergy - loss_pen + style_delta - 0.04 * min(3.0, p_gap) * (1.0 - is_p_top1)
-            else:
-                unscored_pen = alpha_search * (0.55 + 0.12 * min(6, p_rk))
-                delta_i = style_delta - unscored_pen
-
-            final_logits[u] = base_logits[u] + delta_i
-
-        m_max = max(final_logits.values())
-        exps = {u: math.exp(_clamp(l_val - m_max, -25.0, 25.0)) for u, l_val in final_logits.items()}
-        z_sum = sum(exps.values()) or 1.0
-        return {u: v / z_sum for u, v in exps.items()}
-
-
-MatildaResidualReranker = HybridReranker
-
-
-# ------------------------------------------------------------------------------
-# [2.6] HUMAN SIMULATION & GAME REVIEW LAYER (Tách biệt khỏi Lõi Engine)
-# ------------------------------------------------------------------------------
-class HumanMoveSelector:
-    """
-    Lớp Mô phỏng Hành vi Con người & Game Review (Chỉ chạy sau khi có kết quả từ Brain):
-    - Tủ Khai Cuộc cá nhân (HUMAN_OPENING_BOOK)
-    - MonkFish Simplification (Đổi quân khi dẫn trước, giữ phức tạp khi thua)
-    - Phân loại nước đi Chess.com (!!, !, 📖, ★, ✓, ?!, ?, ??) & Tôm sai lầm đối thủ
-    - Thời gian suy nghĩ theo Trạng thái Bàn cờ: Time(!!) > Time(!) > Time(★) > Time(📖)
-    """
-    _rng = random.Random()
-    _last_ponder_uci = None
-    _prev_think_s = 1.2
-    _prev_my_eval = 0.0
-    _tilt = 0.0
-    _games_played = 0
-    _session_fatigue = 0.0
-    _persona = {"speed": 1.0, "sd_k": 0.42, "premove_bias": 1.0}
-    _tactical_shield_left = 0
-    _tactical_shield_source = ""
-    _tactical_shield_applied_pos = ""
-    _tactical_shield_active_for_pos = (False, 0, "")
-    _tactical_shield_triggered_pos = ""
-
-    last_move_meta = {
-        "sym": "★", "tag": "Tốt nhất", "color": "#22c55e",
-        "alt_sym": "✓", "alt_tag": "Tốt", "state_desc": ""
-    }
-
-    HUMAN_OPENING_BOOK = PERSONAL_OPENING_BOOK
-    _repertoire_ext = None
-    _repertoire_mtime = 0.0
-
-    @classmethod
-    def get_book_entry(cls, b_key: str):
-        rep_p = os.path.join(BASE_DIR, "repertoire.json")
-        try:
-            if os.path.isfile(rep_p):
-                mt = os.path.getmtime(rep_p)
-                if cls._repertoire_ext is None or mt != cls._repertoire_mtime:
-                    with open(rep_p, "r", encoding="utf-8") as f:
-                        cls._repertoire_ext = json.load(f)
-                    cls._repertoire_mtime = mt
-        except Exception:
-            pass
-        src_map = cls._repertoire_ext if isinstance(cls._repertoire_ext, dict) else cls.HUMAN_OPENING_BOOK
-        raw = src_map.get(b_key)
-        if raw is None:
-            return None
-        if isinstance(raw, dict):
-            return raw.get("moves", []), float(raw.get("tol", 0.95)), bool(raw.get("engine_ok", True))
-        return raw, 0.95, True
-
-    detect_game_phase = staticmethod(ChessUtils.detect_game_phase)
-    _is_threatened = staticmethod(ChessUtils.is_threatened)
-    leaves_piece_hanging = classmethod(lambda cls, b, m: ChessUtils.leaves_piece_hanging(b, m))
-    is_fast_reflex_position = staticmethod(ChessUtils.is_fast_reflex_position)
-    compute_board_tension = staticmethod(ChessUtils.compute_board_tension)
-
-    @classmethod
-    def reset_session_persona(cls):
-        cls._games_played += 1
-        cls._last_ponder_uci = None
-        cls._prev_think_s = cls._rng.uniform(0.8, 1.4)
-        cls._prev_my_eval = 0.0
-        cls._tilt = 0.0
-        cls._tactical_shield_left = 0
-        cls._tactical_shield_source = ""
-        cls._tactical_shield_applied_pos = ""
-        cls._tactical_shield_active_for_pos = (False, 0, "")
-        cls._tactical_shield_triggered_pos = ""
-        if cls._games_played >= 3 and (cls._games_played % 4 == 0 or cls._rng.random() < 0.22):
-            cls._session_fatigue = cls._rng.uniform(0.22, 0.45)
-        else:
-            cls._session_fatigue = cls._rng.uniform(-0.06, 0.14)
-        cls._persona = {
-            "speed": _clamp(cls._rng.lognormvariate(0.0, 0.14), 0.78, 1.25),
-            "sd_k": _clamp(cls._rng.uniform(0.34, 0.52), 0.34, 0.52),
-            "premove_bias": _clamp(cls._rng.uniform(0.85, 1.20), 0.85, 1.20),
-        }
-        HybridReranker.reset_player_style_embedding()
-
-    @classmethod
-    def _detect_true_bait_move(cls, board: chess.Board, move: chess.Move, cp_loss: float) -> float:
-        """
-        Mô phỏng 2-ply có kiểm tra tính hợp lệ (loại bỏ sai số quân bị ghim và bỏ ngoại lệ vic_val >= 500):
-        1. Nước đi `move` đã được Stockfish xác nhận mạnh (cp_loss <= 0.14).
-        2. Đặt quân vào ô mà đối phương có nước ăn HỢP LỆ (`legal_moves`) nhìn như lời vật chất.
-        3. Sau khi đối phương ăn (`board.push(opp_cap)`), ta có nước phản kích hợp lệ (`my_reply`)
-           thu lại vật chất một cách AN TOÀN (ô ăn lại không bị đối phương ăn tiếp hoặc đổi lời ròng >= 180 cp).
-        """
-        if cp_loss > 0.14:
-            return 0.0
-        us = board.turn
-        them = not us
-        mover = board.piece_at(move.from_square)
-        if not mover or mover.piece_type == chess.KING:
-            return 0.0
-        mover_val = PIECE_VALUES.get(mover.piece_type, 100)
-        cap_p = board.piece_at(move.to_square)
-        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
-
-        if captured_val >= mover_val - 50:
-            return 0.0
-
-        board.push(move)
-        try:
-            if board.is_check():
-                return 0.0
-            legal_captures = [
-                opp_m for opp_m in board.legal_moves
-                if opp_m.to_square == move.to_square and board.is_capture(opp_m)
-            ]
-            if not legal_captures:
-                return 0.0
-
-            legal_captures.sort(
-                key=lambda m: PIECE_VALUES.get(board.piece_at(m.from_square).piece_type, 100) if board.piece_at(m.from_square) else 100
-            )
-            opp_cap = legal_captures[0]
-            atk_p = board.piece_at(opp_cap.from_square)
-            atk_val = PIECE_VALUES.get(atk_p.piece_type, 100) if atk_p else 100
-
-            defended_pseudo = board.is_attacked_by(us, move.to_square)
-            looks_like_loss = (not defended_pseudo) or (mover_val - atk_val >= 180)
-            if not looks_like_loss:
-                return 0.0
-
-            board.push(opp_cap)
-            try:
-                net_loss_if_taken = mover_val - captured_val
-                has_safe_punishment = False
-
-                for my_reply in board.legal_moves:
-                    if board.is_capture(my_reply):
-                        vic = board.piece_at(my_reply.to_square)
-                        vic_val = PIECE_VALUES.get(vic.piece_type, 0) if vic else 0
-                        my_atk = board.piece_at(my_reply.from_square)
-                        my_atk_val = PIECE_VALUES.get(my_atk.piece_type, 100) if my_atk else 100
-                        if vic_val >= net_loss_if_taken - 20:
-                            board.push(my_reply)
-                            opp_can_recap = any(
-                                m_op.to_square == my_reply.to_square and board.is_capture(m_op)
-                                for m_op in board.legal_moves
-                            )
-                            is_mate_now = board.is_checkmate()
-                            board.pop()
-                            if is_mate_now or (not opp_can_recap) or (vic_val - my_atk_val >= net_loss_if_taken):
-                                has_safe_punishment = True
-                                break
-                    elif board.gives_check(my_reply):
-                        board.push(my_reply)
-                        is_mate_now = board.is_checkmate()
-                        board.pop()
-                        if is_mate_now:
-                            has_safe_punishment = True
-                            break
-
-                if not has_safe_punishment:
-                    return 0.0
-                return 0.72 if mover_val >= 320 else 0.42
-            finally:
-                board.pop()
-        finally:
-            board.pop()
-
-    @classmethod
-    def score_personal_dna(cls, board: chess.Board, move: chess.Move, phase: str, my_eval: float = 0.0, cp_loss: float = 0.0) -> tuple:
-        """He so phong cach tinh gon: chi uu tien nguyen ly co vua chuan (doi quan khi thang, giu phuc tap khi thua, Outpost Ma) khi cp_loss <= 0.12."""
-        prior_sc = ChessUtils.score_positional_prior(board, move, phase)
-        p = board.piece_at(move.from_square)
-        if not p or cp_loss > 0.14:
-            return (prior_sc, 0.0, False)
-        us, them, pt = board.turn, not board.turn, p.piece_type
-        victim = board.piece_at(move.to_square)
-        is_cap = board.is_capture(move)
-        v_val = PIECE_VALUES.get(victim.piece_type, 100) if victim else 0
-        a_val = PIECE_VALUES.get(pt, 100)
-        dna_sc = 0.0
-        my_king = board.king(us)
-        king_under_fire = board.is_check()
-        if my_king is not None and not king_under_fire:
-            k_zone = chess.BB_KING_ATTACKS[my_king] | chess.BB_SQUARES[my_king]
-            king_under_fire = sum(1 for sq_k in chess.scan_forward(k_zone) if board.is_attacked_by(them, sq_k)) >= 2
-
-        if is_cap and victim:
-            if my_eval >= 2.20:
-                if pt == chess.QUEEN and victim.piece_type == chess.QUEEN:
-                    dna_sc += 0.24
-                elif v_val >= 320 and abs(v_val - a_val) <= 50:
-                    dna_sc += 0.16
-            elif my_eval <= -1.20 and not king_under_fire:
-                if pt == chess.QUEEN and victim.piece_type == chess.QUEEN:
-                    dna_sc -= 0.24
-                elif pt == chess.ROOK and victim.piece_type == chess.ROOK:
-                    dna_sc -= 0.14
-        elif (not is_cap) and (not king_under_fire) and ChessUtils.is_threatened(board, move.from_square, us):
-            dna_sc += 0.14
-        if pt == chess.KNIGHT:
-            out_bonus, _ = cls._evaluate_knight_outpost(board, move)
-            dna_sc += min(0.22, out_bonus * 0.50)
-        if board.gives_check(move) and cp_loss <= 0.08:
-            dna_sc += 0.10
-        return (prior_sc, max(-0.26, min(0.26, dna_sc)), False)
-
-    @classmethod
-    def _evaluate_knight_outpost(cls, board: chess.Board, move: chess.Move) -> tuple:
-        """
-        Kiểm tra Outpost Mã chuẩn lý thuyết trên bàn cờ SAU khi đi (`board.push(move)`):
-        - Kiểm tra Tốt đối phương bắt Mã bằng `board.legal_moves` (loại bỏ Tốt địch đang bị ghim).
-        - Kiểm tra Tốt đồng minh bảo vệ Mã KHÔNG bị ghim tuyệt đối vào Vua mình.
-        """
-        us = board.turn
-        them = not us
-        p = board.piece_at(move.from_square)
-        if not p or p.piece_type != chess.KNIGHT:
-            return (0.0, False)
-
-        tf, tr = chess.square_file(move.to_square), chess.square_rank(move.to_square)
-        if tf in (0, 7):
-            return (0.0, False)
-        if not ((us == chess.WHITE and tr in (4, 5)) or (us == chess.BLACK and tr in (2, 3))):
-            return (0.0, False)
-
-        board.push(move)
-        try:
-            legal_enemy_pawn_cap = any(
-                m_op.to_square == move.to_square and board.piece_at(m_op.from_square) == chess.Piece(chess.PAWN, them)
-                for m_op in board.legal_moves
-            )
-            if legal_enemy_pawn_cap:
-                return (0.0, False)
-
-            pawn_supported = any(
-                board.piece_at(sq_s) == chess.Piece(chess.PAWN, us) and not board.is_pinned(us, sq_s)
-                for sq_s in board.attackers(us, move.to_square)
-            )
-            if not pawn_supported:
-                return (0.12, False)
-
-            chaser_rank = (tr + 2) if us == chess.WHITE else (tr - 2)
-            stop_rank = (tr + 1) if us == chess.WHITE else (tr - 1)
-            can_be_chased = False
-            if 0 <= chaser_rank <= 7 and 0 <= stop_rank <= 7:
-                for adj_f in (tf - 1, tf + 1):
-                    if 0 <= adj_f <= 7:
-                        sq_from = chess.square(adj_f, chaser_rank)
-                        sq_to = chess.square(adj_f, stop_rank)
-                        if chess.Move(sq_from, sq_to) in board.legal_moves and board.piece_at(sq_from) == chess.Piece(chess.PAWN, them):
-                            can_be_chased = True
-                            break
-
-            if can_be_chased:
-                return (0.18, False)
-
-            bonus = 0.46 if tf in (2, 3, 4, 5) else 0.34
-            return (bonus, bonus >= 0.44)
-        finally:
-            board.pop()
-
-    @classmethod
-    def score_human_style(cls, board: chess.Board, move: chess.Move, phase: str, my_eval: float = 0.0, cp_loss: float = 0.0) -> float:
-        prior_sc, dna_sc, _ = cls.score_personal_dna(board, move, phase, my_eval, cp_loss)
-        return prior_sc + dna_sc
-
-    @staticmethod
-    def expected_points(ev_pawns: float, mate: int | None = None) -> float:
-        """
-        Mô hình Xác suất thắng Kỳ vọng (Expected Points E in [0.0, 1.0]) chuẩn Lichess / WintrCat / Chess.com:
-        E(cp) = 1 / (1 + exp(-0.00368208 * cp))
-        """
-        if mate is not None:
-            if mate > 0:
-                return max(0.960, 1.0 - 0.002 * min(15, abs(mate)))
-            return min(0.040, 0.002 * min(15, abs(mate)))
-        return 1.0 / (1.0 + math.exp(-0.368208 * _clamp(ev_pawns, -15.0, 15.0)))
-
-    @staticmethod
-    def compute_move_accuracy(ep_before: float, ep_after: float) -> float:
-        """
-        Công thức tính Độ chính xác nước đi (Accuracy % từ 0..100%) chính thức của Lichess & WintrCat:
-        Accuracy% = 103.1668 * exp(-0.04354 * winPercentLost) - 3.1669
-        """
-        win_pct_lost = max(0.0, (ep_before - ep_after) * 100.0)
-        acc = 103.1668 * math.exp(-0.04354 * win_pct_lost) - 3.1669
-        return _clamp(acc, 0.0, 100.0)
-
-    @classmethod
-    def _is_true_wintrcat_sacrifice(cls, board: chess.Board, move: chess.Move) -> bool:
-        """
-        Thuật toán Danger Levels & SEE Sacrifice chuẩn WintrCat/freechess:
-        Kiểm tra nước đi có thực sự thí quân (cho phép đối phương ăn lời ròng >= 180 cp theo SEE)
-        mà không phải là đổi quân ngang giá!
-        """
-        mover_p = board.piece_at(move.from_square)
-        if not mover_p or mover_p.piece_type == chess.KING:
-            return False
-        cap_p = board.piece_at(move.to_square)
-        captured_val = PIECE_VALUES.get(cap_p.piece_type, 0) if cap_p else (100 if board.is_en_passant(move) else 0)
-
-        board.push(move)
-        try:
-            max_opp_see_gain = 0
-            for opp_m in board.legal_moves:
-                if not board.is_capture(opp_m):
-                    continue
-                victim = board.piece_at(opp_m.to_square)
-                if not victim or PIECE_VALUES.get(victim.piece_type, 0) < 320:
-                    continue
-                see_g = ChessUtils.see_capture_gain(board, opp_m)
-                if see_g > max_opp_see_gain:
-                    max_opp_see_gain = see_g
-            return (max_opp_see_gain - captured_val) >= 180
-        finally:
-            board.pop()
-
-    @classmethod
-    def classify_chesscom_move(cls, board: chess.Board, chosen_c, best_c, gap: float, is_book: bool = False, second_c=None) -> tuple:
-        """
-        Bộ phân loại nước đi chuẩn 10 cấp độ của Chess.com & WintrCat (freechess):
-        - Brilliant (!!): Thí quân qua kiểm định SEE + ep_loss <= 0.020 + Thế cờ không thua (0.44 <= ep_chosen) & chưa thắng trắng trước đó (ep_best <= 0.92).
-        - Great (!)     : Nước đi tốt duy nhất (ep_gap >= 0.16) hoặc cứu vãn thế cờ từ thua sang cân bằng/thắng.
-        - Best (★)      : Nước #1 của Engine hoặc ep_loss <= 0.005 (0 - 0.5% Win%).
-        - Excellent (✓) : 0.005 < ep_loss <= 0.020 (0.5 - 2.0% Win%).
-        - Good (👍)     : 0.020 < ep_loss <= 0.050 (2.0 - 5.0% Win%).
-        - Miss (✖)      : Đang có Mate hoặc thắng rõ (ep_best >= 0.78, ep_gap >= 0.14) mà đánh rơi lợi thế.
-        - Inaccuracy (?!): 0.050 < ep_loss <= 0.100 (5.0 - 10.0% Win%).
-        - Mistake (?)   : 0.100 < ep_loss <= 0.200 (10.0 - 20.0% Win%).
-        - Blunder (??)  : ep_loss > 0.200 (>= 20.0% Win%) hoặc đi vào Mate âm.
-        """
-        if is_book:
-            return ("📖", "Sách", "#d97706")
-        if chosen_c is None or best_c is None:
-            return ("★", "Tốt nhất", "#22c55e")
-
-        n_legal = board.legal_moves.count()
-        if n_legal == 1:
-            return ("□", "Bắt buộc", "#94a3b8")
-
-        m = chosen_c.move
-        ep_best = cls.expected_points(best_c.my_raw_ev, best_c.my_mate)
-        ep_chosen = cls.expected_points(chosen_c.my_raw_ev, chosen_c.my_mate)
-        ep_loss = max(0.0, ep_best - ep_chosen)
-        ep_second = cls.expected_points(second_c.my_raw_ev, second_c.my_mate) if second_c else max(0.0, ep_best - 0.22)
-        ep_gap = max(0.0, ep_best - ep_second)
-
-        last_m = board.peek() if board.move_stack else None
-        is_recap = bool(last_m and m.to_square == last_m.to_square and board.is_capture(m))
-
-        # 1. Nước đi Xuất thần (!! Brilliant) - Chuẩn WintrCat & Chess.com (Không đòi hỏi ep_gap cao)
-        if (not is_recap) and ep_loss <= 0.020 and 0.44 <= ep_chosen:
-            sec_mate_v = second_c.my_mate if second_c else None
-            mate_bril_ok = (
-                (best_c.my_mate is None and ep_best <= 0.92)
-                or (best_c.my_mate is not None and best_c.my_mate >= 3 and (sec_mate_v is None or sec_mate_v < 0) and ep_second <= 0.80)
-            )
-            if mate_bril_ok and cls._is_true_wintrcat_sacrifice(board, m):
-                return ("!!", "Xuất thần", "#06b6d4")
-
-        # 2. Nước đi Xuất sắc (! Great Move) - Nước duy nhất giữ ưu thế hoặc cứu vãn ván cờ
-        is_only_good_move = (ep_gap >= 0.16 and 0.25 <= ep_chosen <= 0.92)
-        is_saving_move = (ep_best >= 0.46 and ep_second <= 0.34 and ep_gap >= 0.12)
-        if second_c is not None and (not is_recap) and (m == best_c.move or ep_loss <= 0.008) and (is_only_good_move or is_saving_move) and n_legal >= 3:
-            return ("!", "Xuất sắc", "#3b82f6")
-
-        # 3. Nước đi Tốt nhất (★ Best), Tuyệt vời (✓ Excellent), Tốt (👍 Good)
-        if m == best_c.move or ep_loss <= 0.005:
-            return ("★", "Tốt nhất", "#22c55e")
-        if ep_loss <= 0.020:
-            return ("✓", "Tuyệt vời", "#84cc16")
-        if ep_loss <= 0.050:
-            return ("👍", "Tốt", "#65a30d")
-
-        # 4. Bỏ lỡ cơ hội thắng / Bỏ lỡ Mate (✖ Miss)
-        missed_mate = (best_c.my_mate is not None and best_c.my_mate > 0 and (chosen_c.my_mate is None or chosen_c.my_mate <= 0))
-        missed_tactical_win = (ep_best >= 0.76 and ep_gap >= 0.14 and ep_loss >= 0.090 and 0.35 <= ep_chosen <= 0.62)
-        if missed_mate or missed_tactical_win:
-            return ("✖", "Bỏ lỡ", "#f43f5e")
-
-        # 5. Hơi yếu (?! Inaccuracy), Sai lầm (? Mistake), Ngớ ngẩn (?? Blunder)
-        if chosen_c.my_mate is not None and chosen_c.my_mate < 0 and (best_c.my_mate is None or best_c.my_mate >= 0):
-            return ("??", "Ngớ ngẩn", "#ef4444")
-        if ep_loss <= 0.100:
-            return ("?!", "Hơi yếu", "#eab308")
-        if ep_loss <= 0.200:
-            return ("?", "Sai lầm", "#f97316")
-        return ("??", "Ngớ ngẩn", "#ef4444")
-
-    @classmethod
-    def evaluate_opponent_last_move(cls, board: chess.Board, prev_info, cur_white_ev: float, cur_white_mate: int | None = None) -> tuple:
-        """
-        Chấm điểm nước vừa đi của Đối thủ bằng đúng hệ quy chiếu WintrCat / Chess.com:
-        prev_info có thể là float (prev_white_ev) hoặc tuple (best_white_ev, second_white_ev, best_uci, best_white_mate).
-        """
-        if not board.move_stack:
-            return ("", None, "", "", 0.0)
-        last_m = board.peek()
-        u_str = last_m.uci()
-        if prev_info is None:
-            return (f"[Địch: {u_str} (★ Tốt nhất)] ", last_m, "★", "#22c55e", 0.0)
-
-        if isinstance(prev_info, tuple):
-            prev_white_ev, sec_white_ev, best_uci, prev_white_mate = prev_info
-        else:
-            prev_white_ev = float(prev_info)
-            sec_white_ev = prev_white_ev
-            best_uci = ""
-            prev_white_mate = None
-
-        opp_is_white = (board.turn == chess.BLACK)
-        sign_opp = 1 if opp_is_white else -1
-        opp_ev_before = prev_white_ev * sign_opp
-        opp_sec_before = sec_white_ev * sign_opp
-        opp_ev_after = cur_white_ev * sign_opp
-        opp_mate_before = (prev_white_mate * sign_opp) if prev_white_mate is not None else None
-        opp_mate_after = (cur_white_mate * sign_opp) if cur_white_mate is not None else None
-
-        # Nếu đối thủ đi đúng nước #1 của Stockfish tại thế cờ trước đó -> ep_loss = 0.0
-        played_engine_top1 = bool(best_uci and u_str == best_uci)
-        opp_cp_loss = 0.0 if played_engine_top1 else max(0.0, opp_ev_before - opp_ev_after)
-
-        ep_before = cls.expected_points(opp_ev_before, opp_mate_before)
-        ep_sec_before = cls.expected_points(opp_sec_before, None)
-        ep_after = ep_before if played_engine_top1 else cls.expected_points(opp_ev_after, opp_mate_after)
-        ep_loss = max(0.0, ep_before - ep_after)
-        ep_gap = max(0.0, ep_before - ep_sec_before)
-        acc_opp = cls.compute_move_accuracy(ep_before, ep_after)
-
-        # Kiểm tra xem đối thủ có vừa đi nước Sách, Xuất thần (!!), hay Xuất sắc (!) không
-        b_before = board.copy()
-        b_before.pop()
-        n_legal_opp = b_before.legal_moves.count()
-        prev_last_m = b_before.peek() if b_before.move_stack else None
-        is_opp_recap = bool(prev_last_m and last_m.to_square == prev_last_m.to_square and b_before.is_capture(last_m))
-        b_key_opp = b_before.board_fen() + (" w" if b_before.turn == chess.WHITE else " b")
-        in_book = (board.fullmove_number <= 12 and ep_loss <= 0.015) or any(u == u_str for u, _ in cls.HUMAN_OPENING_BOOK.get(b_key_opp, []))
-
-        if n_legal_opp == 1:
-            sym, tag, col = ("□", "Bắt buộc", "#94a3b8")
-        elif in_book and board.fullmove_number <= 12:
-            sym, tag, col = ("📖", "Sách", "#d97706")
-        elif (not is_opp_recap) and ep_loss <= 0.020 and 0.44 <= ep_after <= 0.92 and opp_mate_before is None and cls._is_true_wintrcat_sacrifice(b_before, last_m):
-            sym, tag, col = ("!!", "Xuất thần!", "#06b6d4")
-        elif (not is_opp_recap) and (played_engine_top1 or ep_loss <= 0.008) and ep_gap >= 0.16 and 0.25 <= ep_after <= 0.92 and n_legal_opp >= 3:
-            sym, tag, col = ("!", "Xuất sắc!", "#3b82f6")
-        elif played_engine_top1 or ep_loss <= 0.005:
-            sym, tag, col = ("★", "Tốt nhất", "#22c55e")
-        elif ep_loss <= 0.020:
-            sym, tag, col = ("✓", "Tuyệt vời", "#84cc16")
-        elif ep_loss <= 0.050:
-            sym, tag, col = ("👍", "Tốt", "#65a30d")
-        elif ((opp_mate_before is not None and opp_mate_before > 0 and (opp_mate_after is None or opp_mate_after <= 0))
-              or (ep_before >= 0.76 and ep_gap >= 0.14 and ep_loss >= 0.090 and 0.35 <= ep_after <= 0.62)):
-            sym, tag, col = ("✖", "Bỏ lỡ!", "#f43f5e")
-        elif opp_mate_after is not None and opp_mate_after < 0 and (opp_mate_before is None or opp_mate_before >= 0):
-            sym, tag, col = ("??", "Ngớ ngẩn!", "#ef4444")
-        elif ep_loss <= 0.100:
-            sym, tag, col = ("?!", "Hơi yếu", "#eab308")
-        elif ep_loss <= 0.200:
-            sym, tag, col = ("?", "Sai lầm", "#f97316")
-        else:
-            sym, tag, col = ("??", "Ngớ ngẩn!", "#ef4444")
-
-        loss_s = f" -{opp_cp_loss:.1f}" if (ep_loss >= 0.050 and opp_cp_loss >= 0.30) else f" {acc_opp:.0f}%"
-        return (f"[Địch: {u_str} ({sym} {tag}{loss_s})] ", last_m, sym, col, acc_opp)
-
-    @classmethod
-    def analyze_board_state_complexity(cls, board: chess.Board, cs: list, gap: float, phase: str, matched_p: bool) -> tuple:
-        us = board.turn
-        them = not us
-        mv_num = board.fullmove_number
-
-        entropy = 0.0
-        if len(cs) >= 2:
-            best_ev = cs[0].my_raw_ev
-            exps = [math.exp(_clamp(-2.8 * max(0.0, best_ev - c.my_raw_ev), -12.0, 0.0)) for c in cs[:6]]
-            z = sum(exps) or 1.0
-            probs = [e / z for e in exps]
-            entropy = -sum(p * math.log(max(1e-6, p)) for p in probs)
-
-        in_check = board.is_check()
-        threatened_major = sum(
-            1 for sq in chess.SQUARES
-            if board.color_at(sq) == us and PIECE_VALUES.get(board.piece_type_at(sq), 0) >= 320 and ChessUtils.is_threatened(board, sq, us)
-        )
-
-        my_king = board.king(us)
-        king_danger = 0.0
-        if my_king is not None:
-            king_zone = chess.BB_KING_ATTACKS[my_king] | chess.BB_SQUARES[my_king]
-            for sq in chess.scan_forward(king_zone):
-                if board.is_attacked_by(them, sq):
-                    king_danger += 0.22
-
-        t = ChessUtils.compute_board_tension(board)
-        out_of_book_pause = (6 <= mv_num <= 10 and phase == "MIDDLEGAME" and not matched_p)
-
-        mult = 0.75 + 0.65 * entropy + 0.55 * t + min(0.75, king_danger)
-        reason = "Chuẩn"
-
-        if in_check and board.legal_moves.count() >= 3:
-            mult += 0.45
-            reason = "Bị chiếu"
-        elif threatened_major >= 1 and not matched_p:
-            mult += 0.55
-            reason = "Bị đe dọa"
-        elif entropy >= 1.05 and phase == "MIDDLEGAME":
-            mult += 0.65
-            reason = "Nhiều hướng"
-        elif out_of_book_pause:
-            mult += 0.40
-            reason = "Lập kế hoạch"
-        elif not matched_p and mv_num > 6 and t >= 0.45:
-            mult += 0.30
-            reason = "Tính biến"
-
-        return (_clamp(mult, 0.55, 3.60), reason)
-
-    @classmethod
-    def estimate_pacing(cls, board: chess.Board, m: chess.Move, ponder: chess.Move,
-                        gap: float, phase: str, secs_left: float = 180.0,
-                        match_total_secs: float = 180.0, policy_probs: dict = None,
-                        is_book: bool = False, move_sym: str = "★", cs: list = None,
-                        is_signature_move: bool = False) -> tuple:
-        last_m = board.peek() if board.move_stack else None
-        legal_moves = list(board.legal_moves)
-        n_legal = len(legal_moves)
-        is_cap = bool(m and board.is_capture(m))
-        recap = bool(last_m and m and m.to_square == last_m.to_square and is_cap)
-        recap_count = sum(1 for lm in legal_moves if last_m and lm.to_square == last_m.to_square and board.is_capture(lm)) if last_m else 0
-        matched_p = bool(last_m and cls._last_ponder_uci and last_m.uci() == cls._last_ponder_uci)
-        cls._last_ponder_uci = ponder.uci() if ponder else None
-        mv_num = board.fullmove_number
-        is_bullet_1p = (match_total_secs <= 65.0)
-        is_blitz_3p = (match_total_secs <= 195.0)
-
-        # 0. Chế độ Sinh tồn khi đồng hồ còn dưới 15 giây (Kích hoạt ở mọi nước đi)
-        if secs_left < 15.0:
-            s = _clamp(cls._rng.lognormvariate(math.log(0.30), 0.25), 0.18, 0.48)
-            cls._prev_think_s = s
-            return f"Siêu tốc {s:.1f}s", f"{s:.1f}s"
-
-        # 1. Nước đi hợp lệ duy nhất trên bàn cờ
-        if n_legal == 1:
-            low_b, high_b = (0.25, 0.62) if is_blitz_3p else (0.32, 0.78)
-            s = _clamp(cls._rng.lognormvariate(math.log((low_b + high_b) * 0.46), 0.22), low_b, high_b)
-            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
-            return f"Bắt buộc {s:.1f}s", f"{s:.1f}s"
-
-        # 2. Tủ Khai Cuộc Cá Nhân
-        if is_book or move_sym == "📖":
-            base_bk = 0.58 if is_blitz_3p else 0.82
-            s = _clamp(cls._rng.lognormvariate(math.log(base_bk), 0.28), 0.35, 1.35 if is_blitz_3p else 1.75)
-            cls._prev_think_s = s
-            return f"Tủ cá nhân {s:.1f}s", f"{s:.1f}s"
-
-        # 3. Phân biệt "Ăn lại hiển nhiên" và "Ăn lại có tính toán"
-        if recap and not is_signature_move:
-            if recap_count == 1 and gap >= 0.85:
-                low_r, high_r = (0.30, 0.72) if is_blitz_3p else (0.38, 0.90)
-                s = _clamp(cls._rng.lognormvariate(math.log((low_r + high_r) * 0.47), 0.24), low_r, high_r)
-                cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
-                return f"Phản xạ {s:.1f}s", f"{s:.1f}s"
-            elif gap >= 0.35:
-                low_r, high_r = (0.58, 1.28) if is_blitz_3p else (0.75, 1.65)
-                s = _clamp(cls._rng.lognormvariate(math.log((low_r + high_r) * 0.48), 0.26), low_r, high_r)
-                cls._prev_think_s = 0.30 * cls._prev_think_s + 0.70 * s
-                return f"Ăn lại {s:.1f}s", f"{s:.1f}s"
-
-        # 4. Đoán trúng nước Ponder hoặc đang trong Chuỗi Kế Hoạch (_plan_chain_left)
-        if matched_p and not is_signature_move and not board.is_check():
-            low_p, high_p = (0.45, 1.15) if is_blitz_3p else (0.55, 1.38)
-            s = _clamp(cls._rng.lognormvariate(math.log((low_p + high_p) * 0.46), 0.26), low_p, high_p)
-            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
-            return f"Đã tính trước {s:.1f}s", f"{s:.1f}s"
-        if getattr(cls, "_plan_chain_left", 0) > 0 and not board.is_check() and ChessUtils.compute_board_tension(board) < 0.65:
-            cls._plan_chain_left -= 1
-            low_p, high_p = (0.50, 1.25) if is_blitz_3p else (0.62, 1.50)
-            s = _clamp(cls._rng.lognormvariate(math.log((low_p + high_p) * 0.47), 0.25), low_p, high_p)
-            cls._prev_think_s = 0.25 * cls._prev_think_s + 0.75 * s
-            return f"Theo kế hoạch {s:.1f}s", f"{s:.1f}s"
-
-        # 5. Khi đồng hồ còn dưới 35 giây
-        if secs_left < 35.0:
-            s = _clamp(cls._rng.lognormvariate(math.log(0.58), 0.28), 0.30, 1.15)
-            cls._prev_think_s = s
-            return f"Gấp {s:.1f}s", f"{s:.1f}s"
-
-        # 6. System 2: Phân tích độ phức tạp bàn cờ & Nhịp ngâm ý tưởng cá nhân (chỉ ngâm khi còn >= 50s)
-        state_mult, state_reason = cls.analyze_board_state_complexity(board, cs or [], gap, phase, matched_p)
-        if is_signature_move and secs_left >= 50.0:
-            state_mult *= cls._rng.uniform(1.15, 1.30)
-            state_reason = "Ý tưởng riêng"
-
-        if is_bullet_1p:
-            u_curve = 0.38 + 0.52 * math.exp(-((mv_num - 16.0) ** 2) / (2.0 * (9.5 ** 2)))
-            tc_scale = _clamp(secs_left / 50.0, 0.40, 1.05)
-            best_min_floor = 0.25
-            best_max_cap = min(2.40, max(0.80, secs_left * 0.06))
-        elif is_blitz_3p:
-            u_curve = 0.85 + 1.30 * math.exp(-((mv_num - 17.0) ** 2) / (2.0 * (10.5 ** 2)))
-            tc_scale = _clamp(secs_left / 145.0, 0.55, 1.20)
-            best_min_floor = 0.48 if phase != "OPENING" else 0.38
-            best_max_cap = min(11.50, max(2.60, secs_left * 0.11))
-        else:
-            u_curve = 1.35 + 2.35 * math.exp(-((mv_num - 18.0) ** 2) / (2.0 * (11.5 ** 2)))
-            tc_scale = _clamp((match_total_secs / 180.0) ** 0.45, 1.00, 1.85) * _clamp(secs_left / 180.0, 0.60, 1.25)
-            best_min_floor = 0.85 if phase != "OPENING" else 0.60
-            best_max_cap = min(22.00, max(5.00, secs_left * 0.14))
-
-        type_mod = 0.75 if is_cap else (0.68 if matched_p else 1.05)
-        mean_best = max(best_min_floor, u_curve * state_mult * type_mod * tc_scale * cls._persona["speed"] * (1.0 - 0.12 * cls._tilt))
-
-        sd = 0.28 + 0.52 * mean_best
-        sigma = math.sqrt(math.log(1.0 + (sd / mean_best) ** 2))
-        mu = math.log(mean_best) - 0.5 * (sigma ** 2)
-        sampled_best = cls._rng.lognormvariate(mu, sigma)
-
-        if (not matched_p) and state_mult >= 1.52 and secs_left >= 55.0 and cls._rng.random() < 0.34:
-            sampled_best *= cls._rng.uniform(1.65, 2.45)
-            cls._plan_chain_left = cls._rng.randint(1, 3)
-
-        s = _clamp(0.12 * cls._prev_think_s + 0.88 * sampled_best, best_min_floor, max(best_min_floor + 0.5, best_max_cap))
-        cls._prev_think_s = s
-
-        if s >= 4.5:
-            tag = f"Nghĩ sâu ({state_reason})"
-        elif s >= 2.0:
-            tag = state_reason if state_reason != "Chuẩn" else "Suy nghĩ"
-        elif s <= 0.9:
-            tag = "Nhịp nhanh"
-        else:
-            tag = state_reason
-        return f"{tag} {s:.1f}s", f"{s:.1f}s"
-
-    @classmethod
-    def select_move(cls, board: chess.Board, candidates: list, human_mode: int = 1,
-                    elo_limit=None, secs_left: float = 180.0,
-                    match_total_secs: float = 180.0, maia_probs: dict = None,
-                    maia_logits: dict = None, matilda_probs: dict = None):
-        if not candidates:
-            return None, None, None, 0.0, 0.0, None, "", "", False
-        sign = 1.0 if board.turn == chess.WHITE else -1.0
-        maia_probs = maia_probs or {}
-        phase = ChessUtils.detect_game_phase(board)
-        mode_str = "BOT" if str(elo_limit).upper() == "BOT" else "HUMAN"
-        eff_elo = 2600 if mode_str == "BOT" else 2300
-
-        if matilda_probs is None:
-            matilda_probs = HybridReranker.compute_matilda_policy(
-                board, candidates, maia_logits or {}, phase, eff_elo, secs_left, match_total_secs
-            )
-
-        q_cand_map = {mv.uci()[:4]: (mv, pd, rev, mate) for mv, pd, rev, mate in candidates if mv.promotion == chess.QUEEN}
-        cs = []
-        seen_ucis = set()
-        for idx_raw, (mv, pd, rev, mate) in enumerate(candidates):
-            my_ev = rev * sign
-            my_m = None if mate is None else mate * sign
-            if mv.promotion and mv.promotion != chess.QUEEN:
-                q_mv = chess.Move(mv.from_square, mv.to_square, promotion=chess.QUEEN)
-                causes_stalemate = False
-                if q_mv in board.legal_moves:
-                    board.push(q_mv)
-                    causes_stalemate = board.is_stalemate()
-                    board.pop()
-                q_info = q_cand_map.get(mv.uci()[:4])
-                q_ev = (q_info[2] * sign) if q_info else -99.0
-                if (my_m is not None and my_m > 0) or causes_stalemate or (idx_raw == 0 and my_ev - q_ev >= 0.50):
-                    pass
-                elif q_info is not None:
-                    mv, pd, rev, mate = q_info
-                    my_ev = rev * sign
-                    my_m = None if mate is None else mate * sign
-            u = mv.uci()
-            if u in seen_ucis:
-                continue
-            seen_ucis.add(u)
-            hp = maia_probs.get(u, 0.0)
-            mp = matilda_probs.get(u, hp)
-            cs.append(_Cand(mv, pd, _clamp(rev, -10.0, 10.0), mate, my_ev, my_m, hp, mp))
-
-        cs.sort(key=lambda c: (999.0 if (c.my_mate is not None and c.my_mate > 0) else (-999.0 if (c.my_mate is not None and c.my_mate < 0) else c.my_raw_ev)), reverse=True)
-        best = cs[0]
-
-        pos_key = f"{board.board_fen()}_{int(board.turn)}"
-        if getattr(cls, "_last_eval_pos_key", None) != pos_key:
-            cls._last_eval_pos_key = pos_key
-            if best.my_raw_ev - cls._prev_my_eval <= -1.4:
-                cls._tilt = min(1.0, cls._tilt + 0.35)
-            else:
-                cls._tilt = max(0.0, cls._tilt * 0.80)
-            cls._prev_my_eval = best.my_raw_ev
-
-        second = cs[1] if len(cs) > 1 else None
-        gap = abs(best.my_raw_ev - second.my_raw_ev) if (second and best.my_mate is None and second.my_mate is None) else 9.9
-        chosen, is_sub, is_book = best, False, False
-        is_signature_move = False
-        mv_num = board.fullmove_number
-        pos_rng = random.Random(hash((board.board_fen(), int(board.turn), cls._games_played)))
-
-        # 1. Tu Khai Cuoc Co Dinh (Vienna/Evans + Dragon/Benko/Marshall + Fixed Counters toi nuoc 12)
-        if human_mode >= 1 and mv_num <= 12 and not board.is_check():
-            b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
-            entry = cls.get_book_entry(b_key)
-            if entry is not None and gap < 1.35:
-                book_opts, entry_tol, eng_ok = entry
-                if mode_str != "BOT" or eng_ok:
-                    book_tol = min(0.35, entry_tol) if mode_str == "BOT" else entry_tol
-                    b_moves, b_weights = [], []
-                    cand_map = {c.move.uci(): c for c in cs}
-                    for u_str, w_prob in book_opts:
-                        mv_b = chess.Move.from_uci(u_str)
-                        is_pawn_gambit = (board.piece_type_at(mv_b.from_square) == chess.PAWN)
-                        if mv_b in board.legal_moves and (is_pawn_gambit or not ChessUtils.leaves_piece_hanging(board, mv_b)):
-                            if u_str in cand_map and (best.my_raw_ev - cand_map[u_str].my_raw_ev) <= book_tol:
-                                mem_mult = ADAPTIVE_MEM.get_opening_weight_mult(b_key, u_str)
-                                b_moves.append(cand_map[u_str])
-                                b_weights.append(max(0.05, float(w_prob) * mem_mult))
-                    if b_moves:
-                        chosen = pos_rng.choices(b_moves, weights=b_weights, k=1)[0]
-                        is_sub = (chosen.move != best.move)
-                        is_book = True
-
-        last_m = board.peek() if board.move_stack else None
-        obvious_recap = bool(last_m and best.move.to_square == last_m.to_square and board.is_capture(best.move) and gap >= 0.75)
-        ep_best = cls.expected_points(best.my_raw_ev, best.my_mate)
-
-        # Luon cap nhat/tieu thu Khien Chien Thuat (!! / !) cho vi tri hien tai, ke ca khi di book/ep buoc/an lai!
-        early_shield = (board.fullmove_number <= 20)
-        shield_pos_key = f"{board.board_fen()}_{int(board.turn)}_{board.fullmove_number}"
-        if human_mode >= 1:
-            if shield_pos_key != cls._tactical_shield_applied_pos:
-                cls._tactical_shield_applied_pos = shield_pos_key
-                if cls._tactical_shield_left > 0:
-                    rem_now = cls._tactical_shield_left
-                    src_now = cls._tactical_shield_source or "!"
-                    cls._tactical_shield_left -= 1
-                    if cls._tactical_shield_left == 0:
-                        cls._tactical_shield_source = ""
-                    cls._tactical_shield_active_for_pos = (True, rem_now, src_now)
-                else:
-                    cls._tactical_shield_active_for_pos = (False, 0, "")
-            tact_shield, tact_rem, tact_src = cls._tactical_shield_active_for_pos
-        else:
-            tact_shield, tact_rem, tact_src = (False, 0, "")
-        any_shield = early_shield or tact_shield
-
-        # 2. CHON NUOC: HUMAN 2300 (Maia3-23M Peak) vs ENGINE SF19 Max Styled
-        if (not is_book) and human_mode >= 1 and len(cs) > 1 and board.legal_moves.count() > 1 and not obvious_recap:
-            best_h_prior = max(best.human_prob, best.matilda_prob)
-            if mode_str == "BOT":
-                # ENGINE SF19: Chi linh hoat chon Top-2 khi gap <= 0.08 (ngang ngua tuyet doi) de tao bat trac chien thuat
-                is_tactically_forced = (best.my_mate is not None and best.my_mate > 0) or (gap > 0.08)
-            else:
-                is_tactically_forced = (
-                    (best.my_mate is not None and best.my_mate > 0 and abs(best.my_mate) <= 4)
-                    or (gap >= 1.15 and best_h_prior >= 0.25)
-                )
-            if is_tactically_forced:
-                chosen = best
-            else:
-                allow_inacc = False
-                if mode_str == "BOT":
-                    max_cp_loss, max_ep_loss = 0.08, 0.012
-                elif tact_shield:
-                    # Khien Chien Thuat (!! 5 nuoc / ! 3 nuoc) -> siet chat tuyet doi
-                    max_cp_loss, max_ep_loss = (0.12, 0.016) if board.is_check() else (0.15, 0.020)
-                elif early_shield:
-                    # Khien chuan xac 20 nuoc dau (<= 20 nuoc dau)
-                    max_cp_loss, max_ep_loss = (0.14, 0.020) if board.is_check() else (0.18, 0.025)
-                elif board.is_check():
-                    max_cp_loss, max_ep_loss = 0.16, 0.022
-                else:
-                    max_cp_loss, max_ep_loss = 0.25, 0.035
-                    if (phase == "MIDDLEGAME" or len(cs) >= 4) and best.my_raw_ev > -1.50 and pos_rng.random() < 0.14:
-                        max_cp_loss, max_ep_loss = 0.60, 0.075
-                        allow_inacc = True
-
-                safe_cands, safe_weights, sig_flags = [], [], []
-                has_maia = bool(maia_probs)
-
-                for idx_c, c in enumerate(cs[:5]):
-                    if c.my_mate is not None and c.my_mate < 0:
-                        continue
-                    cp_loss = max(0.0, best.my_raw_ev - c.my_raw_ev)
-                    ep_c = cls.expected_points(c.my_raw_ev, c.my_mate)
-                    ep_loss = max(0.0, ep_best - ep_c)
-
-                    if idx_c > 0:
-                        if cp_loss > max_cp_loss or ep_loss > max_ep_loss:
-                            continue
-                        if ChessUtils.leaves_piece_hanging(board, c.move):
-                            continue
-
-                    prior_sc, dna_only_sc, is_sig = cls.score_personal_dna(
-                        board, c.move, phase, best.my_raw_ev, cp_loss=cp_loss
-                    )
-
-                    if mode_str == "BOT":
-                        sharp_bonus = 0.30 if (board.gives_check(c.move) or board.is_capture(c.move)) else 0.0
-                        w = math.exp(-1.1 * idx_c - 10.0 * cp_loss + sharp_bonus + 0.35 * dna_only_sc)
-                    elif has_maia:
-                        prior_p = max(0.020, 0.82 * c.human_prob + 0.18 * c.matilda_prob)
-                        cp_pen = 4.20 if any_shield else (1.90 if allow_inacc else 2.85)
-                        w = (prior_p ** 1.15) * math.exp(0.15 * prior_sc + 0.30 * dna_only_sc - cp_pen * cp_loss)
-                    else:
-                        prior_p = max(0.025, c.matilda_prob)
-                        cp_pen_fb = 4.00 if any_shield else 2.60
-                        w = (prior_p ** 1.05) * math.exp(0.30 * dna_only_sc - cp_pen_fb * cp_loss - 0.18 * idx_c)
-
-                    safe_cands.append(c)
-                    safe_weights.append(max(0.001, w))
-                    sig_flags.append(is_sig)
-
-                if len(safe_cands) > 1:
-                    chosen_idx = pos_rng.choices(range(len(safe_cands)), weights=safe_weights, k=1)[0]
-                    chosen = safe_cands[chosen_idx]
-                    is_sub = (chosen.move != best.move)
-                    is_signature_move = sig_flags[chosen_idx]
-                else:
-                    chosen = best
-                    is_signature_move = sig_flags[0] if sig_flags else False
-
-        alt = best if chosen.move != best.move else second
-        sym, tag_vi, hex_col = cls.classify_chesscom_move(board, chosen, best, gap, is_book=is_book, second_c=second)
-        shield_pos_key_post = f"{board.board_fen()}_{int(board.turn)}_{board.fullmove_number}"
-        if human_mode >= 1 and shield_pos_key_post != cls._tactical_shield_triggered_pos and sym in ("!!", "!"):
-            cls._tactical_shield_triggered_pos = shield_pos_key_post
-            if sym == "!!":
-                cls._tactical_shield_left = max(cls._tactical_shield_left, 5)
-                cls._tactical_shield_source = "!!"
-            elif sym == "!" and cls._tactical_shield_left < 3:
-                cls._tactical_shield_left = 3
-                cls._tactical_shield_source = "!"
-        if mode_str == "HUMAN" and is_signature_move and sym in ("★", "✓", "👍"):
-            tag_vi = f"{tag_vi} • Cá tính"
-        if tact_shield:
-            tag_vi = f"{tag_vi} • Khiên {tact_src} ({tact_rem}n)"
-        alt_sym, alt_tag, _ = cls.classify_chesscom_move(board, alt, best, gap, is_book=False, second_c=second) if alt else ("", "", "")
-        cls.last_move_meta = {
-            "sym": sym, "tag": tag_vi, "color": hex_col,
-            "alt_sym": alt_sym, "alt_tag": alt_tag
-        }
-        ps, st = cls.estimate_pacing(
-            board, chosen.move, chosen.ponder, gap, phase, secs_left, match_total_secs,
-            matilda_probs or maia_probs, is_book=is_book, move_sym=sym, cs=cs,
-            is_signature_move=is_signature_move
-        )
-        return chosen.move, (alt.move if alt else None), chosen.ponder, chosen.clamped_ev, (alt.clamped_ev if alt else chosen.clamped_ev), chosen.mate, ps, st, is_sub
-
-
-# ------------------------------------------------------------------------------
-# [2.7] CHESS BRAIN (Bộ điều phối trung tâm: 2 Chế độ HUMAN & BOT)
-# ------------------------------------------------------------------------------
-class ChessBrain:
-    """
-    Bộ điều phối phân tích trung tâm với 2 Chế độ:
-    - Chế độ Shiro von Muzio: Kết hợp Maia3-79M + Brain-Soul-Arm + Phong cách / PGN + Bộ 4 thế tủ Gambit (King's/Smith-Morra & Stafford/Budapest) + Stockfish Guardrail.
-    - Chế độ BOT     : Thuần Stockfish + Giả lập nhịp (Không dùng Maia3, 100% sức mạnh SF).
-    """
-
-    def __init__(self, saved_path: str = ""):
-        self.sf_core = StockfishCore()
-        self.maia = MaiaPolicy()
-        self.human_logic = HumanLogicEngine(
-            db_stats_provider=ADAPTIVE_MEM.get_personal_learning_stats,
-            mistake_provider=ADAPTIVE_MEM.get_mistake,
-            phase_feedback_provider=ADAPTIVE_MEM.get_phase_feedback,
-            mood_provider=ADAPTIVE_MEM.load_mood_state,
-            mood_saver=ADAPTIVE_MEM.save_mood_state,
-            opponent_weakness_provider=ADAPTIVE_MEM.get_opponent_weakness_profile,
-            gambit_weight_provider=ADAPTIVE_MEM.get_gambit_branch_weights,
-        )
-        self.elo_limit = "PERSONAL"
-        self._last_opp_sym = ""
-        self._last_opp_ep_loss = 0.0
-        self._last_opp_eval_drop = 0.0
-        self._last_opp_maia_probs = {}
-        self.last_blunder_double_take = False
-        self.last_is_fast_reflex = False
-        self.last_mouse_urgency = 1.15
-        self.last_alt_hover_move = None
-        self.last_delay_breakdown = ""
-        self.last_arm_command = None
-        self.last_tempted_bad_move = ""
-        self.last_cursor_style = "normal"
-        self.last_bark_text = ""
-        self.last_bark_typing_s = 0.0
-        self.last_is_memory_avoid = False
-        self.last_is_post_blunder_shock = False
-        self.last_memory_retention = 0.0
-        self.last_memory_motif_tag = ""
-        self.last_milestone_tag = ""
-        self.last_muscle_memory_tier = "NONE"
-        self.last_offer_draw = False
-        self.last_neural_tag_vi = ""
-        self._neural_sleep_note = ""
-        if getattr(self.human_logic, "neural", None) is not None:
-            try:
-                _saved_ns = ADAPTIVE_MEM.load_neural_state()
-                if _saved_ns:
-                    self.human_logic.neural.load_dict(_saved_ns)
-                    _last_ts = float(_saved_ns.get("last_played_at", 0.0) or 0.0)
-                    _sleep_nc = self.human_logic.neural.apply_sleep_consolidation(_last_ts)
-                    if _sleep_nc.get("consolidated"):
-                        _sleep_db = ADAPTIVE_MEM.consolidate_sleep_memory(_last_ts)
-                        self._neural_sleep_note = (
-                            f"Ngủ {_sleep_nc.get('hours_slept', 0):.1f}h · gia cố {_sleep_db.get('boosted', 0)} bẫy"
-                        )
-                        ADAPTIVE_MEM.save_neural_state(self.human_logic.neural.to_dict())
-            except Exception:
-                pass
-        self._prefetch_cache = {}
-        self._prefetch_lock = threading.Lock()
-        self.maia.start_background_load()
-        if saved_path:
-            self.load_engine(saved_path)
-
-    @property
-    def engine_id_name(self) -> str:
-        has_sf = (self.sf_core.engine is not None or bool(self.sf_core.engine_path))
-        if str(self.elo_limit).upper() == "BOT":
-            return "Pure-SF + HumanSim" if has_sf else "Chưa nạp SF"
-        if self.maia.available and has_sf:
-            return f"{self.maia.status_name}+SF19"
-        if self.maia.available:
-            return self.maia.status_name
-        if has_sf:
-            return "Matilda+SF"
-        return "Chưa nạp SF"
-
-    @engine_id_name.setter
-    def engine_id_name(self, val):
-        pass
-
-    def _on_maia_loaded(self, ok: bool, name: str):
-        pass
-
-    @property
-    def engine(self):
-        return self.sf_core.engine
-
-    @property
-    def last_error(self) -> str:
-        return self.sf_core.last_error
-
-    @property
-    def cancel(self):
-        return self.sf_core.cancel
-
-    @property
-    def using_stockfish(self) -> bool:
-        return self.sf_core.engine is not None or bool(self.sf_core.engine_path) or self.maia.available
-
-    def load_engine(self, sf_path: str) -> bool:
-        self.maia.start_background_load(on_done=self._on_maia_loaded)
-        ok = self.sf_core.load_engine(sf_path)
-        return ok or self.maia.available
-
-    def set_last_opp_review(self, opp_sym: str = "", opp_acc: float = 100.0, opp_eval_drop: float = 0.0):
-        self._last_opp_sym = str(opp_sym or "")
-        self._last_opp_ep_loss = max(0.0, min(0.65, (100.0 - float(opp_acc)) / 260.0))
-        self._last_opp_eval_drop = max(0.0, float(opp_eval_drop or 0.0))
-
-    def set_strength(self, mode_val):
-        _mv = str(mode_val).upper()
-        self.elo_limit = "BOT" if _mv == "BOT" else "PERSONAL"
-        self.sf_core.cancel.set()
-
-    def clear_hash_on_new_game(self):
-        HumanMoveSelector.reset_session_persona()
-        self.human_logic.reset_for_new_game()
-        with self._prefetch_lock:
-            self._prefetch_cache.clear()
-        self.sf_core.clear_hash()
-
-    def has_prefetch(self, board: chess.Board) -> bool:
-        pkey = (board.board_fen(), int(board.turn), int(board.castling_rights))
-        with self._prefetch_lock:
-            return pkey in self._prefetch_cache
-
-    def quick_eval_white(self, board: chess.Board) -> float | None:
-        return self.sf_core.quick_eval_white(board)
-
-    def prefetch_responses(self, board: chess.Board, opp_cands: list, should_abort=None):
-        """Smart Pondering: Tinh truoc Top-2 nuoc doi thu o Depth sau khi dang doi."""
-        if not opp_cands or not self.using_stockfish:
-            return
-        for cand in opp_cands[:2]:
-            if should_abort and should_abort():
-                return
-            mv = cand.move
-            if mv not in board.legal_moves:
-                continue
-            b_next = board.copy(stack=False)
-            b_next.push(mv)
-            if b_next.is_game_over() or not b_next.is_valid():
-                continue
-            pkey = (b_next.board_fen(), int(b_next.turn), int(b_next.castling_rights))
-            with self._prefetch_lock:
-                if pkey in self._prefetch_cache:
-                    continue
-            d_pre = 22 if _popcount(b_next.occupied) <= 8 else 17
-            c_pre = self.sf_core.search_multipv(b_next, depth=d_pre, time_limit=0.35, multipv=5, should_abort=should_abort)
-            if c_pre and not (should_abort and should_abort()):
-                pv_pre = list(getattr(self.sf_core, "last_top_pv", []))
-                with self._prefetch_lock:
-                    if len(self._prefetch_cache) > 24:
-                        self._prefetch_cache.clear()
-                    self._prefetch_cache[pkey] = (c_pre, pv_pre)
-
-    def analyze(self, board: chess.Board, human_mode: int = 0,
-                secs_left: float = 180.0, match_total_secs: float = 180.0, should_abort=None) -> AnalysisResult:
-        if board.is_game_over() or not board.is_valid():
-            return AnalysisResult()
-
-        is_bot_mode = (str(self.elo_limit).upper() == "BOT")
-        if is_bot_mode:
-            eff_elo = 2600
-        else:
-            try:
-                _cfg_elo = int(load_config().get("personal_elo", load_config().get("human_elo", 2050)))
-            except Exception:
-                _cfg_elo = 2050
-            eff_elo = int(_clamp(_cfg_elo, 1100, 2500))
-
-        maia_probs, maia_logits, maia_ev = {}, {}, None
-        maia_token = None
-
-        if human_mode >= 1 and not is_bot_mode and self.maia.available:
-            maia_token = self.maia.submit_async(
-                board, elo=eff_elo, secs_left=secs_left, total_secs=match_total_secs
-            )
-
-        pkey = (board.board_fen(), int(board.turn), int(board.castling_rights))
-        cands, pv_moves = [], []
-        if human_mode >= 1:
-            with self._prefetch_lock:
-                hit = self._prefetch_cache.pop(pkey, None)
-            if hit is not None:
-                cands, pv_moves = list(hit[0]), list(hit[1])
-
-        if not cands:
-            n_legal = board.legal_moves.count()
-            n_occ = _popcount(board.occupied)
-            is_reflex = ChessUtils.is_fast_reflex_position(board)
-            is_sharp = board.is_check() or (ChessUtils.compute_board_tension(board) >= 0.48)
-
-            if n_legal == 1:
-                t_lim, d_lim, mpv = 0.03, 8, 1
-            elif human_mode == 0:
-                t_lim, d_lim, mpv = 0.16, 13, 2
-            elif n_occ <= 8:
-                t_lim, d_lim, mpv = (0.32 if secs_left >= 25.0 else 0.15), (24 if is_bot_mode else 22), 4
-            elif is_bot_mode:
-                if is_reflex:
-                    t_lim, d_lim, mpv = 0.10, 13, 2
-                elif is_sharp and secs_left >= 30.0:
-                    t_lim, d_lim, mpv = 0.50, 19, 3
-                else:
-                    t_lim, d_lim, mpv = 0.36, 18, 3
-            else:
-                if secs_left < 18.0 or is_reflex:
-                    t_lim, d_lim, mpv = 0.08, 11, 4
-                elif secs_left < 45.0:
-                    t_lim, d_lim, mpv = 0.16, 13, 6
-                elif is_sharp:
-                    t_lim, d_lim, mpv = 0.34, 16, 8
-                else:
-                    t_lim, d_lim, mpv = 0.26, 15, 8
-
-            cands = self.sf_core.search_multipv(board, depth=d_lim, time_limit=t_lim, multipv=mpv, should_abort=should_abort)
-            pv_moves = list(getattr(self.sf_core, "last_top_pv", []))
-
-        if maia_token is not None:
-            m_to = 0.25 if secs_left < 20.0 else (0.60 if secs_left < 45.0 else 0.90)
-            maia_probs, maia_logits, maia_ev = self.maia.collect_async(maia_token, timeout=m_to)
-
-        if not cands:
-            sign = 1.0 if board.turn == chess.WHITE else -1.0
-            if maia_probs:
-                base_ev = maia_ev if maia_ev is not None else 0.0
-                for rk, (u, _) in enumerate(sorted(maia_probs.items(), key=lambda x: x[1], reverse=True)[:4]):
-                    mv_o = chess.Move.from_uci(u)
-                    if mv_o in board.legal_moves:
-                        cands.append(EngineCandidate(mv_o, None, base_ev - rk * 0.12 * sign, None))
-            else:
-                cands = ChessUtils.fallback_tactical_candidates(board)
-
-        if not cands:
-            return AnalysisResult()
-
-        sign_s = 1.0 if board.turn == chess.WHITE else -1.0
-        sorted_true = sorted(
-            cands,
-            key=lambda c: (
-                999.0 if (c.mate is not None and c.mate * sign_s > 0)
-                else (-999.0 if (c.mate is not None and c.mate * sign_s < 0) else c.eval_white * sign_s)
-            ),
-            reverse=True
-        )
-        t_best = sorted_true[0]
-        t_sec = sorted_true[1] if len(sorted_true) > 1 else t_best
-        t_best_ev = _clamp(t_best.eval_white, -12.0, 12.0)
-        t_sec_ev = _clamp(t_sec.eval_white, -12.0, 12.0)
-        t_best_uci = t_best.move.uci()
-        t_best_mate = t_best.mate
-
-        self.last_alt_hover_move = None
-        self.last_blunder_double_take = False
-        self.last_is_fast_reflex = False
-        self.last_mouse_urgency = 1.15
-
-        if human_mode == 0:
-            self._opp_turn_t0 = time.perf_counter()
-            self._last_opp_cands = {c.move.uci(): rk for rk, c in enumerate(sorted_true[:4])}
-            self._last_opp_maia_probs = dict(maia_probs) if isinstance(maia_probs, dict) else {}
-            ev1 = _clamp(t_best.eval_white, -10.0, 10.0)
-            ev2 = _clamp(t_sec.eval_white, -10.0, 10.0)
-            HumanMoveSelector.last_move_meta = {"sym": "★", "tag": "Dự đoán", "color": "#f87171"}
-            return AnalysisResult(
-                best_move=t_best.move, alt_move=(t_sec.move if t_sec.move != t_best.move else None),
-                ponder_move=t_best.ponder, eval_white=ev1, alt_eval_white=ev2,
-                mate=t_best.mate, candidates=sorted_true, pv_moves=pv_moves,
-                true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
-                true_best_uci=t_best_uci, true_best_mate=t_best_mate
-            )
-
-        phase = ChessUtils.detect_game_phase(board)
-
-        # CHE DO SHIRO VON MUZIO: Maia3-79M + Brain-Soul-Arm + 4 the tu Gambit + Stockfish Guardrail
-        if (not is_bot_mode) and maia_logits:
-            b_key = board.board_fen() + (" w" if board.turn == chess.WHITE else " b")
-            bk_entry = HumanMoveSelector.get_book_entry(b_key)
-            bk_ucis = [u for u, _ in bk_entry[0]] if bk_entry else []
-            opp_think_s = None
-            opp_prob = None
-            if board.move_stack:
-                t_o0 = getattr(self, "_opp_turn_t0", None)
-                if t_o0 is not None:
-                    opp_think_s = max(0.3, min(45.0, time.perf_counter() - t_o0))
-                opp_map = getattr(self, "_last_opp_cands", None)
-                opp_mp = getattr(self, "_last_opp_maia_probs", None)
-                _last_u = board.peek().uci()
-                if isinstance(opp_mp, dict) and _last_u in opp_mp:
-                    opp_prob = float(opp_mp[_last_u])
-                elif opp_map:
-                    rk_o = opp_map.get(_last_u)
-                    opp_prob = {0: 0.55, 1: 0.25, 2: 0.12, 3: 0.08}.get(rk_o, 0.04)
-                self._last_opp_prob = float(opp_prob) if opp_prob is not None else 0.0
-            _sign_h = 1.0 if board.turn == chess.WHITE else -1.0
-            _sf_map_h = {c.move.uci(): (float(c.eval_white) * _sign_h, None if c.mate is None else int(c.mate * _sign_h)) for c in sorted_true}
-            _sf_primary_ucis = set(_sf_map_h.keys())
-            if self.sf_core.engine is not None and secs_left >= 15.0 and not (should_abort and should_abort()):
-                _extra_maia = []
-                for _u_m, _ in sorted(maia_logits.items(), key=lambda x: x[1], reverse=True)[:14]:
-                    if _u_m not in _sf_map_h:
-                        try:
-                            _mv_m = chess.Move.from_uci(_u_m)
-                            if _mv_m in board.legal_moves and not ChessUtils.leaves_piece_hanging(board, _mv_m):
-                                _extra_maia.append(_mv_m)
-                        except Exception:
-                            pass
-                    if len(_extra_maia) >= 7:
-                        break
-                if _extra_maia:
-                    _ev_extra = self.sf_core.eval_specific_moves(board, _extra_maia, depth=10, time_limit=0.095, should_abort=should_abort)
-                    for _ce in _ev_extra:
-                        _sf_map_h[_ce.move.uci()] = (float(_ce.eval_white) * _sign_h, None if _ce.mate is None else int(_ce.mate * _sign_h))
-            h_dec = self.human_logic.choose_move(
-                board, maia_logits, maia_ev_white=maia_ev, elo=eff_elo,
-                secs_left=secs_left, match_total_secs=match_total_secs,
-                book_ucis=bk_ucis, top_p=0.94,
-                opp_move_prob=opp_prob, opp_think_s=opp_think_s,
-                sf_eval_map=_sf_map_h,
-                opp_ep_loss=getattr(self, "_last_opp_ep_loss", 0.0),
-                opp_move_sym=getattr(self, "_last_opp_sym", ""),
-                sf_primary_ucis=_sf_primary_ucis,
-                opening_weight_fn=ADAPTIVE_MEM.get_opening_weight_mult,
-            )
-            self.last_blunder_double_take = bool(getattr(h_dec, "is_blunder_double_take", False)) if h_dec else False
-            self.last_is_fast_reflex = bool(getattr(h_dec, "is_fast_reflex", False)) if h_dec else False
-            self.last_mouse_urgency = float(getattr(h_dec, "mouse_urgency", 1.15)) if h_dec else 1.15
-            self.last_alt_hover_move = getattr(h_dec, "alt_hover_move", None) if h_dec else None
-            self.last_delay_breakdown = str(getattr(h_dec, "delay_breakdown", "")) if h_dec else ""
-            self.last_arm_command = getattr(h_dec, "arm_command", None) if h_dec else None
-            self.last_tempted_bad_move = str(getattr(h_dec, "tempted_bad_move", "") or "") if h_dec else ""
-            self.last_cursor_style = str(getattr(h_dec, "cursor_style", "normal") or "normal") if h_dec else "normal"
-            self.last_bark_text = str(getattr(h_dec, "bark_text", "") or "") if h_dec else ""
-            self.last_bark_typing_s = float(getattr(h_dec, "bark_typing_s", 0.0) or 0.0) if h_dec else 0.0
-            self.last_is_memory_avoid = bool(getattr(h_dec, "is_memory_avoid", False)) if h_dec else False
-            self.last_is_post_blunder_shock = bool(getattr(h_dec, "is_post_blunder_shock", False)) if h_dec else False
-            self.last_memory_retention = float(getattr(h_dec, "memory_retention", 0.0) or 0.0) if h_dec else 0.0
-            self.last_memory_motif_tag = str(getattr(h_dec, "memory_motif_tag", "") or "") if h_dec else ""
-            self.last_milestone_tag = str(getattr(h_dec, "milestone_tag", "") or "") if h_dec else ""
-            self.last_muscle_memory_tier = str(getattr(h_dec, "muscle_memory_tier", "NONE") or "NONE") if h_dec else "NONE"
-            self.last_offer_draw = bool(getattr(h_dec, "offer_draw", False)) if h_dec else False
-            self.last_neural_tag_vi = str(getattr(h_dec, "neural_tag_vi", "") or "") if h_dec else ""
-            if getattr(self.human_logic, "neural", None) is not None:
-                try:
-                    ADAPTIVE_MEM.save_neural_state(self.human_logic.neural.to_dict())
-                except Exception:
-                    pass
-            if h_dec is not None:
-                cand_by_uci = {c.move.uci(): c for c in sorted_true}
-                chosen_eng = cand_by_uci.get(h_dec.move.uci())
-                if chosen_eng is None and self.sf_core.engine is not None and not (should_abort and should_abort()):
-                    ev_single = self.sf_core.eval_specific_moves(board, [h_dec.move], depth=10, time_limit=0.05, should_abort=should_abort)
-                    if ev_single:
-                        chosen_eng = ev_single[0]
-                ev1 = _clamp(chosen_eng.eval_white, -10.0, 10.0) if chosen_eng else (maia_ev if maia_ev is not None else t_best_ev)
-                mate_in = chosen_eng.mate if chosen_eng else None
-                pm = chosen_eng.ponder if chosen_eng else None
-                is_sub = (h_dec.move != t_best.move)
-                alt_mv = t_best.move if is_sub else (t_sec.move if t_sec.move != h_dec.move else None)
-                ev2 = t_best_ev if is_sub else t_sec_ev
-                sign_c = 1.0 if board.turn == chess.WHITE else -1.0
-                best_c_obj = _Cand(t_best.move, t_best.ponder, t_best_ev, t_best.mate, t_best.eval_white * sign_c, None if t_best.mate is None else t_best.mate * sign_c, maia_probs.get(t_best.move.uci(), 0.0), 0.0)
-                sec_c_obj = _Cand(t_sec.move, t_sec.ponder, t_sec_ev, t_sec.mate, t_sec.eval_white * sign_c, None if t_sec.mate is None else t_sec.mate * sign_c, maia_probs.get(t_sec.move.uci(), 0.0), 0.0) if len(sorted_true) > 1 else None
-                ch_c_obj = _Cand(h_dec.move, pm, ev1, mate_in, ev1 * sign_c, None if mate_in is None else mate_in * sign_c, h_dec.chosen_prob, 0.0)
-                gap_c = abs(best_c_obj.my_raw_ev - sec_c_obj.my_raw_ev) if sec_c_obj else 9.9
-                sym, tag_vi, hex_col = HumanMoveSelector.classify_chesscom_move(board, ch_c_obj, best_c_obj, gap_c, is_book=h_dec.is_book_bias, second_c=sec_c_obj)
-                if h_dec.should_resign:
-                    tag_vi = f"{tag_vi} • 🏳️ Nên đầu hàng"
-                elif h_dec.can_accept_draw:
-                    tag_vi = f"{tag_vi} • 🤝 Có thể hòa"
-                _s_tag = getattr(h_dec, "style_tag", "")
-                _p_lbl = getattr(h_dec, "plan_label", "")
-                _e_lbl = getattr(h_dec, "emotion_label", "")
-                if _s_tag:
-                    tag_vi = f"{tag_vi} • {_s_tag}"
-                elif _p_lbl:
-                    tag_vi = f"{tag_vi} • {_p_lbl}"
-                if _e_lbl and _e_lbl not in ("Bình tĩnh", "Điềm tĩnh"):
-                    tag_vi = f"{tag_vi} [{_e_lbl}]"
-                HumanMoveSelector.last_move_meta = {"sym": sym, "tag": tag_vi, "color": hex_col}
-                return AnalysisResult(
-                    best_move=h_dec.move, alt_move=alt_mv, ponder_move=pm,
-                    eval_white=ev1, alt_eval_white=ev2, mate=mate_in,
-                    candidates=sorted_true, maia_probs=maia_probs, maia_logits=maia_logits,
-                    matilda_probs=maia_probs, pacing=h_dec.pacing_label, stime=h_dec.stime_label,
-                    is_human_sub=is_sub, pv_moves=(pv_moves if not is_sub else []),
-                    true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
-                    true_best_uci=t_best_uci, true_best_mate=t_best_mate
-                )
-
-        if hasattr(self.human_logic, "export_tactical_shield_state"):
-            _hl_left, _hl_src = self.human_logic.export_tactical_shield_state()
-            if _hl_left > HumanMoveSelector._tactical_shield_left:
-                HumanMoveSelector._tactical_shield_left = _hl_left
-                HumanMoveSelector._tactical_shield_source = _hl_src
-        matilda_probs = HybridReranker.compute_matilda_policy(
-            board, sorted_true, maia_logits, phase, eff_elo, secs_left, match_total_secs
-        )
-        bm, am, pm, ev1, ev2, mate_in, ps, st, is_sub = HumanMoveSelector.select_move(
-            board, sorted_true, 1,
-            self.elo_limit, secs_left, match_total_secs,
-            maia_probs=maia_probs, maia_logits=maia_logits, matilda_probs=matilda_probs
-        )
-        if hasattr(self.human_logic, "sync_tactical_shield_state"):
-            self.human_logic.sync_tactical_shield_state(
-                HumanMoveSelector._tactical_shield_left,
-                HumanMoveSelector._tactical_shield_source,
-            )
-        if not is_bot_mode:
-            ps = f"[SF-Fallback] {ps}"
-        return AnalysisResult(
-            best_move=bm, alt_move=am, ponder_move=pm,
-            eval_white=ev1, alt_eval_white=ev2, mate=mate_in,
-            candidates=sorted_true, maia_probs=maia_probs, maia_logits=maia_logits,
-            matilda_probs=matilda_probs, pacing=ps, stime=st, is_human_sub=is_sub,
-            pv_moves=(pv_moves if not is_sub else []),
-            true_best_ev=t_best_ev, true_second_ev=t_sec_ev,
-            true_best_uci=t_best_uci, true_best_mate=t_best_mate
-        )
-
-    def analyze_position(self, board: chess.Board, human_mode: int = 0,
-                         secs_left: float = 180.0, match_total_secs: float = 180.0, should_abort=None):
-        return self.analyze(board, human_mode, secs_left, match_total_secs, should_abort).to_tuple()
-
-    def close(self):
-        self.sf_core.close()
-        self.maia.close()
-StockfishAnalyzer = ChessBrain
+# [Extracted -> engine_core.py] EngineCore classes
+from engine_core import (
+    EngineCandidate, _Cand, AnalysisResult, _clamp,
+    ChessUtils, StockfishCore, _install_builtin_hf_hub_shim, _INLINE_MAIA_BRIDGE_CODE,
+    MaiaPolicy, HybridReranker, HumanMoveSelector, ChessBrain, StockfishAnalyzer,
+    configure_engine_core,
+)
+configure_engine_core(base_dir=BASE_DIR, adaptive_mem=ADAPTIVE_MEM, load_config_fn=load_config, save_config_fn=save_config)
 
 
 
@@ -4312,515 +1634,8 @@ def _hungarian_min_cost(cost):
     return res
 
 
-class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
-    ]
-
-
-class _INPUT(ctypes.Structure):
-    _fields_ = [
-        ("type", wintypes.DWORD),
-        ("mi", _MOUSEINPUT),
-    ]
-
-
-class HumanAutoPlayer:
-    """
-    Dong co chuyen dong chuot Ballistic Inertia v3.2 (Fitts's Law + Quan tinh bac 2 + 1ms High-Res Timer):
-    - Bo dem thoi gian winmm.timeBeginPeriod(1) + hybrid sleep/spin-wait (chong loi Windows 15.6ms lam cham chuot!)
-    - Bao toan van toc co tay (vx, vy) giua cac doan di chuyen (Momentum Carry-Over)
-    - Quan tinh bac 2 (2nd-Order Spring-Damper) tao Overshoot cong mem tu nhien & micro-settle dan hoi
-    - Post-Release Inertial Glide (truot nhe theo da quan tinh 3..10px sau khi tha quan)
-    - Khoa luong _mouse_lock chong xung dot tuyet doi giua _auto, pre_hover va ambient_idle_drift
-    """
-    _rng = random.Random()
-    _mouse_lock = threading.Lock()
-    _SQRT3 = math.sqrt(3.0)
-    _SQRT5 = math.sqrt(5.0)
-    _vel_x = 0.0
-    _vel_y = 0.0
-    _last_move_ts = 0.0
-    _on_safety_trip = None
-    _active_board_roi = None
-
-    @classmethod
-    def set_safety_hooks(cls, on_safety_trip=None, active_board_roi=None):
-        cls._on_safety_trip = on_safety_trip
-        if active_board_roi is not None:
-            cls._active_board_roi = active_board_roi
-
-    @staticmethod
-    def _begin_hi_res_timer() -> bool:
-        if os.name != "nt":
-            return False
-        try:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-            return True
-        except Exception:
-            return False
-
-    @staticmethod
-    def _end_hi_res_timer(active: bool):
-        if active and os.name == "nt":
-            try:
-                ctypes.windll.winmm.timeEndPeriod(1)
-            except Exception:
-                pass
-
-    @staticmethod
-    def _precision_sleep_until(target_t: float):
-        """Hybrid sleep + spin-wait dat do chinh xac < 1ms tren Windows."""
-        while True:
-            rem = target_t - time.perf_counter()
-            if rem <= 0.0:
-                break
-            if rem > 0.0028:
-                time.sleep(min(rem - 0.0018, 0.010))
-            elif rem > 0.0005:
-                time.sleep(0)
-            else:
-                pass
-
-    @classmethod
-    def _send_mouse_input(cls, flags: int, x: int = 0, y: int = 0):
-        if os.name != "nt":
-            return
-        dx = dy = 0
-        if flags & 0x8000:
-            sm_x = max(1, ctypes.windll.user32.GetSystemMetrics(0) - 1)
-            sm_y = max(1, ctypes.windll.user32.GetSystemMetrics(1) - 1)
-            dx = int(round(x * 65535 / sm_x))
-            dy = int(round(y * 65535 / sm_y))
-        inp = _INPUT(type=0, mi=_MOUSEINPUT(dx=dx, dy=dy, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0))
-        ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
-
-    @staticmethod
-    def get_cursor_pos():
-        if os.name != "nt":
-            return (0, 0)
-        pt = wintypes.POINT()
-        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-        return (int(pt.x), int(pt.y))
-
-    @classmethod
-    def set_cursor_pos(cls, x: int, y: int):
-        if os.name == "nt":
-            cls._send_mouse_input(0x8001, int(x), int(y))
-
-    @classmethod
-    def mouse_click_at(cls, x: int, y: int, hold_sec: float = 0.048):
-        if os.name == "nt":
-            cls.set_cursor_pos(int(x), int(y))
-            t_hi = cls._begin_hi_res_timer()
-            try:
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.014, 0.036))
-                cls._send_mouse_input(0x0002)
-                h_s = _clamp(hold_sec, 0.024, 0.090)
-                if cls._rng.random() < 0.10:
-                    cls._precision_sleep_until(time.perf_counter() + h_s * 0.55)
-                    dx = cls._rng.choice((-1, 1))
-                    dy = cls._rng.choice((-1, 0, 1))
-                    cls.set_cursor_pos(int(x + dx), int(y + dy))
-                    cls._precision_sleep_until(time.perf_counter() + h_s * 0.45)
-                else:
-                    cls._precision_sleep_until(time.perf_counter() + h_s)
-                cls._send_mouse_input(0x0004)
-            finally:
-                cls._end_hi_res_timer(t_hi)
-
-    @classmethod
-    def square_to_screen_xy(cls, sq: int, roi: dict, flipped: bool, jitter: float = 0.14) -> tuple:
-        f, rk = chess.square_file(sq), chess.square_rank(sq)
-        col, row = (7 - f) if flipped else f, rk if flipped else (7 - rk)
-        sw, sh = roi["width"] / 8.0, roi["height"] / 8.0
-        jx = max(-0.24 * sw, min(0.24 * sw, cls._rng.gauss(0.0, jitter * sw)))
-        jy = max(-0.24 * sh, min(0.24 * sh, cls._rng.gauss(0.0, jitter * sh)))
-        return int(round(roi["left"] + (col + 0.5) * sw + jx)), int(round(roi["top"] + (row + 0.5) * sh + jy))
-
-    @classmethod
-    def estimate_fitts_duration(cls, dist_px: float, urgency: float = 1.15, is_drag: bool = False) -> float:
-        """
-        Fitts's Law: T = a + b * log2(1 + D / W) dieu chinh theo do khan cap (urgency).
-        - Khoang cach 1 o (~85px): ~85..120ms (nhanh ~65..95ms)
-        - Khoang cach 4 o (~340px): ~135..185ms (nhanh ~98..140ms)
-        - Cheo ban co (~750px): ~180..255ms (nhanh ~130..185ms)
-        """
-        d = max(0.0, float(dist_px))
-        if d < 5.0:
-            return 0.025
-        spd = _clamp(float(urgency), 0.85, 1.85)
-        w_eff = 74.0 if is_drag else 66.0
-        fitts_id = math.log2(1.0 + d / w_eff)
-        base_s = (0.048 + 0.056 * fitts_id) * (1.07 if is_drag else 1.0)
-        jitter = cls._rng.uniform(0.90, 1.11)
-        return _clamp((base_s * jitter) / (spd ** 0.72), 0.055, 0.36)
-
-    @classmethod
-    def estimate_move_motor_sec(cls, move: chess.Move, roi: dict, flipped: bool, urgency: float = 1.15) -> float:
-        """Uoc luong tong thoi gian vat ly cua tay chuot cho 1 nuoc di de tru vao Cognitive Delay (khong bi cong don!)."""
-        if not move or roi.get("width", 0) < 120:
-            return 0.24
-        x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=0.0)
-        x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.0)
-        cx, cy = cls.get_cursor_pos()
-        d1 = math.hypot(x1 - cx, y1 - cy)
-        d2 = math.hypot(x2 - x1, y2 - y1)
-        spd = _clamp(float(urgency), 0.85, 1.85)
-        t1 = (0.048 + 0.056 * math.log2(1.0 + d1 / 66.0)) / (spd ** 0.72)
-        t2 = (0.052 + 0.058 * math.log2(1.0 + d2 / 74.0)) / (spd ** 0.72)
-        contact_s = 0.068 / (spd ** 0.35)
-        return _clamp(t1 + t2 + contact_s, 0.14, 0.68)
-
-    @classmethod
-    def _generate_windmouse_path(cls, sx: float, sy: float, tx: float, ty: float,
-                                 gravity: float = 9.5, wind: float = 3.2,
-                                 max_step: float = 16.0, target_area: float = 14.0,
-                                 duration: float = 0.18,
-                                 init_vel: tuple = (0.0, 0.0),
-                                 allow_overshoot: bool = True) -> list:
-        """
-        Quy dao Ballistic Inertia v3.2 (2nd-Order Spring-Damper + Momentum Carry-Over + Natural Arc):
-        - Tich phan gia toc-van toc co quan tinh that, co van toc dau (vx0, vy0) tiep noi tu doan truoc
-        - Khi keo nhanh/xa: he so tat dan underdamped (zeta 0.71..0.85) tu sinh overshoot cong mem & micro-settle
-        - KHONG con duong thang gia tao 4 diem nhu ban cu!
-        """
-        dx, dy = float(tx - sx), float(ty - sy)
-        dist = math.hypot(dx, dy)
-        if dist < 2.0:
-            cls._vel_x, cls._vel_y = 0.0, 0.0
-            return [(int(tx), int(ty))]
-
-        dur = _clamp(float(duration), 0.055, 0.48)
-        ux, uy = dx / dist, dy / dist
-        nx, ny = -uy, ux
-
-        # Chay mo phong vat ly ~160..220Hz -> buoc dt ~4.8..6.2ms rat muot
-        n_steps = int(_clamp(round(dur / 0.0052), 12, 68))
-        dt = dur / float(n_steps)
-
-        # Van toc dau tu chuyen dong lien truoc (co gioi han chong vang qua da)
-        vx, vy = float(init_vel[0]), float(init_vel[1])
-        v0_mag = math.hypot(vx, vy)
-        max_v0 = min(1400.0, dist / max(0.08, dur) * 0.75)
-        if v0_mag > max_v0 and v0_mag > 1e-3:
-            s0 = max_v0 / v0_mag
-            vx *= s0
-            vy *= s0
-
-        # He so tan so rieng (omega_n) va tat dan (zeta) theo khoang cach & toc do flick
-        do_over = allow_overshoot and (dist >= 150.0) and (cls._rng.random() < (0.48 if dist >= 280.0 else 0.30))
-        zeta = cls._rng.uniform(0.70, 0.83) if do_over else cls._rng.uniform(0.92, 1.06)
-        omega_n = (5.4 if do_over else 6.1) / dur
-
-        # Cung cong co tay tu nhien (asymmetric wrist arc)
-        arc_dir = 1.0 if cls._rng.random() < 0.54 else -1.0
-        arc_amp = arc_dir * cls._rng.uniform(0.022, 0.068) * min(dist, 560.0) * (wind / 3.2)
-        arc_skew = cls._rng.uniform(0.36, 0.58)
-
-        # Nhieu vi chan tay Ornstein-Uhlenbeck
-        ou_x = ou_y = 0.0
-        theta_ou = 0.34
-        sigma_ou = min(1.35, dist * 0.0045)
-
-        x, y = float(sx), float(sy)
-        pts = []
-        end_vx, end_vy = 0.0, 0.0
-
-        for i in range(1, n_steps + 1):
-            u = i / float(n_steps)
-            # Duong dan co tay dich chuyen theo u^skew de tao dinh cung cong tu nhien (som hon 0.5)
-            arc_env = math.sin(math.pi * (u ** arc_skew)) ** 1.15
-            # Diem hut tam thoi dich ve dich som hon (lead target) de tao pha tang toc nhanh -> giam toc mem
-            lead = min(1.0, (u / 0.76) ** 0.82)
-            gx = sx + dx * lead + nx * (arc_amp * arc_env)
-            gy = sy + dy * lead + ny * (arc_amp * arc_env)
-
-            # Phuong trinh lo xo giam chan bac 2 co quan tinh
-            ax = (omega_n * omega_n) * (gx - x) - (2.0 * zeta * omega_n) * vx
-            ay = (omega_n * omega_n) * (gy - y) - (2.0 * zeta * omega_n) * vy
-
-            vx += ax * dt
-            vy += ay * dt
-            x += vx * dt
-            y += vy * dt
-
-            ou_x += -theta_ou * ou_x + sigma_ou * cls._rng.gauss(0.0, 1.0)
-            ou_y += -theta_ou * ou_y + sigma_ou * cls._rng.gauss(0.0, 1.0)
-            damp_end = max(0.0, 1.0 - (u ** 1.6))
-
-            # Neo mem trong 14% cuoi de khop chinh xac tam dich ma khong giat cuc
-            if u > 0.86:
-                pull = ((u - 0.86) / 0.14) ** 2
-                rx = x * (1.0 - pull) + tx * pull + ou_x * damp_end * 0.4
-                ry = y * (1.0 - pull) + ty * pull + ou_y * damp_end * 0.4
-            else:
-                rx = x + ou_x * damp_end
-                ry = y + ou_y * damp_end
-
-            px, py = int(round(rx)), int(round(ry))
-            pts.append((px, py))
-            if i == n_steps - 2:
-                end_vx, end_vy = vx, vy
-
-        if not pts or pts[-1] != (int(tx), int(ty)):
-            pts[-1] = (int(tx), int(ty)) if pts else (int(tx), int(ty))
-        cls._vel_x, cls._vel_y = end_vx, end_vy
-        return pts
-
-    @classmethod
-    def smooth_move_to(cls, tx: int, ty: int, duration: float, abort_check=None,
-                       carry_inertia: bool = True, allow_overshoot: bool = True) -> bool:
-        """Di chuyen chuot theo quy dao Ballistic Inertia v3.2 voi 1ms High-Res Timer (nhanh, muot, co quan tinh that)."""
-        if os.name != "nt":
-            return False
-        sx, sy = cls.get_cursor_pos()
-        dist = math.hypot(tx - sx, ty - sy)
-        if dist < 3.0:
-            cls.set_cursor_pos(tx, ty)
-            cls._vel_x = cls._vel_y = 0.0
-            cls._last_move_ts = time.perf_counter()
-            return True
-
-        dur = _clamp(float(duration), 0.055, 0.48)
-        now_t = time.perf_counter()
-        init_vel = (0.0, 0.0)
-        if carry_inertia and (now_t - cls._last_move_ts) < 0.45:
-            decay = math.exp(-(now_t - cls._last_move_ts) / 0.16)
-            init_vel = (cls._vel_x * decay, cls._vel_y * decay)
-
-        wind = _clamp(dist * 0.011, 1.8, 4.2)
-        pts = cls._generate_windmouse_path(
-            sx, sy, tx, ty,
-            gravity=9.8, wind=wind, max_step=16.0,
-            target_area=max(12.0, dist * 0.14),
-            duration=dur,
-            init_vel=init_vel,
-            allow_overshoot=allow_overshoot,
-        )
-        n_pts = len(pts)
-        dt_step = dur / float(max(1, n_pts))
-
-        t_hi = cls._begin_hi_res_timer()
-        try:
-            t0 = time.perf_counter()
-            last_exp = (sx, sy)
-            for idx, (ix, iy) in enumerate(pts):
-                if abort_check and abort_check():
-                    return False
-                # [SAFETY LOCK 2 & 3] Kiem tra goc (0,0) va Human Touch Interrupt > 25px
-                if (idx & 1) == 0 or idx == n_pts - 1:
-                    cx, cy = cls.get_cursor_pos()
-                    if cx <= 4 and cy <= 4:
-                        if callable(cls._on_safety_trip):
-                            cls._on_safety_trip("panic_failsafe_corner_0_0")
-                        return False
-                    if math.hypot(cx - last_exp[0], cy - last_exp[1]) > 25.0:
-                        if callable(cls._on_safety_trip):
-                            cls._on_safety_trip("human_touch_interrupt_25px")
-                        return False
-                if (ix, iy) != last_exp:
-                    cls.set_cursor_pos(ix, iy)
-                    last_exp = (ix, iy)
-                target_t = t0 + (idx + 1) * dt_step
-                cls._precision_sleep_until(target_t)
-            cls.set_cursor_pos(tx, ty)
-            cls._last_move_ts = time.perf_counter()
-            return True
-        finally:
-            cls._end_hi_res_timer(t_hi)
-
-    @classmethod
-    def pre_hover_near_move(cls, move: chess.Move, roi: dict, flipped: bool, abort_check=None):
-        """Khong bay thang den move.from_square giua luc dang suy nghi de tranh lo y dinh som."""
-        if os.name != "nt" or not move or roi["width"] < 120 or (abort_check and abort_check()):
-            return
-        if cls._rng.random() > 0.62 or not cls._mouse_lock.acquire(blocking=False):
-            return
-        try:
-            tx = roi["left"] + int(roi["width"] * cls._rng.uniform(0.24, 0.76))
-            ty = roi["top"] + int(roi["height"] * cls._rng.uniform(0.24, 0.76))
-            cx, cy = cls.get_cursor_pos()
-            d = math.hypot(tx - cx, ty - cy)
-            if d > 45:
-                dur = cls.estimate_fitts_duration(d, urgency=0.95)
-                cls.smooth_move_to(tx, ty, dur, abort_check, allow_overshoot=False)
-        finally:
-            cls._mouse_lock.release()
-
-    @classmethod
-    def ambient_idle_drift(cls, roi: dict, abort_check=None):
-        """Re chuot nhan roi nhe nhang tren ban co khi dang doi doi thu suy nghi (Khong bao gio tranh chap voi _auto)."""
-        if os.name != "nt" or roi["width"] < 150 or (abort_check and abort_check()):
-            return
-        if not cls._mouse_lock.acquire(blocking=False):
-            return
-        try:
-            cx, cy = cls.get_cursor_pos()
-            pad = 120
-            if not (roi["left"] - pad <= cx <= roi["left"] + roi["width"] + pad and roi["top"] - pad <= cy <= roi["top"] + roi["height"] + pad):
-                return
-            tx = int(_clamp(cx + cls._rng.gauss(0, roi["width"] * 0.11), roi["left"] + 40, roi["left"] + roi["width"] - 40))
-            ty = int(_clamp(cy + cls._rng.gauss(0, roi["height"] * 0.11), roi["top"] + 40, roi["top"] + roi["height"] - 40))
-            d = math.hypot(tx - cx, ty - cy)
-            if d >= 28:
-                cls.smooth_move_to(tx, ty, cls.estimate_fitts_duration(d, urgency=0.90), abort_check, allow_overshoot=False)
-        finally:
-            cls._mouse_lock.release()
-
-    @classmethod
-    def execute_human_move(
-        cls,
-        move: chess.Move,
-        roi: dict,
-        flipped: bool,
-        abort_check=None,
-        urgency: float = 1.15,
-        force_click: bool = False,
-    ) -> bool:
-        if os.name != "nt" or not move or roi["width"] < 120 or (abort_check and abort_check()):
-            return False
-        with cls._mouse_lock:
-            return cls._execute_human_move_locked(move, roi, flipped, abort_check, urgency, force_click=force_click)
-
-    @classmethod
-    def execute_premove(
-        cls,
-        move: chess.Move,
-        roi: dict,
-        flipped: bool,
-        abort_check=None,
-    ) -> bool:
-        """Dat san Premove sieu gon khi can gio (<= 10s) voi keo tha Fitts nhanh, khong overshoot."""
-        if os.name != "nt" or not move or roi["width"] < 120 or (abort_check and abort_check()):
-            return False
-        if not cls._mouse_lock.acquire(blocking=False):
-            return False
-        try:
-            if abort_check and abort_check():
-                return False
-            x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=0.07)
-            x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=0.07)
-            # [SAFETY LOCK 4A] Chan cung ngoai Bounding Box 4 goc ban co
-            if _phantom_bridge is not None and not (
-                _phantom_bridge.is_point_in_board_bbox(x1, y1, roi)
-                and _phantom_bridge.is_point_in_board_bbox(x2, y2, roi)
-            ):
-                if callable(cls._on_safety_trip):
-                    cls._on_safety_trip("bbox_guard_premove_out_of_board")
-                return False
-            cx, cy = cls.get_cursor_pos()
-            d1 = cls.estimate_fitts_duration(math.hypot(x1 - cx, y1 - cy), urgency=1.78, is_drag=False)
-            if not cls.smooth_move_to(x1, y1, d1, abort_check, carry_inertia=True, allow_overshoot=False):
-                return False
-            d2 = cls.estimate_fitts_duration(math.hypot(x2 - x1, y2 - y1), urgency=1.80, is_drag=True)
-            t_hi = cls._begin_hi_res_timer()
-            try:
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.010, 0.022))
-                cls._send_mouse_input(0x0002)
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.010, 0.020))
-                ok_drag = cls.smooth_move_to(x2, y2, d2, abort_check, carry_inertia=True, allow_overshoot=False)
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.012, 0.024))
-                cls._send_mouse_input(0x0004)
-                return bool(ok_drag)
-            finally:
-                cls._end_hi_res_timer(t_hi)
-        finally:
-            cls._mouse_lock.release()
-
-    @classmethod
-    def _execute_human_move_locked(
-        cls,
-        move: chess.Move,
-        roi: dict,
-        flipped: bool,
-        abort_check=None,
-        urgency: float = 1.15,
-        force_click: bool = False,
-    ) -> bool:
-        if abort_check and abort_check():
-            return False
-        spd = _clamp(float(urgency), 0.85, 1.85)
-        jitter_scale = 0.06 if force_click else (0.11 if spd >= 1.35 else 0.14)
-        x1, y1 = cls.square_to_screen_xy(move.from_square, roi, flipped, jitter=jitter_scale)
-        x2, y2 = cls.square_to_screen_xy(move.to_square, roi, flipped, jitter=jitter_scale)
-        # [SAFETY LOCK 4A] Chan cung ngoai Bounding Box 4 goc ban co
-        if _phantom_bridge is not None and not (
-            _phantom_bridge.is_point_in_board_bbox(x1, y1, roi)
-            and _phantom_bridge.is_point_in_board_bbox(x2, y2, roi)
-        ):
-            if callable(cls._on_safety_trip):
-                cls._on_safety_trip("bbox_guard_move_out_of_board")
-            return False
-        cx, cy = cls.get_cursor_pos()
-
-        dist1 = math.hypot(x1 - cx, y1 - cy)
-        dist2 = math.hypot(x2 - x1, y2 - y1)
-        d1 = cls.estimate_fitts_duration(dist1, urgency=spd, is_drag=False)
-        if not cls.smooth_move_to(
-            x1, y1, d1, abort_check,
-            carry_inertia=(not force_click),
-            allow_overshoot=(not force_click) and (dist1 >= 180.0),
-        ):
-            return False
-
-        d2 = cls.estimate_fitts_duration(dist2, urgency=spd, is_drag=(not force_click))
-        t_hi = cls._begin_hi_res_timer()
-        try:
-            use_drag = (not force_click) and (not move.promotion) and (cls._rng.random() < 0.78)
-            if use_drag:
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.014, 0.034) / (spd ** 0.35))
-                cls._send_mouse_input(0x0002)
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.014, 0.032) / (spd ** 0.35))
-                # Bao toan 1 phan quan tinh tu pha di chuyen sang pha keo quan
-                ok_drag = cls.smooth_move_to(x2, y2, d2, abort_check, carry_inertia=True, allow_overshoot=(dist2 >= 160.0))
-                cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.015, 0.036) / (spd ** 0.35))
-                cls._send_mouse_input(0x0004)
-                if not ok_drag:
-                    return False
-            else:
-                # Lan retry thu 2 (force_click=True) ep sang click-click giua tam o, giu phim chac hon de an 100%!
-                hold_1 = cls._rng.uniform(0.044, 0.070) if force_click else (cls._rng.uniform(0.034, 0.062) / (spd ** 0.35))
-                hold_2 = cls._rng.uniform(0.046, 0.072) if force_click else (cls._rng.uniform(0.034, 0.064) / (spd ** 0.35))
-                cls.mouse_click_at(x1, y1, hold_1)
-                cls._precision_sleep_until(
-                    time.perf_counter() + (cls._rng.uniform(0.042, 0.078) if force_click else cls._rng.uniform(0.032, 0.075) / spd)
-                )
-                if abort_check and abort_check():
-                    return False
-                if not cls.smooth_move_to(
-                    x2, y2, d2 * (0.90 if force_click else 0.94), abort_check,
-                    carry_inertia=(not force_click),
-                    allow_overshoot=(not force_click) and (dist2 >= 180.0),
-                ):
-                    return False
-                cls.mouse_click_at(x2, y2, hold_2)
-                if move.promotion:
-                    cls._precision_sleep_until(time.perf_counter() + cls._rng.uniform(0.075, 0.115))
-                    promo_step = {chess.QUEEN: 0, chess.KNIGHT: 1, chess.ROOK: 2, chess.BISHOP: 3}.get(move.promotion, 0)
-                    sh_px = roi["height"] / 8.0
-                    dir_y = 1 if (y2 - roi["top"]) < (roi["height"] * 0.5) else -1
-                    py_promo = int(round(y2 + dir_y * promo_step * sh_px))
-                    if promo_step > 0:
-                        cls.smooth_move_to(x2, py_promo, cls._rng.uniform(0.055, 0.088), abort_check, allow_overshoot=False)
-                    cls.mouse_click_at(x2, py_promo, 0.038)
-
-            # Post-Release Inertial Glide (bo qua khi dang force_click retry de tranh lam lech trang thai click!)
-            if (not force_click) and dist2 >= 70.0 and cls._rng.random() < 0.65:
-                ux2 = (x2 - x1) / max(1.0, dist2)
-                uy2 = (y2 - y1) / max(1.0, dist2)
-                glide_px = cls._rng.uniform(3.5, 11.5) * min(1.35, dist2 / 220.0)
-                gx = int(round(x2 + ux2 * glide_px + cls._rng.gauss(0.0, 2.2)))
-                gy = int(round(y2 + uy2 * glide_px + cls._rng.gauss(0.0, 2.2)))
-                cls.smooth_move_to(gx, gy, cls._rng.uniform(0.026, 0.052), abort_check, carry_inertia=True, allow_overshoot=False)
-            return True
-        finally:
-            cls._end_hi_res_timer(t_hi)
+# [Extracted -> auto_player.py] _MOUSEINPUT, _INPUT, HumanAutoPlayer
+from auto_player import _MOUSEINPUT, _INPUT, HumanAutoPlayer
 
 
 
@@ -6492,21 +3307,10 @@ def _format_mode_label(ev: str) -> str:
     return str(ev or "")
 
 
-def _set_style_if_changed(widget, key, css: str):
-    """Avoid redundant PyQt6 setStyleSheet() calls that force QSS reparsing and repaints."""
-    if widget is None:
-        return
-    if getattr(widget, "_cached_style_key", None) != key:
-        widget._cached_style_key = key
-        widget.setStyleSheet(css)
+# [Extracted -> overlay_widgets.py] _set_style_if_changed
 
 
-def _set_text_if_changed(widget, text: str):
-    """Avoid redundant setText() calls that trigger unnecessary layout/paint invalidations."""
-    if widget is None:
-        return
-    if widget.text() != text:
-        widget.setText(text)
+# [Extracted -> overlay_widgets.py] _set_text_if_changed
 
 
 _DEFAULT_OVERLAY_UI_SPEC = {
@@ -6746,9 +3550,30 @@ class ShiroAvatarWidget(QWidget):
     def trigger_reaction(self, reaction_id: str):
         if self._director is not None:
             self._director.trigger_reaction(reaction_id, int(time.time() * 1000))
+        self._active_clip_id = ""
         self._sync_state()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._movie is not None and self._movie.state() != QMovie.MovieState.Running:
+            try:
+                self._movie.start()
+            except Exception:
+                pass
+        self._sync_state()
+
+    def _on_movie_finished(self):
+        # Guarantee animated WebP clips keep looping smoothly even on Qt builds ignoring loop=0
+        if self._movie is not None and not self._custom_portrait_path:
+            try:
+                self._movie.jumpToFrame(0)
+                self._movie.start()
+            except Exception:
+                pass
+
     def _sync_state(self):
+        if QThread.currentThread() != self.thread():
+            return
         now_ms = int(time.time() * 1000)
         if self._director is not None:
             snap = self._director.step(now_ms)
@@ -6772,6 +3597,7 @@ class ShiroAvatarWidget(QWidget):
                 mv = QMovie(clip_path)
                 mv.setCacheMode(QMovie.CacheMode.CacheAll)
                 mv.setScaledSize(QSize(self._size, self._size))
+                mv.finished.connect(self._on_movie_finished)
                 self._movie = mv
                 self._movie_label.setMovie(mv)
                 self._movie_label.show()
@@ -6783,6 +3609,12 @@ class ShiroAvatarWidget(QWidget):
                 self._movie = None
                 self._movie_label.clear()
                 self._movie_label.hide()
+        elif self._movie is not None and not self._custom_portrait_path:
+            if self._movie.state() != QMovie.MovieState.Running:
+                try:
+                    self._movie.start()
+                except Exception:
+                    pass
 
         if self._custom_portrait_path and self._movie is not None:
             self._movie.stop()
@@ -6912,6 +3744,13 @@ class ShiroAvatarWidget(QWidget):
             self._portrait_cache[self._render_key] = pm
         p = QPainter(self)
         p.drawPixmap(0, 0, pm)
+
+
+# ==============================================================================
+# [Extracted -> overlay_widgets.py] RespondBarWidget
+
+
+# [Extracted -> overlay_widgets.py] KatanaZeroDialogueWidget
 
 
 # ==============================================================================
@@ -7356,30 +4195,73 @@ class LogDrawerWindow(QWidget):
         vl_gate.addWidget(lbl_gate_note)
         vl_gate.addStretch(1)
 
-        # Tab 3: Shiro Brain & Chat — Clean Dark Zinc 2-column QSplitter
+        # Tab 3: Shiro Single-Slot Compact Paged UI (< 1 / 3 >)
         tab_mem = QWidget()
         tab_mem_lay = QVBoxLayout(tab_mem)
         tab_mem_lay.setContentsMargins(0, 0, 0, 0)
         tab_mem_lay.setSpacing(6)
 
-        self.brain_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.brain_splitter.setChildrenCollapsible(False)
-        self.brain_splitter.setStyleSheet(
-            f"QSplitter::handle {{ background: {_pal['borderSubtle']}; width: 2px; margin: 6px 4px; border-radius: 1px; }}"
-            f"QSplitter::handle:hover {{ background: {_pal['accentIndigo']}; }}"
+        pager_bar = QHBoxLayout()
+        pager_bar.setContentsMargins(0, 0, 0, 0)
+        pager_bar.setSpacing(4)
+        self._shiro_page_btns = []
+        for _p_idx, _p_lbl in enumerate(("Shiro", "Analysis", "Config")):
+            _pb = QPushButton(_p_lbl)
+            _pb.setFixedHeight(26)
+            _pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            _pb.clicked.connect(lambda _c=False, i=_p_idx: self._switch_shiro_page(i))
+            self._shiro_page_btns.append(_pb)
+            pager_bar.addWidget(_pb)
+        pager_bar.addStretch(1)
+        self.lbl_mini_shiro_pill = QLabel("● Shiro")
+        self.lbl_mini_shiro_pill.setStyleSheet(
+            f"background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
+            "border-radius: 9px; padding: 1px 7px; color: #a5b4fc; font-size: 10px; font-weight: 600;"
         )
+        self.lbl_mini_shiro_pill.hide()
+        pager_bar.addWidget(self.lbl_mini_shiro_pill)
 
-        # Left pane: scrollable Brain telemetry + Ebbinghaus memory
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(335)
-        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        btn_p_prev = QPushButton("‹")
+        btn_p_prev.setFixedSize(24, 24)
+        btn_p_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_p_prev.setStyleSheet(f"QPushButton {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textPrimary']}; border-radius: 6px; padding: 0px; }}")
+        btn_p_prev.clicked.connect(lambda: self._step_shiro_page(-1))
+        self.lbl_pager_idx = QLabel("1/3")
+        self.lbl_pager_idx.setStyleSheet(f"color: {_pal['textMuted']}; font-family: Consolas; font-size: 10.5px; min-width: 24px;")
+        self.lbl_pager_idx.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btn_p_next = QPushButton("›")
+        btn_p_next.setFixedSize(24, 24)
+        btn_p_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_p_next.setStyleSheet(f"QPushButton {{ background: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; color: {_pal['textPrimary']}; border-radius: 6px; padding: 0px; }}")
+        btn_p_next.clicked.connect(lambda: self._step_shiro_page(1))
+        pager_bar.addWidget(btn_p_prev)
+        pager_bar.addWidget(self.lbl_pager_idx)
+        pager_bar.addWidget(btn_p_next)
+        tab_mem_lay.addLayout(pager_bar)
+
+        self.shiro_pager = QStackedWidget()
+
+        # Page 2: Analysis (Mood + 24N Neural + Fair-Play + Ebbinghaus)
+        analysis_scroll = QScrollArea()
+        analysis_scroll.setWidgetResizable(True)
+        analysis_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        analysis_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_widget = QWidget()
         left_widget.setStyleSheet("background: transparent;")
         vl3 = QVBoxLayout(left_widget)
-        vl3.setContentsMargins(0, 0, 8, 0)
-        vl3.setSpacing(8)
+        vl3.setContentsMargins(0, 0, 6, 0)
+        vl3.setSpacing(6)
+
+        # Page 3: Config (Persona + Elo + Style + PGN)
+        config_scroll = QScrollArea()
+        config_scroll.setWidgetResizable(True)
+        config_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        config_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cfg_page_widget = QWidget()
+        cfg_page_widget.setStyleSheet("background: transparent;")
+        vl_cfg = QVBoxLayout(cfg_page_widget)
+        vl_cfg.setContentsMargins(0, 0, 6, 0)
+        vl_cfg.setSpacing(6)
 
         cfg_p = load_config()
         prof_card = QFrame()
@@ -7457,7 +4339,13 @@ class LogDrawerWindow(QWidget):
         mem_btns.addWidget(btn_clr_mem)
         mem_btns.addStretch()
         pf_lay.addLayout(mem_btns)
-        vl3.addWidget(prof_card)
+        vl_cfg.addWidget(prof_card)
+        lbl_cfg_hint = QLabel("Trang 1: Shiro Live & Chat · Trang 2: Fair-Play, 24N Neural & Bộ nhớ Ebbinghaus.")
+        lbl_cfg_hint.setWordWrap(True)
+        lbl_cfg_hint.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11px; padding: 6px 8px; background: {_pal['bgSurface']}; border: 1px solid {_pal['borderSubtle']}; border-radius: 8px;")
+        vl_cfg.addWidget(lbl_cfg_hint)
+        vl_cfg.addStretch(1)
+        config_scroll.setWidget(cfg_page_widget)
 
         # Mood Card (Soul v4.1)
         mood_card = QFrame()
@@ -7631,16 +4519,17 @@ class LogDrawerWindow(QWidget):
 
             pb_i = _fp_bar("Irwin", _pal["accentIndigo"])
             pb_k = _fp_bar("Kaladin", _pal["accentCandidate"])
+            pb_s = _fp_bar("Synergy", "#475569")
             lf = QLabel("Đang thu thập mẫu…")
             lf.setWordWrap(True)
             lf.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 9px; border: none; background: transparent;")
             bl.addWidget(lf)
-            return box, lr, ls, pb_i, pb_k, lf
+            return box, lr, ls, pb_i, pb_k, pb_s, lf
 
         fp_grid = QHBoxLayout()
         fp_grid.setSpacing(6)
-        p_box, self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, self.lbl_fp_p_flags = _make_fp_side_box("Đối thủ")
-        b_box, self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, self.lbl_fp_b_flags = _make_fp_side_box("Shiro")
+        p_box, self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, self.pb_fp_p_synergy, self.lbl_fp_p_flags = _make_fp_side_box("Đối thủ")
+        b_box, self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, self.pb_fp_b_synergy, self.lbl_fp_b_flags = _make_fp_side_box("Shiro")
         fp_grid.addWidget(p_box, stretch=1)
         fp_grid.addWidget(b_box, stretch=1)
         fp_lay.addLayout(fp_grid)
@@ -7658,15 +4547,14 @@ class LogDrawerWindow(QWidget):
             f"font-size: 11.5px; border: 1px solid {_pal['borderSubtle']}; border-radius: {_card_r}px; padding: 10px;"
         )
         vl3.addWidget(self.txt_memory_view, stretch=1)
-        left_scroll.setWidget(left_widget)
+        analysis_scroll.setWidget(left_widget)
 
-        # Right pane: Dedicated Shiro Chat (EXACT match to the uploaded Dark Zinc screenshot!)
+        # Page 1: Dedicated Compact Shiro Live & Chat
         right_widget = QWidget()
-        right_widget.setMinimumWidth(320)
         right_widget.setStyleSheet("background: transparent;")
         vl_chat = QVBoxLayout(right_widget)
-        vl_chat.setContentsMargins(4, 0, 0, 0)
-        vl_chat.setSpacing(8)
+        vl_chat.setContentsMargins(0, 0, 0, 0)
+        vl_chat.setSpacing(6)
 
         # Hero Shiro Card (portrait 56x56 + "Shiro · Trickster" + speech bubble with indigo left bar)
         self.shiro_hero_card = QFrame()
@@ -7686,11 +4574,16 @@ class LogDrawerWindow(QWidget):
         lbl_shiro_name = QLabel("Shiro")
         lbl_shiro_name.setStyleSheet(f"color: {_pal['textPrimary']}; font-size: 13px; font-weight: 700; border: none; background: transparent;")
         self.lbl_shiro_facet = QLabel("· Trickster")
-        self.lbl_shiro_facet.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 12px; font-weight: 500; border: none; background: transparent;")
+        self.lbl_shiro_facet.setStyleSheet(f"color: {_pal['textMuted']}; font-size: 11.5px; font-weight: 500; border: none; background: transparent;")
+        self.lbl_shiro_source_badge = QLabel("LOCAL AI")
+        self.lbl_shiro_source_badge.setStyleSheet(
+            "color: #a1a1aa; background: #18181b; border: 1px solid #3f3f46; "
+            "border-radius: 4px; padding: 1px 5px; font-family: Consolas; font-size: 9px; font-weight: 700;"
+        )
         self.lbl_shiro_mood = QLabel("")
         self.lbl_shiro_mood.setVisible(False)
         btn_clr_chat = QPushButton("↺")
-        btn_clr_chat.setFixedSize(26, 24)
+        btn_clr_chat.setFixedSize(24, 22)
         btn_clr_chat.setToolTip("Xóa lịch sử chat Shiro")
         btn_clr_chat.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clr_chat.setStyleSheet(
@@ -7700,25 +4593,14 @@ class LogDrawerWindow(QWidget):
         btn_clr_chat.clicked.connect(self.clear_shiro_chat)
         sh_title_row.addWidget(lbl_shiro_name)
         sh_title_row.addWidget(self.lbl_shiro_facet)
+        sh_title_row.addWidget(self.lbl_shiro_source_badge)
         sh_title_row.addStretch(1)
         sh_title_row.addWidget(btn_clr_chat)
         sh_right.addLayout(sh_title_row)
 
-        self.lbl_shiro_hero_line = QLabel("No rush, the board is still pretty balanced.")
-        self.lbl_shiro_hero_line.setTextFormat(Qt.TextFormat.RichText)
-        self.lbl_shiro_hero_line.setWordWrap(True)
-        self.lbl_shiro_hero_line.setStyleSheet(
-            f"background-color: {_pal['bgPanel']}; color: {_pal['textPrimary']}; "
-            f"border: none; border-left: 3px solid {_pal['accentIndigo']}; "
-            "border-radius: 0px; border-top-right-radius: 8px; border-bottom-right-radius: 8px; "
-            "padding: 7px 10px; font-size: 12.5px;"
-        )
+        self.lbl_shiro_hero_line = KatanaZeroDialogueWidget("No rush, the board is still pretty balanced.")
+        self.lbl_shiro_hero_line.set_accent_color(_pal["accentIndigo"])
         self._hero_last_raw = ""
-        self._hero_tokens = []
-        self._hero_pos = 0
-        self._hero_timer = QTimer(self)
-        self._hero_timer.setSingleShot(True)
-        self._hero_timer.timeout.connect(self._tick_hero_katana)
         sh_right.addWidget(self.lbl_shiro_hero_line)
         sh_lay.addLayout(sh_right, stretch=1)
         vl_chat.addWidget(self.shiro_hero_card)
@@ -7732,34 +4614,57 @@ class LogDrawerWindow(QWidget):
         )
         vl_chat.addWidget(self.txt_shiro_log, stretch=1)
 
+        self.respond_bar = RespondBarWidget(self)
+        self.respond_bar.hide()  # Temporarily hidden per user request
+        vl_chat.addWidget(self.respond_bar)
+
         shiro_react = QHBoxLayout()
         shiro_react.setContentsMargins(0, 0, 0, 0)
         shiro_react.setSpacing(6)
-        btn_style_react = (
+        self._react_btn_style_normal = (
             f"QPushButton {{ background-color: {_pal['bgPanel']}; border: 1px solid {_pal['borderSubtle']}; "
             f"border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 500; color: {_pal['textPrimary']}; }} "
             "QPushButton:hover { background-color: #27272a; border-color: #3f3f46; }"
         )
+        self._react_btn_style_hot = (
+            "QPushButton { background-color: #3b1116; border: 1px solid #ef4444; "
+            "border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 700; color: #fecaca; } "
+            "QPushButton:hover { background-color: #5b1720; border-color: #f87171; }"
+        )
+        btn_style_react = self._react_btn_style_normal
+        self._in_red_respond_mode = False
+
+        def _fire_react(normal_act: str, hot_act: str):
+            if getattr(self, "_in_red_respond_mode", False):
+                if isinstance(getattr(self, "lbl_shiro_hero_line", None), KatanaZeroDialogueWidget):
+                    self.lbl_shiro_hero_line.trigger_glass_shatter()
+                self.request_player_reaction.emit(hot_act)
+            else:
+                self.request_player_reaction.emit(normal_act)
+
         self.btn_react_pat = QPushButton("Xoa đầu")
         self.btn_react_pat.setFixedHeight(32)
         self.btn_react_pat.setToolTip("Giảm cay cú, tăng tự tin → dễ vào Autopilot chủ quan")
         self.btn_react_pat.setStyleSheet(btn_style_react)
         self.btn_react_pat.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_pat.clicked.connect(lambda: self.request_player_reaction.emit("pat"))
+        self.btn_react_pat.clicked.connect(lambda: _fire_react("pat", "interrupt_cut"))
 
         self.btn_react_tease = QPushButton("Chọc quê")
         self.btn_react_tease.setFixedHeight(32)
         self.btn_react_tease.setToolTip("Tăng +2.0 Cay cú (+0.5 nếu vừa đi hớ), dễ kích hoạt Yandere khô máu")
         self.btn_react_tease.setStyleSheet(btn_style_react)
         self.btn_react_tease.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_tease.clicked.connect(lambda: self.request_player_reaction.emit("tease"))
+        self.btn_react_tease.clicked.connect(lambda: _fire_react("tease", "interrupt_shut"))
 
         self.btn_react_draw = QPushButton("Xin hòa")
         self.btn_react_draw.setFixedHeight(32)
         self.btn_react_draw.setToolTip("Ưu thế/Yandere → từ chối thẳng; mệt/lép → miễn cưỡng đồng ý")
         self.btn_react_draw.setStyleSheet(btn_style_react)
         self.btn_react_draw.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_react_draw.clicked.connect(lambda: self.request_player_reaction.emit("offer_draw"))
+        self.btn_react_draw.clicked.connect(lambda: _fire_react("offer_draw", "interrupt_hangup"))
+
+        if isinstance(self.lbl_shiro_hero_line, KatanaZeroDialogueWidget):
+            self.lbl_shiro_hero_line.respond_progress_changed.connect(self._on_respond_progress)
 
         self.btn_grudge_puzzle = QPushButton("Grudge Puzzle")
         self.btn_grudge_puzzle.setFixedHeight(32)
@@ -7801,12 +4706,11 @@ class LogDrawerWindow(QWidget):
         shiro_comp.addWidget(self.btn_shiro_send)
         vl_chat.addLayout(shiro_comp)
 
-        self.brain_splitter.addWidget(left_scroll)
-        self.brain_splitter.addWidget(right_widget)
-        self.brain_splitter.setStretchFactor(0, 5)
-        self.brain_splitter.setStretchFactor(1, 6)
-        self.brain_splitter.setSizes([380, 420])
-        tab_mem_lay.addWidget(self.brain_splitter, stretch=1)
+        self.shiro_pager.addWidget(right_widget)
+        self.shiro_pager.addWidget(analysis_scroll)
+        self.shiro_pager.addWidget(config_scroll)
+        tab_mem_lay.addWidget(self.shiro_pager, stretch=1)
+        self._switch_shiro_page(0)
 
         self.tabs.addTab(tab_live, "Overlay")
         self.tabs.addTab(tab_pgn, "Board")
@@ -7879,6 +4783,55 @@ class LogDrawerWindow(QWidget):
     def mouseReleaseEvent(self, e):
         self._drawer_drag_pos = None
         super().mouseReleaseEvent(e)
+
+    def _switch_shiro_page(self, idx: int):
+        if not hasattr(self, "shiro_pager"):
+            return
+        clamped = max(0, min(2, int(idx)))
+        self.shiro_pager.setCurrentIndex(clamped)
+        if hasattr(self, "lbl_pager_idx"):
+            _set_text_if_changed(self.lbl_pager_idx, f"{clamped + 1}/3")
+        if hasattr(self, "lbl_mini_shiro_pill"):
+            self.lbl_mini_shiro_pill.setVisible(clamped != 0)
+        for i, btn in enumerate(getattr(self, "_shiro_page_btns", [])):
+            active = (i == clamped)
+            _set_style_if_changed(
+                btn,
+                active,
+                "QPushButton { background: #6366f1; border: 1px solid #6366f1; color: #ffffff; border-radius: 6px; padding: 0px 10px; font-size: 11px; font-weight: 600; }"
+                if active
+                else "QPushButton { background: #18181b; border: 1px solid #27272a; color: #a1a1aa; border-radius: 6px; padding: 0px 10px; font-size: 11px; font-weight: 500; }"
+                     "QPushButton:hover { color: #fafafa; }",
+            )
+        if clamped == 1:
+            self.refresh_memory_tab()
+
+    def _step_shiro_page(self, delta: int):
+        if not hasattr(self, "shiro_pager"):
+            return
+        cur = self.shiro_pager.currentIndex()
+        self._switch_shiro_page((cur + int(delta)) % 3)
+
+    def set_shiro_source_badge(self, source: str, model_name: str = ""):
+        if not hasattr(self, "lbl_shiro_source_badge"):
+            return
+        raw = str(source or "").strip()
+        is_loc = raw.lower().startswith("local")
+        if is_loc:
+            m_lbl = str(model_name or (raw.split(":", 1)[1].strip() if ":" in raw else "")).strip()
+            badge_txt = f"LOCAL AI: {m_lbl}" if m_lbl else "LOCAL AI"
+        else:
+            badge_txt = "LOCAL AI OFF"
+        _set_text_if_changed(self.lbl_shiro_source_badge, badge_txt)
+        _set_style_if_changed(
+            self.lbl_shiro_source_badge,
+            "local" if is_loc else "offline",
+            "color: #6ee7b7; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); "
+            "border-radius: 4px; padding: 1px 5px; font-family: Consolas; font-size: 9px; font-weight: 700;"
+            if is_loc
+            else "color: #a1a1aa; background: #18181b; border: 1px solid #3f3f46; "
+                 "border-radius: 4px; padding: 1px 5px; font-family: Consolas; font-size: 9px; font-weight: 700;",
+        )
 
     def _switch_rail_tab(self, idx: int):
         if hasattr(self, "tabs"):
@@ -8066,9 +5019,9 @@ class LogDrawerWindow(QWidget):
             "LOW": ("#6ee7b7", "#0f261f", "#10b981"),
             "INSUFFICIENT_DATA": ("#94a3b8", "#121215", "#27272a"),
         }
-        for side_key, lr, ls, pb_i, pb_k, lf in (
-            ("player", self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, self.lbl_fp_p_flags),
-            ("bot", self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, self.lbl_fp_b_flags),
+        for side_key, lr, ls, pb_i, pb_k, pb_s, lf in (
+            ("player", self.lbl_fp_p_risk, self.lbl_fp_p_score, self.pb_fp_p_irwin, self.pb_fp_p_kaladin, getattr(self, "pb_fp_p_synergy", None), self.lbl_fp_p_flags),
+            ("bot", self.lbl_fp_b_risk, self.lbl_fp_b_score, self.pb_fp_b_irwin, self.pb_fp_b_kaladin, getattr(self, "pb_fp_b_synergy", None), self.lbl_fp_b_flags),
         ):
             rep = snap.get(side_key)
             if not isinstance(rep, dict):
@@ -8090,6 +5043,17 @@ class LogDrawerWindow(QWidget):
             kal = rep.get("kaladin") if isinstance(rep.get("kaladin"), dict) else {}
             pb_i.setValue(max(0, min(100, int(irw.get("score", 0) or 0))))
             pb_k.setValue(max(0, min(100, int(kal.get("score", 0) or 0))))
+            if pb_s is not None:
+                syn_sc = max(0, min(100, int(rep.get("irwinKaladinSynergyScore", 0) or 0)))
+                syn_hot = bool(rep.get("synergyTriggered", False))
+                pb_s.setValue(syn_sc)
+                _set_style_if_changed(
+                    pb_s,
+                    "hot" if syn_hot else "calm",
+                    f"QProgressBar {{ background: #09090b; border: 1px solid {'#ef4444' if syn_hot else '#27272a'}; "
+                    "border-radius: 4px; color: #fafafa; font-size: 8px; text-align: center; } "
+                    f"QProgressBar::chunk {{ background-color: {'#ef4444' if syn_hot else '#475569'}; border-radius: 3px; }}",
+                )
             fls = rep.get("flags") if isinstance(rep.get("flags"), list) else []
             if fls:
                 fl_txt = " · ".join(str(x.get("label", "")) for x in fls[:2] if isinstance(x, dict) and x.get("label"))
@@ -8306,95 +5270,35 @@ class LogDrawerWindow(QWidget):
         self._shiro_msg_index = {}
         self._render_shiro_chat()
 
-    def _format_hero_html(self, chars: list) -> str:
-        out = []
-        for ch, eff in chars:
-            esc = html.escape(ch).replace("\n", "<br/>")
-            if eff == "shake":
-                out.append(f"<span style='color:#f87171; font-weight:700;'>{esc}</span>")
-            elif eff == "wave":
-                out.append(f"<span style='color:#c7d2fe; font-style:italic;'>{esc}</span>")
-            elif eff == "glitch":
-                out.append(f"<span style='color:#818cf8; font-weight:600;'>{esc}</span>")
-            elif eff == "whisper":
-                out.append(f"<span style='color:#a1a1aa; font-size:11px; font-style:italic;'>{esc}</span>")
-            elif eff == "accent":
-                out.append(f"<span style='color:#a5b4fc; font-weight:600;'>{esc}</span>")
-            else:
-                out.append(esc)
-        return "".join(out)
+    def _on_respond_progress(self, prog: float):
+        if hasattr(self, "respond_bar"):
+            self.respond_bar.set_progress(prog)
+        # RESPOND bar temporarily hidden: keep normal reaction labels permanently.
+        if getattr(self, "_in_red_respond_mode", False):
+            self._in_red_respond_mode = False
+            _set_text_if_changed(self.btn_react_pat, "Xoa đầu")
+            _set_text_if_changed(self.btn_react_tease, "Chọc quê")
+            _set_text_if_changed(self.btn_react_draw, "Xin hòa")
+            css = getattr(self, "_react_btn_style_normal", "")
+            for b in (self.btn_react_pat, self.btn_react_tease, self.btn_react_draw):
+                _set_style_if_changed(b, "normal", css)
 
-    def play_hero_katana_line(self, raw_text: str, animate: bool = True):
-        """Animate Katana ZERO typewriter + [pause]/[fast]/[slow]/[shake]/[glitch]/[wave]/[whisper]/[accent] at 0% idle CPU."""
+    def play_hero_katana_line(self, raw_text: str, animate: bool = True, event_kind: str = "quiet"):
+        """Drive 60 FPS KatanaZeroDialogueWidget with clean quiet text and peak-only kinetic tags."""
         if not hasattr(self, "lbl_shiro_hero_line"):
             return
         raw = str(raw_text or "").strip()
         if not raw or raw == getattr(self, "_hero_last_raw", ""):
             return
         self._hero_last_raw = raw
+        if _shiro_cd is not None and hasattr(_shiro_cd, "auto_inject_katana_tags"):
+            facet_now = str(getattr(self, "_current_shiro_facet", "TRICKSTER") or "TRICKSTER")
+            raw = _shiro_cd.auto_inject_katana_tags(raw, facet_now, event_kind=event_kind)
         if _shiro_fp is not None and hasattr(_shiro_fp, "parse_dialogue_tags"):
             segs = _shiro_fp.parse_dialogue_tags(raw)
         else:
             segs = [{"text": raw, "effect": "none", "speed": "normal"}]
-        tokens = []
-        for sg in segs:
-            eff = str(sg.get("effect", "none"))
-            spd = str(sg.get("speed", "normal"))
-            if eff == "pause":
-                tokens.append(("", "pause", "normal"))
-                continue
-            for ch in str(sg.get("text", "")):
-                tokens.append((ch, eff, spd))
-        if not tokens:
-            return
-        if not animate or not hasattr(self, "_hero_timer"):
-            if hasattr(self, "_hero_timer"):
-                self._hero_timer.stop()
-            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
-            self.lbl_shiro_hero_line.setText(self._format_hero_html([(c, e) for c, e, _ in tokens if e != "pause"]))
-            return
-        self._hero_tokens = tokens
-        self._hero_pos = 0
-        self._hero_shown = []
-        self._hero_glitch_step = False
-        self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
-        self._hero_timer.stop()
-        self._hero_timer.start(10)
-
-    def _tick_hero_katana(self):
-        if not hasattr(self, "lbl_shiro_hero_line"):
-            return
-        if self._hero_pos >= len(self._hero_tokens):
-            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
-            return
-        ch, eff, spd = self._hero_tokens[self._hero_pos]
-        if eff == "pause":
-            self._hero_pos += 1
-            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
-            self._hero_timer.start(220)
-            return
-        if eff == "glitch" and (not getattr(self, "_hero_glitch_step", False)) and ch.strip():
-            self._hero_glitch_step = True
-            g_ch = random.choice("#$%&*01")
-            preview = self._hero_shown + [(g_ch, "glitch")]
-            self.lbl_shiro_hero_line.setText(self._format_hero_html(preview))
-            self._hero_timer.start(24)
-            return
-        self._hero_glitch_step = False
-        self._hero_shown.append((ch, eff))
-        self._hero_pos += 1
-        self.lbl_shiro_hero_line.setText(self._format_hero_html(self._hero_shown))
-        if eff == "shake" and ch.strip():
-            dx = random.choice((-2, 2, -1, 1))
-            self.lbl_shiro_hero_line.setContentsMargins(max(0, dx), 0, max(0, -dx), 0)
-        else:
-            self.lbl_shiro_hero_line.setContentsMargins(0, 0, 0, 0)
-        delay_ms = 14 if spd == "fast" else (52 if spd == "slow" else 26)
-        if ch in ".!?":
-            delay_ms = max(delay_ms, 95)
-        elif ch in ",;:":
-            delay_ms = max(delay_ms, 55)
-        self._hero_timer.start(delay_ms)
+        self.lbl_shiro_hero_line.set_dialogue_segments(segs, animate=animate)
 
     def _render_shiro_chat(self):
         if not hasattr(self, "txt_shiro_log"):
@@ -8420,7 +5324,12 @@ class LogDrawerWindow(QWidget):
         parts = []
         for m in self._shiro_messages:
             if m["role"] != "user" and _shiro_fp is not None and hasattr(_shiro_fp, "parse_dialogue_tags"):
-                segs = _shiro_fp.parse_dialogue_tags(m["text"])
+                msg_styled = (
+                    _shiro_cd.auto_inject_katana_tags(m["text"], str(getattr(self, "_current_shiro_facet", "TRICKSTER") or "TRICKSTER"))
+                    if (_shiro_cd is not None and hasattr(_shiro_cd, "auto_inject_katana_tags"))
+                    else m["text"]
+                )
+                segs = _shiro_fp.parse_dialogue_tags(msg_styled)
                 frag = []
                 for sg in segs:
                     eff = sg.get("effect", "none")
@@ -8631,220 +5540,7 @@ class LogDrawerWindow(QWidget):
                 self.txt_log.appendPlainText(l)
 
 
-class BoardCanvasOverlay(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowTransparentForInput
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.flipped = False
-        self.show_grid = False
-        self.show_arrows = self.is_my_turn = True
-        self.best_move = self.alt_move = self.ponder_move = None
-        self.best_label = self.alt_label = ""
-        self.best_sym = "★"
-        self.best_color = "#10b981"
-        self.opp_last_move = None
-        self.opp_sym = ""
-        self.opp_color = "#22c55e"
-        self.vision_state = (0, 0)
-        self._badges = []
-
-    def showEvent(self, e):
-        super().showEvent(e)
-        exclude_window_from_capture(self)
-        set_window_click_through(self, True)
-
-    def _sq_rect(self, sq: int) -> QRectF:
-        f, rk = chess.square_file(sq), chess.square_rank(sq)
-        col, row = (7 - f if self.flipped else f), (rk if self.flipped else 7 - rk)
-        sw, sh = self.width() / 8.0, self.height() / 8.0
-        return QRectF(col * sw, row * sh, sw, sh)
-
-    def _draw_hud_square(self, painter: QPainter, r: QRectF, color: QColor, is_target: bool = False, dashed: bool = False):
-        """Ve o co toi gian sach se (khong che quan co)."""
-        box = r.adjusted(2.5, 2.5, -2.5, -2.5)
-        fill_alpha = 34 if is_target else (18 if not dashed else 12)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(color.red(), color.green(), color.blue(), fill_alpha))
-        painter.drawRoundedRect(box, 6.0, 6.0)
-
-        if dashed:
-            painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 120), 1.4, Qt.PenStyle.DashLine))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(box, 6.0, 6.0)
-            return
-        if not is_target:
-            return
-
-        clen = min(box.width(), box.height()) * 0.22
-        pen_hud = QPen(QColor(color.red(), color.green(), color.blue(), 210), 1.8)
-        pen_hud.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen_hud)
-        x0, y0, x1, y1 = box.left(), box.top(), box.right(), box.bottom()
-        for cx, cy, dx, dy in ((x0, y0, clen, clen), (x1, y0, -clen, clen), (x0, y1, clen, -clen), (x1, y1, -clen, -clen)):
-            painter.drawLine(QPointF(cx, cy), QPointF(cx + dx, cy))
-            painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy))
-
-    def _draw_chesscom_circle_badge(self, painter: QPainter, sq_rect: QRectF, sym: str, color: QColor, align_left: bool = False):
-        if not sym:
-            return
-        diam = max(21.0, min(27.0, sq_rect.width() * 0.35))
-        if align_left:
-            cx = max(diam / 2 + 2, sq_rect.left() + diam * 0.40)
-        else:
-            cx = min(self.width() - diam / 2 - 2, sq_rect.right() - diam * 0.35)
-        cy = max(diam / 2 + 2, sq_rect.top() + diam * 0.35)
-        circle_rect = QRectF(cx - diam / 2, cy - diam / 2, diam, diam)
-        self._badges.append(circle_rect.adjusted(-3, -3, 3, 3))
-
-        # Hieu ung bong do mem + Vong sang ngoai
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 175))
-        painter.drawEllipse(circle_rect.translated(1.2, 2.2))
-
-        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 65))
-        painter.drawEllipse(circle_rect.adjusted(-2.5, -2.5, 2.5, 2.5))
-
-        painter.setPen(QPen(QColor(255, 255, 255, 248), 2.0))
-        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 250))
-        painter.drawEllipse(circle_rect)
-
-        font_sz = 9 if len(sym) >= 2 else 10
-        painter.setFont(QFont("Segoe UI", font_sz, QFont.Weight.Black))
-        painter.setPen(QColor(255, 255, 255))
-        painter.drawText(circle_rect, Qt.AlignmentFlag.AlignCenter, sym)
-
-    def _draw_arrow(self, painter: QPainter, move: chess.Move, color: QColor, width: int, dashed: bool = False, badge: str = "", circle_sym: str = ""):
-        if not move:
-            return
-        r1, r2 = self._sq_rect(move.from_square), self._sq_rect(move.to_square)
-        p1, p2 = r1.center(), r2.center()
-        self._draw_hud_square(painter, r1, color, is_target=False, dashed=dashed)
-        self._draw_hud_square(painter, r2, color, is_target=True, dashed=dashed)
-
-        df = abs(chess.square_file(move.from_square) - chess.square_file(move.to_square))
-        dr = abs(chess.square_rank(move.from_square) - chess.square_rank(move.to_square))
-        hl, hw = (21.0 if not dashed else 16.0), (12.0 if not dashed else 9.0)
-        path = QPainterPath()
-        path.moveTo(p1)
-
-        if ((df == 1 and dr == 2) or (df == 2 and dr == 1)) and not dashed:
-            # Bo cong mem mai khuc cua chu L cua quan Ma (Smooth Quadratic Curve)
-            c_pt = QPointF(p1.x(), p2.y()) if dr == 2 else QPointF(p2.x(), p1.y())
-            v1x, v1y = c_pt.x() - p1.x(), c_pt.y() - p1.y()
-            l1 = max(1.0, math.hypot(v1x, v1y))
-            dx, dy = p2.x() - c_pt.x(), p2.y() - c_pt.y()
-            sl = max(1.0, math.hypot(dx, dy))
-            ux, uy = dx / sl, dy / sl
-            r_curve = min(18.0, l1 * 0.32, sl * 0.32)
-            pre_c = QPointF(c_pt.x() - (v1x / l1) * r_curve, c_pt.y() - (v1y / l1) * r_curve)
-            post_c = QPointF(c_pt.x() + ux * r_curve, c_pt.y() + uy * r_curve)
-            path.lineTo(pre_c)
-            path.quadTo(c_pt, post_c)
-            anchor = QPointF(c_pt.x() * 0.52 + p2.x() * 0.48, c_pt.y() * 0.52 + p2.y() * 0.48)
-        else:
-            dx, dy = p2.x() - p1.x(), p2.y() - p1.y()
-            sl = math.hypot(dx, dy)
-            if sl < 1e-3:
-                return
-            ux, uy = dx / sl, dy / sl
-            tp = 0.38 if sl < (self.width() / 5.5) else 0.52
-            anchor = QPointF(p1.x() * (1.0 - tp) + p2.x() * tp, p1.y() * (1.0 - tp) + p2.y() * tp)
-
-        nx, ny, ang = -uy, ux, math.atan2(dy, dx)
-        shaft_end = QPointF(p2.x() - hl * 0.78 * ux, p2.y() - hl * 0.78 * uy)
-        path.lineTo(shaft_end)
-        self._badges.append(QRectF(p2.x() - 15, p2.y() - 15, 30, 30))
-
-        # 1. Lop Glow & Shadow mem mai ben duoi mui ten
-        if not dashed:
-            painter.setPen(QPen(QColor(0, 0, 0, 140), width + 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-            painter.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 60), width + 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawPath(path)
-
-        # 2. Than mui ten voi mau chuyen sac
-        painter.setPen(QPen(color, width, Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
-
-        # 3. Dau mui ten vat canh en khi dong hoc (Swept-back Winged Arrowhead)
-        ap1 = QPointF(p2.x() - hl * math.cos(ang) + hw * math.sin(ang), p2.y() - hl * math.sin(ang) - hw * math.cos(ang))
-        ap_notch = QPointF(p2.x() - hl * 0.76 * math.cos(ang), p2.y() - hl * 0.76 * math.sin(ang))
-        ap2 = QPointF(p2.x() - hl * math.cos(ang) - hw * math.sin(ang), p2.y() - hl * math.sin(ang) + hw * math.cos(ang))
-        painter.setPen(QPen(QColor(0, 0, 0, 165), 1.3))
-        painter.setBrush(color)
-        painter.drawPolygon(QPolygonF([p2, ap1, ap_notch, ap2]))
-
-        if circle_sym and not dashed:
-            self._draw_chesscom_circle_badge(painter, r2, circle_sym, color)
-
-        if badge:
-            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            fm = painter.fontMetrics()
-            tw, th = fm.horizontalAdvance(badge) + 18, fm.height() + 6
-            brect = QRectF(anchor.x() - tw / 2, anchor.y() - th / 2, tw, th)
-            for pt in (
-                anchor,
-                QPointF(anchor.x() + nx * (th + 7), anchor.y() + ny * (th + 7)),
-                QPointF(anchor.x() - nx * (th + 7), anchor.y() - ny * (th + 7)),
-                QPointF(anchor.x(), anchor.y() - th - 7),
-                QPointF(anchor.x(), anchor.y() + th + 7),
-            ):
-                cx = max(tw / 2 + 4, min(self.width() - tw / 2 - 4, pt.x()))
-                cy = max(th / 2 + 4, min(self.height() - th / 2 - 4, pt.y()))
-                cand = QRectF(cx - tw / 2, cy - th / 2, tw, th)
-                if not any(cand.adjusted(-4, -3, 4, 3).intersects(o) for o in self._badges):
-                    brect = cand
-                    break
-            self._badges.append(brect)
-            radius_pill = th / 2.0
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 150))
-            painter.drawRoundedRect(brect.translated(1.0, 2.0), radius_pill, radius_pill)
-
-            painter.setPen(QPen(color, 1.6))
-            painter.setBrush(QColor(11, 15, 25, 242))
-            painter.drawRoundedRect(brect, radius_pill, radius_pill)
-            painter.setPen(QColor(248, 250, 252))
-            painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge)
-
-    def paintEvent(self, e):
-        if getattr(self, "stealth_hidden", False):
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self._badges = []
-        w, h = self.width(), self.height()
-        if self.show_grid:
-            painter.setPen(QPen(QColor(56, 189, 248, 105), 1, Qt.PenStyle.DotLine))
-            for i in range(1, 8):
-                painter.drawLine(int(i * w / 8.0), 0, int(i * w / 8.0), h)
-                painter.drawLine(0, int(i * h / 8.0), w, int(i * h / 8.0))
-        if not self.show_arrows:
-            return
-        if self.opp_last_move and self.opp_sym:
-            opp_c = QColor(self.opp_color) if self.opp_color else QColor(234, 179, 8)
-            r_opp = self._sq_rect(self.opp_last_move.to_square)
-            self._draw_hud_square(painter, r_opp, opp_c, is_target=False, dashed=True)
-            same_sq = bool(self.is_my_turn and self.best_move and self.best_move.to_square == self.opp_last_move.to_square)
-            self._draw_chesscom_circle_badge(painter, r_opp, self.opp_sym, opp_c, align_left=same_sq)
-
-        if self.is_my_turn:
-            main_col = QColor(self.best_color) if self.best_color else QColor(16, 185, 129)
-            main_col.setAlpha(248)
-            self._draw_arrow(painter, self.best_move, main_col, 7, False, self.best_label, circle_sym=self.best_sym)
-            if self.alt_move and self.alt_move != self.best_move:
-                self._draw_arrow(painter, self.alt_move, QColor(56, 189, 248, 130), 3, False, self.alt_label, circle_sym="")
-        else:
-            self._draw_arrow(painter, self.best_move, QColor(244, 63, 94, 230), 6, False, f"Địch: {self.best_label}", circle_sym=self.best_sym)
-            self._draw_arrow(painter, self.ponder_move, QColor(16, 185, 129, 200), 5, True, "Đáp trả", circle_sym="")
+# [Extracted -> overlay_widgets.py] BoardCanvasOverlay
 
 
 class GlassFrameWindow(QWidget):
@@ -9005,9 +5701,11 @@ class GlassFrameWindow(QWidget):
         self.cmb_elo.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.cmb_tc = QComboBox()
-        self.cmb_tc.setFixedSize(72, 28)
+        self.cmb_tc.setFixedSize(128, 28)
         self.cmb_tc.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.cmb_tc.addItems(["Auto", "3p", "10p", "5p", "1p"])
+        self._tc_base_labels = ["Auto", "3p", "10p", "5p", "1p", "15p"]
+        self._tc_auto_detected_lbl = "Auto"
+        self.cmb_tc.addItems(list(self._tc_base_labels))
         self.cmb_tc.currentIndexChanged.connect(self.request_select_tc.emit)
         self.cmb_tc.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -9243,6 +5941,40 @@ class GlassFrameWindow(QWidget):
         self.update()
 
     def update_ui_data(self, data: dict):
+        try:
+            self._apply_ui_data(data)
+        except Exception as _ui_err:
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"[UI-SLOT-ERR] {_ui_err}\n")
+                    sys.stderr.flush()
+            except Exception:
+                pass
+
+    def set_tc_live_display(self, clock_str: str):
+        if not hasattr(self, "cmb_tc"):
+            return
+        base_labels = list(getattr(self, "_tc_base_labels", ["Auto", "3p", "10p", "5p", "1p", "15p"]))
+        cur_idx = int(self.cmb_tc.currentIndex())
+        clk = str(clock_str or "").strip()
+        if not clk:
+            return
+        self.cmb_tc.blockSignals(True)
+        try:
+            for i, b_lbl in enumerate(base_labels):
+                if i >= self.cmb_tc.count():
+                    break
+                if i == cur_idx:
+                    prefix = str(getattr(self, "_tc_auto_detected_lbl", "Auto") or "Auto") if i == 0 else b_lbl
+                    target = f"{prefix} · {clk}"
+                else:
+                    target = b_lbl
+                if self.cmb_tc.itemText(i) != target:
+                    self.cmb_tc.setItemText(i, target)
+        finally:
+            self.cmb_tc.blockSignals(False)
+
+    def _apply_ui_data(self, data: dict):
         if "stealth_hidden" in data:
             self.set_stealth_hidden(bool(data["stealth_hidden"]))
         if "status_text" in data:
@@ -9251,6 +5983,7 @@ class GlassFrameWindow(QWidget):
             self.flipped = self.canvas.flipped = data["flipped"]
         if "clock_text" in data:
             self._last_clock_str = str(data["clock_text"])
+            self.set_tc_live_display(self._last_clock_str)
         if "threat_text" in data:
             tt = str(data["threat_text"] or "").strip()
             if tt:
@@ -9284,7 +6017,7 @@ class GlassFrameWindow(QWidget):
                     "border-radius: 6px; padding: 0px 8px; color: #fafafa; font-family: Consolas; font-size: 11px; font-weight: 600;",
                 )
             _set_text_if_changed(self.lbl_eval_pill, f"{self.eval_score:+.2f} | {getattr(self, '_last_clock_str', '03:00')}")
-        for k in ("is_my_turn", "best_move", "best_label", "best_sym", "best_color", "opp_last_move", "opp_sym", "opp_color", "alt_move", "alt_label", "ponder_move", "vision_state", "show_grid"):
+        for k in ("is_my_turn", "best_move", "best_sym", "best_color", "opp_last_move", "opp_sym", "opp_color", "vision_state", "show_grid"):
             if k in data:
                 setattr(self.canvas, k, data[k])
         if "elo_idx" in data and 0 <= data["elo_idx"] < self.cmb_elo.count():
@@ -9292,8 +6025,10 @@ class GlassFrameWindow(QWidget):
             self.cmb_elo.setCurrentIndex(data["elo_idx"])
             self.cmb_elo.blockSignals(False)
         if "tc_label" in data:
-            if self.cmb_tc.currentIndex() == 0:
-                self.cmb_tc.setItemText(0, data["tc_label"])
+            raw_tc = str(data["tc_label"] or "").replace("⏱", "").strip()
+            raw_tc = raw_tc.replace("Auto (", "Auto ").replace(")", "")
+            self._tc_auto_detected_lbl = raw_tc or "Auto"
+            self.set_tc_live_display(getattr(self, "_last_clock_str", "03:00"))
         if "safety_alert" in data and hasattr(self, "lbl_safety_alert"):
             sa = str(data["safety_alert"] or "").strip()
             if sa:
@@ -9381,6 +6116,14 @@ class GlassFrameWindow(QWidget):
                 self.log_drawer.update_lichess_spectator(data["lichess_mirror"])
         if "shiro_mood" in data and hasattr(self.log_drawer, "set_shiro_mood"):
             self.log_drawer.set_shiro_mood(data["shiro_mood"])
+        if "shiro_source_badge" in data and hasattr(self.log_drawer, "set_shiro_source_badge"):
+            sb_val = data["shiro_source_badge"]
+            if isinstance(sb_val, dict):
+                self.log_drawer.set_shiro_source_badge(str(sb_val.get("source", "")), str(sb_val.get("model", "")))
+            elif isinstance(sb_val, (tuple, list)) and len(sb_val) >= 2:
+                self.log_drawer.set_shiro_source_badge(str(sb_val[0]), str(sb_val[1]))
+            else:
+                self.log_drawer.set_shiro_source_badge(str(sb_val))
         if "shiro_status" in data and hasattr(self.log_drawer, "set_shiro_status"):
             lbl_s, tone_s = data["shiro_status"]
             self.log_drawer.set_shiro_status(lbl_s, tone_s)
@@ -9441,15 +6184,21 @@ class GlassFrameWindow(QWidget):
         eb_w = 5.0
         eb_h = float(br.height())
         eb_rect = QRectF(eb_x, eb_y, eb_w, eb_h)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(24, 24, 27, 210))
+        # Match Chess.com / Lichess orientation colors:
+        # White at bottom (flipped=False): Black on top, White on bottom.
+        # Black at bottom (flipped=True):  White on top, Black on bottom.
+        top_col = QColor(244, 244, 245, 235) if self.flipped else QColor(24, 24, 27, 225)
+        bot_col = QColor(24, 24, 27, 235) if self.flipped else QColor(244, 244, 245, 240)
+        p.setPen(QPen(QColor(82, 82, 91, 140), 0.7))
+        p.setBrush(top_col)
         p.drawRoundedRect(eb_rect, 2.5, 2.5)
 
         w_ratio = 1.0 / (1.0 + math.exp(-0.38 * max(-12.0, min(12.0, self.eval_score))))
         bot_ratio = (1.0 - w_ratio) if self.flipped else w_ratio
         bot_h = max(4.0, min(eb_h - 4.0, eb_h * bot_ratio))
         bot_rect = QRectF(eb_x, eb_y + eb_h - bot_h, eb_w, bot_h)
-        p.setBrush(QColor(161, 161, 170, 225) if self.flipped else QColor(244, 244, 245, 235))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bot_col)
         p.drawRoundedRect(bot_rect, 2.5, 2.5)
 
         mid_y = eb_y + eb_h * 0.5
@@ -9543,11 +6292,15 @@ class AssistantController:
         self._quiet_moves_since_shiro_talk = 0
         self._last_shiro_eval = None
         self._last_shiro_facet = "TRICKSTER"
+        self._shiro_talk_inflight = threading.Lock()
+        self._last_shiro_talk_wall_ts = 0.0
         self.human_mode = 1
         # [SAFETY LOCK 1] Auto-Click LUON mac dinh OFF tren moi lan khoi dong app
         # (bo qua moi trang thai auto_play=True da luu trong file config!)
         self.auto_play = False
-        self.auto_moving = self.flipped = False
+        self._auto_moving_lock = threading.Lock()
+        self._auto_moving_count = 0
+        self.flipped = False
         self.safety_paused_reason = ""
         self.last_auto_fen = ""
         self.last_premove_fen = ""
@@ -9557,8 +6310,13 @@ class AssistantController:
         self._last_fp_bot_ply = -1
         self._last_fp_player_ply = -1
         self.fair_play_monitor = _fair_play.FairPlayMonitor("match-0") if _fair_play is not None else None
+        self._fp_session_tag = str(int(time.time()))
+        self.fair_play_baseline = (
+            _fp_baseline.FairPlayBaselineStore(os.path.join(BASE_DIR, _fp_baseline.BASELINE_FILENAME))
+            if _fp_baseline is not None else None
+        )
         self.elo_idx = 0
-        self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0]
+        self.tc_presets = [None, 180.0, 600.0, 300.0, 60.0, 900.0]
         self.tc_idx = 0
         self.match_total_secs = 180.0
         self.virtual_secs_left = 180.0
@@ -9566,6 +6324,8 @@ class AssistantController:
         self.last_ocr_clock_t = 0.0
         self._ocr_buf = deque(maxlen=3)
         self._eval_cache = {}
+        self._eval_cands_cache = {}
+        self._game_fen_counts = {}
         self.move_review_history = {}
         self.game_opening_log = {}
         self._game_mistake_candidates = []
@@ -9633,15 +6393,97 @@ class AssistantController:
             "managed": False,
             "reason": "",
         }
+        self._shiro_recent_lines = (
+            _shiro_nim.load_persisted_recent_lines(BASE_DIR)
+            if (_shiro_nim is not None and hasattr(_shiro_nim, "load_persisted_recent_lines"))
+            else []
+        )
         threading.Thread(target=self._init_engine_async, args=(cfg.get("stockfish_path", ""),), daemon=True).start()
         threading.Thread(target=self.scan_loop, daemon=True).start()
         threading.Thread(target=self.analysis_loop, daemon=True).start()
         threading.Thread(target=self._clock_ocr_loop, daemon=True).start()
         threading.Thread(target=self._local_ai_probe_loop, daemon=True).start()
+        threading.Thread(target=self._idle_mouse_loop, daemon=True).start()
+
+    def _idle_mouse_loop(self):
+        """Calm natural rest during opponent's turn: purposeful single settle, NO constant wandering."""
+        last_rest_key = None
+        last_action_ts = 0.0
+        while self.running:
+            time.sleep(0.65)
+            if not self.running:
+                break
+            try:
+                if (
+                    (not self.auto_play)
+                    or getattr(self, "is_auto_hidden", False)
+                    or getattr(self, "auto_moving", False)
+                    or getattr(self, "game_finished_reported", False)
+                    or bool(getattr(self, "lichess_gate_enabled", False))
+                    or (not getattr(self, "is_on_chess_site", False))
+                    or is_left_mouse_down()
+                    or _phantom_bridge is None
+                    or (not hasattr(_phantom_bridge, "perform_opponent_turn_idle_drift"))
+                    or (not self.browser_detector.is_chess_context_active())
+                ):
+                    continue
+                my_c = chess.BLACK if self.flipped else chess.WHITE
+                with self.board_lock:
+                    is_opp_turn = (self.board.turn != my_c) and (not self.board.is_game_over())
+                    ply_cnt = len(self.board.move_stack)
+                    last_mv = self.board.peek() if self.board.move_stack else None
+                if not is_opp_turn:
+                    last_rest_key = None
+                    continue
+                now_t = time.monotonic()
+                turn_key = (ply_cnt, last_mv.uci() if last_mv is not None else "")
+                # Move at most ONCE when opponent's turn begins, then stay calmly still (rare check-in after >= 6.5s)
+                if turn_key == last_rest_key and (now_t - last_action_ts) < 6.5:
+                    continue
+                roi = self.frame.get_board_screen_roi()
+                if not isinstance(roi, dict) or roi.get("width", 0) < 120 or roi.get("height", 0) < 120:
+                    continue
+                if turn_key == last_rest_key:
+                    last_action_ts = now_t
+                    if random.random() > 0.30:
+                        continue
+                else:
+                    last_rest_key = turn_key
+                    last_action_ts = now_t
+                    if random.random() > 0.65:
+                        continue
+                focus_sq = last_mv.to_square if last_mv is not None else None
+                _phantom_bridge.perform_opponent_turn_idle_drift(
+                    HumanAutoPlayer,
+                    roi,
+                    self.flipped,
+                    focus_square=focus_sq,
+                    abort_check=lambda: (
+                        not self.running
+                        or not self.auto_play
+                        or getattr(self, "auto_moving", False)
+                        or self.game_finished_reported
+                        or is_left_mouse_down()
+                    ),
+                    on_safety_trip=self._trip_safety_lock,
+                )
+            except Exception:
+                pass
+
+    def _is_clock_verified(self) -> bool:
+        """True when user locked a time-control preset OR OCR has read the board clock in this game."""
+        try:
+            if 0 <= self.tc_idx < len(self.tc_presets) and self.tc_presets[self.tc_idx] is not None:
+                return True
+        except Exception:
+            pass
+        return float(getattr(self, "last_ocr_clock_t", 0.0) or 0.0) > 0.0
 
     def _local_ai_probe_loop(self):
-        """Poll local Ollama server health periodically without blocking UI."""
+        """Poll local Ollama server health with 1.5s timeout and 2-strike offline debounce."""
         first = True
+        fail_streak = 0
+        prev_state = ""
         while self.running:
             time.sleep(0.8 if first else 5.0)
             first = False
@@ -9653,20 +6495,57 @@ class AssistantController:
                 url = str(os.environ.get("SHIRO_LOCAL_LLM_URL") or cfg.get("local_llm_url") or "http://127.0.0.1:11434").strip()
                 model = str(os.environ.get("SHIRO_LOCAL_LLM_MODEL") or cfg.get("local_llm_model") or "qwen3.5:4b").strip()
                 managed = bool(globals().get("_OLLAMA_LIFECYCLE") and getattr(_OLLAMA_LIFECYCLE, "_started_by_us", False))
+                cur_info = getattr(self, "_local_ai_info", None) or {}
                 if provider == "offline":
+                    fail_streak = 0
                     info = {"state": "offline", "provider": "offline", "model": model, "url": url, "latency_ms": None, "managed": managed, "reason": "disabled"}
                 elif _shiro_nim is not None and hasattr(_shiro_nim, "probe_local_llm"):
-                    res = _shiro_nim.probe_local_llm(url, model)
+                    probe_to = float(getattr(_shiro_nim, "LOCAL_LLM_PROBE_TIMEOUT_SEC", 1.5))
+                    res = _shiro_nim.probe_local_llm(url, model, probe_to)
                     if res.get("ok"):
+                        fail_streak = 0
                         info = {"state": "online", "provider": provider, "model": str(res.get("model") or model), "url": url, "latency_ms": res.get("latency_ms"), "managed": managed, "reason": ""}
                     else:
-                        info = {"state": "offline", "provider": provider, "model": model, "url": url, "latency_ms": res.get("latency_ms"), "managed": managed, "reason": str(res.get("reason") or "")}
+                        fail_streak += 1
+                        # Hysteresis: tolerate 1 transient slow/busy probe while already online
+                        if cur_info.get("state") == "online" and fail_streak < 2:
+                            info = dict(cur_info)
+                            info["reason"] = str(res.get("reason") or "")
+                        else:
+                            info = {"state": "offline", "provider": provider, "model": model, "url": url, "latency_ms": res.get("latency_ms"), "managed": managed, "reason": str(res.get("reason") or "")}
                 else:
                     hp = _LocalOllamaLifecycle._parse_local_host_port(url)
-                    ok = bool(hp and _LocalOllamaLifecycle._is_port_open(hp[0], hp[1], timeout_s=0.35))
+                    ok = bool(hp and _LocalOllamaLifecycle._is_port_open(hp[0], hp[1], timeout_s=1.0))
                     info = {"state": "online" if ok else "offline", "provider": provider, "model": model, "url": url, "latency_ms": None, "managed": managed, "reason": ""}
+                new_state = str(info.get("state") or "")
+                if new_state != prev_state and new_state in ("online", "offline"):
+                    rsn_log = f" ({info.get('reason')})" if info.get("reason") else ""
+                    lat_log = f" · {info.get('latency_ms')}ms" if info.get("latency_ms") is not None else ""
+                    self.log("OLLAMA", f"Local AI -> {new_state.upper()} [{info.get('model')}]{lat_log}{rsn_log}")
+                    prev_state = new_state
                 self._local_ai_info = info
-                self.signals.update_ui.emit({"local_ai_status": info})
+                _upd_p = {"local_ai_status": info}
+                if info.get("state") == "online":
+                    _upd_p["shiro_source_badge"] = ("local", str(info.get("model") or ""))
+                    _cur_md = str(info.get("model") or "")
+                    if _cur_md and _cur_md != getattr(self, "_local_ai_warmed_model", "") and (not getattr(self, "_local_ai_warming", False)) and _shiro_nim is not None and hasattr(_shiro_nim, "warmup_local_llm"):
+                        self._local_ai_warming = True
+                        def _do_warmup(u_w=url, m_w=_cur_md, l_w=str(getattr(self, "chat_language", "en") or "en")):
+                            try:
+                                _wres = _shiro_nim.warmup_local_llm(u_w, m_w, lang=l_w)
+                                if _wres.get("ok"):
+                                    self._local_ai_warmed_model = m_w
+                                    self.log("OLLAMA", f"Pre-warmed {m_w} in VRAM ({_wres.get('elapsed_sec', 0):.1f}s) — fast replies ready!")
+                                else:
+                                    self.log("OLLAMA", f"Warm-up skipped ({_wres.get('reason')})")
+                            except Exception:
+                                pass
+                            finally:
+                                self._local_ai_warming = False
+                        threading.Thread(target=_do_warmup, daemon=True).start()
+                elif info.get("state") == "offline":
+                    _upd_p["shiro_source_badge"] = ("offline", "")
+                self.signals.update_ui.emit(_upd_p)
             except Exception:
                 pass
 
@@ -9694,11 +6573,15 @@ class AssistantController:
                     valid_jump = (abs(med_s - prev_s) <= 30.0) or (mv_no <= 4 and med_s >= 40.0) or (consistent and med_s >= 3.0)
                     if valid_jump:
                         self.virtual_secs_left = med_s
+                        self.last_ocr_clock_t = time.monotonic()
                         self.signals.update_ui.emit({"clock_text": f"{int(med_s // 60):02d}:{int(med_s % 60):02d}"})
                         if self.tc_presets[self.tc_idx] is None and (consistent or mv_no <= 4):
                             old_tc = self.match_total_secs
-                            if med_s > 320:
-                                self.match_total_secs = 600.0
+                            if med_s > 620:
+                                self.match_total_secs = 900.0
+                            elif med_s > 320:
+                                if mv_no <= 8 or self.match_total_secs > 600.0:
+                                    self.match_total_secs = 600.0
                             elif med_s > 190:
                                 if mv_no <= 8 or self.match_total_secs > 300.0:
                                     self.match_total_secs = 300.0
@@ -9744,9 +6627,16 @@ class AssistantController:
             self.board = board_obj
             if clear_hist:
                 self.board_history.clear()
+                if not hasattr(self, "_game_fen_counts"):
+                    self._game_fen_counts = {}
+                self._game_fen_counts.clear()
             st = _board_state(board_obj)
             if not self.board_history or _board_state(self.board_history[-1]) != st or self.board_history[-1].turn != board_obj.turn:
                 self.board_history.append(board_obj.copy())
+                if not hasattr(self, "_game_fen_counts"):
+                    self._game_fen_counts = {}
+                _rk_cb = f"{board_obj.board_fen()} {'w' if board_obj.turn else 'b'} {board_obj.castling_xfen()}"
+                self._game_fen_counts[_rk_cb] = int(self._game_fen_counts.get(_rk_cb, 0)) + 1
             if obs is not None:
                 if _mismatch(_board_state(board_obj), obs.state) == 0:
                     self.vision.update_castling_tracker(obs)
@@ -9878,6 +6768,13 @@ class AssistantController:
             if lines:
                 self.log_drawer.append_log_lines(lines)
 
+            _sl_live = max(0.0, float(getattr(self, "virtual_secs_left", 180.0) or 0.0))
+            _clk_live = f"{int(_sl_live // 60):02d}:{int(_sl_live % 60):02d}"
+            if _clk_live != getattr(self, "_last_tc_live_str", ""):
+                self._last_tc_live_str = _clk_live
+                if hasattr(self.frame, "set_tc_live_display"):
+                    self.frame.set_tc_live_display(_clk_live)
+
             if self.log_drawer.isVisible():
                 eng_s = self.analyzer.engine_id_name if self.analyzer.using_stockfish else "Chưa nạp SF"
                 elo_lbl = _format_mode_label(ELO_PRESETS[self.elo_idx])
@@ -9910,7 +6807,7 @@ class AssistantController:
                 0x31: self.trigger_toggle_autoplay,
                 0x32: lambda: self.log("HOTKEY", f"Alt+2 -> {'KHÓA' if self.frame.toggle_lock_mode() else 'MỞ'}"),
                 0x33: self._on_click_start_or_sync,
-                0x34: lambda: setattr(self.frame.canvas, "show_arrows", not self.frame.canvas.show_arrows) or self.frame.canvas.update(),
+                0x34: lambda: self.log("OVERLAY", "Custom overlay arrows disabled — using native Chess.com right-click arrows."),
                 0x35: self._on_click_start_or_sync,
             }
             for vk, fn in vk_map.items():
@@ -9919,13 +6816,56 @@ class AssistantController:
                     fn()
                 self.hotkey_state[vk] = pressed
 
+    @property
+    def auto_moving(self) -> bool:
+        lk = getattr(self, "_auto_moving_lock", None)
+        if lk is None:
+            return int(getattr(self, "_auto_moving_count", 0)) > 0
+        with lk:
+            return self._auto_moving_count > 0
+
+    @auto_moving.setter
+    def auto_moving(self, value: bool):
+        lk = getattr(self, "_auto_moving_lock", None)
+        if lk is None:
+            self._auto_moving_count = 1 if value else 0
+            return
+        with lk:
+            self._auto_moving_count = 1 if value else 0
+
+    @contextmanager
+    def _auto_moving_guard(self):
+        lk = getattr(self, "_auto_moving_lock", None)
+        if lk is not None:
+            with lk:
+                self._auto_moving_count += 1
+        else:
+            self._auto_moving_count = int(getattr(self, "_auto_moving_count", 0)) + 1
+        try:
+            yield
+        finally:
+            if lk is not None:
+                with lk:
+                    self._auto_moving_count = max(0, self._auto_moving_count - 1)
+            else:
+                self._auto_moving_count = max(0, int(getattr(self, "_auto_moving_count", 0)) - 1)
+
+    def _bump_analysis_version(self) -> int:
+        lk = getattr(self, "analysis_lock", None)
+        if lk is not None:
+            with lk:
+                self.analysis_version += 1
+                return self.analysis_version
+        self.analysis_version += 1
+        return self.analysis_version
+
     def _trip_safety_lock(self, reason: str):
         """[SAFETY LOCK 2/3/4] Ngat Auto ngay lap tuc (<10ms) va hien canh bao vang tren HUD."""
         was_on = self.auto_play
         self.auto_play = False
         self.last_auto_fen = ""
         self.safety_paused_reason = str(reason or "safety_trip")
-        self.analysis_version += 1
+        self._bump_analysis_version()
         short_lbl = {
             "panic_hotkey_ESC": "PAUSED (ESC)",
             "panic_hotkey_F12": "PAUSED (F12)",
@@ -9943,6 +6883,57 @@ class AssistantController:
     def on_player_reaction(self, action: str):
         """[SOUL Cute Brutal Gambit Girl] Xu ly 3 nut: pat / tease / offer_draw."""
         try:
+            act_low = str(action or "").strip().lower()
+            if act_low.startswith("interrupt"):
+                soul = self.analyzer.human_logic.soul
+                soul.tilt = min(10.0, float(soul.tilt) + 1.6)
+                lang_i = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", "en")) if _shiro_nim is not None else "en"
+                mood_i = (
+                    (soul.mood_label_en() if hasattr(soul, "mood_label_en") else "Yandere")
+                    if lang_i == "en"
+                    else soul.mood_label_vi()
+                )
+                try:
+                    ADAPTIVE_MEM.apply_relationship_interaction("local_player", "interrupt")
+                except Exception:
+                    pass
+                self.signals.update_ui.emit({
+                    "shiro_mood": mood_i,
+                    "avatar_state": {"thinking": False, "mood": "angry", "reaction": "react_player_blunder_taunt"},
+                    "status_text": (
+                        f"{mood_i} · Interrupted ({act_low})"
+                        if lang_i == "en"
+                        else f"{mood_i} · Bị ngắt lời ({act_low})"
+                    ),
+                })
+                self.log("INTERRUPT", f"Red-zone cut-in [{act_low}] -> tilt={soul.tilt:.1f}")
+                _loc_ok_i = (getattr(self, "_local_ai_info", {}) or {}).get("state") == "online"
+                if _shiro_nim is not None and _loc_ok_i and getattr(self, "ai_chat_enabled", True):
+                    _ev_i = (
+                        f"Player rudely interrupted you mid-sentence ({act_low})"
+                        if lang_i == "en"
+                        else f"Anh vừa cắt ngang lời em ({act_low})"
+                    )
+                    def _irq_talk(ev_t=_ev_i):
+                        try:
+                            if self._shiro_talk_inflight.acquire(blocking=False):
+                                try:
+                                    self._last_shiro_talk_wall_ts = time.monotonic()
+                                    self._run_shiro_talk_stream(
+                                        event_desc=ev_t,
+                                        decided_move_desc="",
+                                        user_message="",
+                                        offline_fallback="",
+                                        allow_offline_fallback=False,
+                                        secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                        timeout_override=_shiro_nim.USER_CHAT_TIMEOUT_SEC,
+                                    )
+                                finally:
+                                    self._shiro_talk_inflight.release()
+                        except Exception as _irq_exc:
+                            log_suppressed("shiro.desktop", "interrupt_local_talk", _irq_exc)
+                    threading.Thread(target=_irq_talk, daemon=True).start()
+                return
             eval_white = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
             my_color = chess.BLACK if self.flipped else chess.WHITE
             move_num = int(getattr(self.board, "fullmove_number", 12) or 12)
@@ -9955,51 +6946,59 @@ class AssistantController:
                 if _shiro_nim is not None
                 else ("vi" if str(getattr(self, "chat_language", "en")).strip().lower() == "vi" else "en")
             )
-            if lang_now == "en" and _shiro_nim is not None:
-                act_low = str(action or "").strip().lower()
-                if act_low == "pat":
-                    ev_key = "pat"
-                elif act_low == "tease":
-                    ev_key = "yandere_tilt" if soul.tilt >= 6.5 else "tease"
-                elif act_low == "offer_draw":
-                    ev_key = "draw"
-                else:
-                    ev_key = "tease"
-                bark = _shiro_nim.build_offline_shiro_reply(
-                    tilt=soul.tilt,
-                    confidence=soul.confidence,
-                    fatigue=soul.fatigue,
-                    event_key=ev_key,
-                    chat_language="en",
-                )
-                mood_lbl = soul.mood_label_en() if hasattr(soul, "mood_label_en") else "🌸 Sweet Gambit Hunter"
-            else:
-                bark = str(res.get("bark_text", "") or "")
-                mood_lbl = soul.mood_label_vi()
-            self.log("SOUL", f"Tương tác [{action}] · {mood_lbl} | {bark}")
+            mood_lbl = (
+                (soul.mood_label_en() if hasattr(soul, "mood_label_en") else "🌸 Sweet Gambit Hunter")
+                if lang_now == "en"
+                else soul.mood_label_vi()
+            )
+            self.log("SOUL", f"Tương tác [{action}] · {mood_lbl}")
             try:
                 _act_l = str(action or "").strip().lower()
                 if _act_l in ("pat", "tease"):
                     ADAPTIVE_MEM.apply_relationship_interaction("local_player", _act_l)
             except Exception:
                 pass
-            payload = {"refresh_memory": True, "shiro_mood": mood_lbl}
-            if bark:
-                payload["bark_text"] = bark
-                meta_lbl = f"Action ({action})" if lang_now == "en" else f"Tương tác ({action})"
-                payload["shiro_msg"] = {"role": "assistant", "text": bark, "meta": meta_lbl}
-            else:
-                payload["status_text"] = (
+            payload = {
+                "refresh_memory": True,
+                "shiro_mood": mood_lbl,
+                "status_text": (
                     f"{mood_lbl} · Tilt {res['mood']['tilt']:.1f} | Conf {res['mood']['confidence']:.1f}"
                     if lang_now == "en"
                     else f"{mood_lbl} · Cay cú {res['mood']['tilt']:.1f} | Tự tin {res['mood']['confidence']:.1f}"
-                )
+                ),
+            }
             if getattr(self.analyzer.human_logic, "neural", None) is not None:
                 try:
                     ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
                 except Exception:
                     pass
             self.signals.update_ui.emit(payload)
+            _loc_ok_r = (getattr(self, "_local_ai_info", {}) or {}).get("state") == "online"
+            if _shiro_nim is not None and _loc_ok_r and getattr(self, "ai_chat_enabled", True):
+                _ev_r = (
+                    f"Player reacted with button '{action}' mid-game"
+                    if lang_now == "en"
+                    else f"Anh vừa bấm nút tương tác '{action}' trong ván cờ"
+                )
+                def _react_talk(ev_t=_ev_r):
+                    try:
+                        if self._shiro_talk_inflight.acquire(blocking=False):
+                            try:
+                                self._last_shiro_talk_wall_ts = time.monotonic()
+                                self._run_shiro_talk_stream(
+                                    event_desc=ev_t,
+                                    decided_move_desc="",
+                                    user_message="",
+                                    offline_fallback="",
+                                    allow_offline_fallback=False,
+                                    secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                    timeout_override=_shiro_nim.USER_CHAT_TIMEOUT_SEC,
+                                )
+                            finally:
+                                self._shiro_talk_inflight.release()
+                    except Exception as _r_exc:
+                        log_suppressed("shiro.desktop", "reaction_local_talk", _r_exc)
+                threading.Thread(target=_react_talk, daemon=True).start()
         except Exception as e:
             self.log("SOUL", f"Lỗi xử lý tương tác: {e}")
 
@@ -10200,24 +7199,17 @@ class AssistantController:
         msg = str(ctx.get("user_message") or "").strip()
         if not msg:
             return ""
-        fallback = (
-            _shiro_nim.build_offline_shiro_reply(
-                user_message=msg,
-                chat_language=getattr(self, "chat_language", "en"),
-            )
-            if _shiro_nim is not None
-            else "Gotcha! Watch my next move~"
-        )
         try:
             return self._run_shiro_talk_stream(
                 event_desc=f"Lichess chat from @{ctx.get('opponent_username', 'opponent')}",
                 decided_move_desc="",
                 user_message=msg,
-                offline_fallback=fallback,
+                offline_fallback="",
+                allow_offline_fallback=False,
                 secs_left=60.0,
             )
         except Exception:
-            return fallback
+            return ""
 
     def on_toggle_lichess_matchmaking(self):
         self.lichess_auto_matchmaking = not bool(getattr(self, "lichess_auto_matchmaking", False))
@@ -10348,10 +7340,11 @@ class AssistantController:
         if_line: str = "",
         plan_status: str = "NONE",
         player_trigger_tag: str = "",
+        allow_offline_fallback: bool = False,
     ) -> str:
-        """Goi Qwen4-35B-A3B stream tung chu vao o chat rieng Shiro (co Cognitive Streamer grounding + fallback Offline v4.1)."""
+        """Goi Local AI stream tung chu vao o chat rieng Shiro (100% Local AI, khong chen thoai mau du phong)."""
         if _shiro_nim is None or not getattr(self, "ai_chat_enabled", True):
-            return offline_fallback
+            return offline_fallback if allow_offline_fallback else ""
         cfg = load_config()
         api_key = _shiro_nim.resolve_nvidia_api_key(cfg)
         lang_now = _shiro_nim.normalize_chat_language(getattr(self, "chat_language", cfg.get("chat_language", "en")))
@@ -10399,6 +7392,9 @@ class AssistantController:
         elif abs(float(eval_drop or 0.0)) >= 1.2 or bool(player_trigger_tag) or memory_tier != "NONE" or plan_status in ("DISRUPTED", "OPPORTUNITY_OVERRIDE"):
             _comm_tier = "SPICY_REACT"
         _angle_now = _shiro_nim.pick_next_dialogue_angle(lang=lang_now) if hasattr(_shiro_nim, "pick_next_dialogue_angle") else ""
+        _recent_lines = list(getattr(self, "_shiro_recent_lines", ()))
+        _rot_seed = int(getattr(self, "_shiro_rot_seed", 0) or 0) + 1
+        self._shiro_rot_seed = _rot_seed
         payload = _shiro_nim.build_shiro_payload(
             tilt=soul.tilt,
             confidence=soul.confidence,
@@ -10424,6 +7420,8 @@ class AssistantController:
             player_trigger_tag=player_trigger_tag,
             bond_memory_line=bond_memory_line,
             recent_history=list(getattr(self, "_shiro_chat_history", ())),
+            recent_lines=_recent_lines,
+            rotation_seed=_rot_seed,
             chat_language=lang_now,
             stream=True,
             temperature=max(dyn_temp, 0.86),
@@ -10437,61 +7435,108 @@ class AssistantController:
             "shiro_mood": mood_lbl,
             "shiro_status": ("⏳ Đang nghĩ...", "busy"),
         })
-        eff_timeout = float(timeout_override) if timeout_override > 0 else float(_shiro_nim.HARD_TIMEOUT_SEC)
-        res = _shiro_nim.stream_shiro_thought(
+        _loc_hard = float(getattr(_shiro_nim, "LOCAL_LLM_WARM_TIMEOUT_SEC", 10.0))
+        _loc_cold = float(getattr(_shiro_nim, "LOCAL_LLM_COLD_TIMEOUT_SEC", 24.0))
+        _is_warm = bool(getattr(self, "_local_ai_warmed_model", ""))
+        _loc_provider = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg.get("llm_provider") or "local").strip().lower()
+        if _loc_provider == "offline" and not allow_offline_fallback:
+            self.signals.update_ui.emit({
+                "shiro_status": ("⏸ Local AI đang tắt", "warn"),
+                "shiro_source_badge": ("offline", ""),
+            })
+            return ""
+        eff_timeout = float(timeout_override) if timeout_override > 0 else (_loc_hard if _is_warm else _loc_cold)
+        if _loc_provider != "offline":
+            eff_timeout = max(eff_timeout, _loc_hard if _is_warm else _loc_cold)
+        _loc_url = str(os.environ.get("SHIRO_LOCAL_LLM_URL") or cfg.get("local_llm_url") or _shiro_nim.LOCAL_LLM_DEFAULT_URL).strip()
+        _loc_model = str(os.environ.get("SHIRO_LOCAL_LLM_MODEL") or cfg.get("local_llm_model") or _shiro_nim.DEFAULT_LOCAL_MODEL).strip()
+        res = _shiro_nim.stream_hybrid_shiro_thought(
             api_key=api_key,
             payload=payload,
+            config=cfg,
+            provider=_loc_provider,
+            local_url=_loc_url,
+            local_model=_loc_model,
             timeout_sec=eff_timeout,
             abort_check=abort_check,
-            offline_fallback_text=offline_fallback,
-            retries=retries,
-            config=cfg,
+            offline_fallback_text=(offline_fallback if allow_offline_fallback else ""),
             facet=facet,
-            log_fn=lambda msg: self.log("SHIRO-NIM", msg),
+            log_fn=lambda msg: self.log("SHIRO-LOCAL", msg),
             on_delta=lambda _d, full_txt, mid=msg_id: self.signals.update_ui.emit({
                 "bark_text": full_txt,
                 "shiro_msg": {"role": "assistant", "text": full_txt, "meta": "đang gõ...", "id": mid},
             }),
         )
-        active_model = str(res.get("active_model") or res.get("model") or _shiro_nim.SHIRO_MODEL)
-        reply_txt = str(res.get("text") or offline_fallback).strip()
+        active_model = str(res.get("active_model") or res.get("model") or _loc_model)
+        reply_txt = str(res.get("text") or (offline_fallback if allow_offline_fallback else "")).strip()
         used_llm = bool(res.get("used_llm"))
         elapsed = float(res.get("elapsed_sec", 0.0) or 0.0)
-        # Anti-repeat guard: swap near-duplicate local LLM phrasing with a fresh v4.7 bank line
-        if used_llm and hasattr(_shiro_nim, "is_near_duplicate_reply") and _shiro_nim.is_near_duplicate_reply(reply_txt, getattr(self, "_shiro_chat_history", ())):
-            _alt_fb = str(offline_fallback or "").strip()
-            if _alt_fb and (not _shiro_nim.is_near_duplicate_reply(_alt_fb, getattr(self, "_shiro_chat_history", ()))):
-                self.log("AI-CHAT", f"Anti-repeat swap (local repeated): '{reply_txt[:42]}' -> fresh line")
-                reply_txt = _alt_fb
-            else:
-                try:
-                    _cd_mod = getattr(_shiro_nim, "_shiro_cd", None)
-                    if _cd_mod is not None and hasattr(_cd_mod, "pick_bank_line"):
-                        _fresh = _cd_mod.pick_bank_line(lang=lang_now, tier=_comm_tier, facet=facet)
-                        if _fresh:
-                            self.log("AI-CHAT", f"Anti-repeat swap (bank): '{reply_txt[:42]}' -> fresh line")
-                            reply_txt = str(_fresh)
-                except Exception:
-                    pass
-        # Safety net: neu mode EN ma model van lo tra tieng Viet -> fallback sang cau tieng Anh chuan
-        if lang_now == "en" and used_llm and _shiro_nim.contains_vietnamese_text(reply_txt):
-            self.log("AI-CHAT", f"Filtered Vietnamese drift in EN mode -> using EN fallback")
-            if offline_fallback and not _shiro_nim.contains_vietnamese_text(offline_fallback):
-                reply_txt = offline_fallback
-            else:
-                reply_txt = _shiro_nim.build_offline_shiro_reply(
-                    user_message=user_message,
-                    tilt=soul.tilt,
-                    confidence=soul.confidence,
-                    fatigue=soul.fatigue,
-                    is_move_context=bool(decided_move_desc),
-                    event_flag=event_flag,
-                    memory_tier=memory_tier,
-                    memory_motif_label=memory_motif_label,
-                    milestone_tag=milestone_tag,
-                    neural_tag=neural_tag,
-                    chat_language="en",
+        # Prioritize genuine Local AI output over canned bank lines!
+        # If local model repeats recent phrasing, do 1 fast local retry (KV-cache warm ~0.2s) instead of swapping to offline bank.
+        if (
+            used_llm
+            and hasattr(_shiro_nim, "is_near_duplicate_reply")
+            and _shiro_nim.is_near_duplicate_reply(
+                reply_txt,
+                getattr(self, "_shiro_chat_history", ()),
+                recent_lines=_recent_lines,
+            )
+            and (not (abort_check and abort_check()))
+        ):
+            try:
+                _retry_payload = dict(payload)
+                _retry_payload["temperature"] = min(1.05, float(payload.get("temperature", 0.86)) + 0.14)
+                _r_msgs = [dict(x) for x in (payload.get("messages") or [])]
+                if _r_msgs:
+                    _r_msgs[-1]["content"] = (
+                        str(_r_msgs[-1].get("content", ""))
+                        + f' [AVOID_REPEAT:"{reply_txt[:48]}"] Say something completely fresh about this exact move.'
+                    )
+                    _retry_payload["messages"] = _r_msgs
+                _res_r2 = _shiro_nim.stream_hybrid_shiro_thought(
+                    api_key=api_key,
+                    payload=_retry_payload,
+                    config=cfg,
+                    provider=_loc_provider,
+                    local_url=_loc_url,
+                    local_model=_loc_model,
+                    timeout_sec=eff_timeout,
+                    abort_check=abort_check,
+                    offline_fallback_text=reply_txt,
+                    facet=facet,
+                    log_fn=lambda msg: self.log("SHIRO-LOCAL", msg),
                 )
+                if _res_r2.get("used_llm") and str(_res_r2.get("text") or "").strip():
+                    _r2_txt = str(_res_r2["text"]).strip()
+                    if not (lang_now == "en" and _shiro_nim.contains_vietnamese_text(_r2_txt)):
+                        self.log("AI-CHAT", f"Local AI fresh retry: '{reply_txt[:36]}' -> '{_r2_txt[:36]}'")
+                        reply_txt = _r2_txt
+                        elapsed += float(_res_r2.get("elapsed_sec", 0.0) or 0.0)
+            except Exception:
+                pass
+        # Safety net: neu mode EN ma model van lo tra tieng Viet -> chi dung fallback khi cho phep, con mac dinh im lang (100% Local AI)
+        if lang_now == "en" and used_llm and _shiro_nim.contains_vietnamese_text(reply_txt):
+            if allow_offline_fallback:
+                self.log("AI-CHAT", "Filtered Vietnamese drift in EN mode -> using EN fallback")
+                if offline_fallback and not _shiro_nim.contains_vietnamese_text(offline_fallback):
+                    reply_txt = offline_fallback
+                else:
+                    reply_txt = _shiro_nim.build_offline_shiro_reply(
+                        user_message=user_message,
+                        tilt=soul.tilt,
+                        confidence=soul.confidence,
+                        fatigue=soul.fatigue,
+                        is_move_context=bool(decided_move_desc),
+                        event_flag=event_flag,
+                        memory_tier=memory_tier,
+                        memory_motif_label=memory_motif_label,
+                        milestone_tag=milestone_tag,
+                        neural_tag=neural_tag,
+                        chat_language="en",
+                    )
+            else:
+                self.log("AI-CHAT", "Filtered Vietnamese drift in EN mode -> skipped (100% Local AI)")
+                reply_txt = ""
             used_llm = False
             res["fallback_reason"] = "en_lang_guard"
         if used_llm:
@@ -10499,10 +7544,18 @@ class AssistantController:
                 self.shiro_quota.record_success()
             trunc_tag = " (cắt ngắn)" if res.get("fallback_reason") == "truncated_timeout" else ""
             if reply_txt:
+                _rl = list(getattr(self, "_shiro_recent_lines", ()))
+                _c_rl = reply_txt.strip()[:80]
+                if _c_rl:
+                    _rl = [_c_rl] + [x for x in _rl if x != _c_rl]
+                    self._shiro_recent_lines = _rl[:20]
+                    if hasattr(_shiro_nim, "save_persisted_recent_lines"):
+                        _shiro_nim.save_persisted_recent_lines(self._shiro_recent_lines, BASE_DIR)
                 self.signals.update_ui.emit({
                     "bark_text": reply_txt,
-                    "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"{elapsed:.1f}s{trunc_tag}", "id": msg_id},
-                    "shiro_status": (f"● Local · {elapsed:.1f}s", "ok"),
+                    "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"{active_model} · {elapsed:.1f}s{trunc_tag}", "id": msg_id},
+                    "shiro_status": (f"● {active_model} · {elapsed:.1f}s", "ok"),
+                    "shiro_source_badge": ("local", active_model),
                 })
                 if hasattr(self, "_shiro_chat_history"):
                     if user_message.strip():
@@ -10514,12 +7567,20 @@ class AssistantController:
             tripped_cd = False
             if self.shiro_quota is not None and rsn.startswith("net_err:"):
                 tripped_cd = self.shiro_quota.record_failure()
-            st_lbl = f"⏸ Cooldown {int(_shiro_nim.FAILURE_COOLDOWN_SEC)}s" if tripped_cd else f"💤 Fallback ({rsn[:14]})"
-            if reply_txt:
+            st_lbl = f"⏸ Cooldown {int(_shiro_nim.FAILURE_COOLDOWN_SEC)}s" if tripped_cd else f"⏸ Im lặng ({rsn[:14]})"
+            if allow_offline_fallback and reply_txt:
+                _rl = list(getattr(self, "_shiro_recent_lines", ()))
+                _c_rl = reply_txt.strip()[:80]
+                if _c_rl:
+                    _rl = [_c_rl] + [x for x in _rl if x != _c_rl]
+                    self._shiro_recent_lines = _rl[:20]
+                    if hasattr(_shiro_nim, "save_persisted_recent_lines"):
+                        _shiro_nim.save_persisted_recent_lines(self._shiro_recent_lines, BASE_DIR)
                 self.signals.update_ui.emit({
                     "bark_text": reply_txt,
                     "shiro_msg": {"role": "assistant", "text": reply_txt, "meta": f"Offline · {rsn}", "id": msg_id},
                     "shiro_status": (st_lbl, "warn"),
+                    "shiro_source_badge": ("offline", ""),
                 })
                 if hasattr(self, "_shiro_chat_history"):
                     if user_message.strip():
@@ -10527,9 +7588,66 @@ class AssistantController:
                     self._shiro_chat_history.append({"role": "assistant", "content": reply_txt[:180]})
                 self.log("AI-CHAT", f"Fallback Offline ({rsn}, active_model={active_model}): {reply_txt}")
             else:
-                self.signals.update_ui.emit({"shiro_status": (st_lbl, "warn")})
+                reply_txt = ""
+                self.signals.update_ui.emit({
+                    "shiro_status": (st_lbl, "warn"),
+                    "shiro_source_badge": ("offline", ""),
+                })
+                self.log("AI-CHAT", f"Skipped non-local reply ({rsn}, active_model={active_model}) — 100% Local AI mode.")
                 if tripped_cd:
                     self.log("AI-CHAT", f"Kết nối chậm ({rsn}) -> tạm nghỉ bình luận tự động {int(_shiro_nim.FAILURE_COOLDOWN_SEC)}s (chat tay vẫn gọi ngay).")
+        # [SHOW & TELL] Sync cursor with Shiro's commentary when she names a concrete square/SAN move
+        if (
+            reply_txt
+            and getattr(self, "auto_play", False)
+            and (not getattr(self, "is_auto_hidden", False))
+            and (not getattr(self, "auto_moving", False))
+            and (not getattr(self, "game_finished_reported", False))
+            and (not bool(getattr(self, "lichess_gate_enabled", False)))
+            and getattr(self, "is_on_chess_site", False)
+            and float(getattr(self, "virtual_secs_left", secs_left or 180.0) or 180.0) >= 45.0
+            and _phantom_bridge is not None
+            and hasattr(_phantom_bridge, "extract_mentioned_squares_from_text")
+            and hasattr(_phantom_bridge, "point_at_commentary_square")
+        ):
+            _mentioned = _phantom_bridge.extract_mentioned_squares_from_text(reply_txt, max_squares=1)
+            if _mentioned:
+                _sq_show = _mentioned[0]
+
+                def _show_and_tell(sq_name=_sq_show):
+                    try:
+                        if (
+                            (not self.running)
+                            or (not self.auto_play)
+                            or getattr(self, "auto_moving", False)
+                            or is_left_mouse_down()
+                            or (not self.browser_detector.is_chess_context_active())
+                        ):
+                            return
+                        _roi_st = self.frame.get_board_screen_roi()
+                        if not _roi_st or _roi_st.get("width", 0) < 120:
+                            return
+                        _phantom_bridge.point_at_commentary_square(
+                            HumanAutoPlayer,
+                            sq_name,
+                            _roi_st,
+                            self.flipped,
+                            circle_with_right_click=False,
+                            secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                            lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
+                            abort_check=lambda: (
+                                not self.running
+                                or not self.auto_play
+                                or getattr(self, "auto_moving", False)
+                                or self.game_finished_reported
+                                or is_left_mouse_down()
+                            ),
+                            on_safety_trip=self._trip_safety_lock,
+                        )
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_show_and_tell, daemon=True).start()
         return reply_txt
 
     def on_user_chat_send(self, message: str):
@@ -10537,55 +7655,61 @@ class AssistantController:
         msg = str(message or "").strip()[:240]
         if not msg:
             return
+        # Interrupt glass shatter if user talks over Shiro mid-typewriter!
+        if hasattr(self, "log_drawer") and isinstance(getattr(self.log_drawer, "lbl_shiro_hero_line", None), KatanaZeroDialogueWidget):
+            if self.log_drawer.lbl_shiro_hero_line.is_typing():
+                self.log_drawer.lbl_shiro_hero_line.trigger_glass_shatter()
         self.signals.update_ui.emit({"shiro_msg": {"role": "user", "text": msg, "meta": ""}})
         self.log("YOU", msg)
         secs_left = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
-        soul = self.analyzer.human_logic.soul
         lang_now = str(getattr(self, "chat_language", "en") or "en")
-        if _shiro_nim is not None and _shiro_nim.normalize_chat_language(lang_now) == "en":
-            offline_reply = _shiro_nim.build_offline_shiro_reply(
-                user_message=msg,
-                tilt=soul.tilt,
-                confidence=soul.confidence,
-                fatigue=soul.fatigue,
-                chat_language="en",
-            )
-        else:
-            offline_reply, _ = soul.pick_bark("pat_reply" if any(k in msg.lower() for k in ("khen", "giỏi", "gioi", "ngoan", "thương", "thuong")) else "teased_reply", secs_left=secs_left, force=True)
 
-        def _chat_worker(user_msg=msg, fb=offline_reply, sl=secs_left, lang_c=lang_now):
-            cfg = load_config()
-            api_key = _shiro_nim.resolve_nvidia_api_key(cfg) if _shiro_nim is not None else ""
-            ok_llm = False
-            if _shiro_nim is not None:
-                ok_llm, _rsn = _shiro_nim.should_invoke_shiro_llm(
-                    ai_chat_enabled=bool(getattr(self, "ai_chat_enabled", True)),
-                    has_api_key=bool(api_key),
-                    secs_left=sl,
-                    is_user_chat=True,
-                    quota_guard=self.shiro_quota,
-                )
-            if ok_llm:
-                is_en_c = _shiro_nim.normalize_chat_language(lang_c) == "en"
-                ev_txt = (
-                    "Player sent a chat message mid-game"
-                    if is_en_c
-                    else "Anh vừa chủ động trò chuyện với em trong lúc chơi cờ"
-                )
-                self._run_shiro_talk_stream(
-                    event_desc=ev_txt,
-                    decided_move_desc="",
-                    user_message=user_msg,
-                    offline_fallback=fb,
-                    secs_left=sl,
-                    timeout_override=_shiro_nim.USER_CHAT_TIMEOUT_SEC,
-                    retries=1,
-                )
-            else:
-                self.signals.update_ui.emit({
-                    "bark_text": fb,
-                    "shiro_msg": {"role": "assistant", "text": fb, "meta": "Offline"},
-                })
+        def _chat_worker(user_msg=msg, sl=secs_left, lang_c=lang_now):
+            try:
+                cfg = load_config()
+                _prov = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg.get("llm_provider") or "local").strip().lower()
+                _loc_ready = (getattr(self, "_local_ai_info", {}) or {}).get("state") == "online"
+                _has_backend = (_prov != "offline") and (_loc_ready or _prov == "local")
+                ok_llm = False
+                ai_sl = sl if self._is_clock_verified() else max(sl, 30.0)
+                if _shiro_nim is not None:
+                    ok_llm, _rsn = _shiro_nim.should_invoke_shiro_llm(
+                        ai_chat_enabled=bool(getattr(self, "ai_chat_enabled", True)),
+                        has_api_key=_has_backend,
+                        secs_left=ai_sl,
+                        is_user_chat=True,
+                        quota_guard=self.shiro_quota,
+                    )
+                if ok_llm and self._shiro_talk_inflight.acquire(blocking=False):
+                    try:
+                        self._last_shiro_talk_wall_ts = time.monotonic()
+                        is_en_c = _shiro_nim.normalize_chat_language(lang_c) == "en"
+                        ev_txt = (
+                            "Player sent a chat message mid-game"
+                            if is_en_c
+                            else "Anh vừa chủ động trò chuyện với em trong lúc chơi cờ"
+                        )
+                        self._run_shiro_talk_stream(
+                            event_desc=ev_txt,
+                            decided_move_desc="",
+                            user_message=user_msg,
+                            offline_fallback="",
+                            allow_offline_fallback=False,
+                            secs_left=sl,
+                            timeout_override=_shiro_nim.USER_CHAT_TIMEOUT_SEC,
+                            retries=1,
+                        )
+                    finally:
+                        self._shiro_talk_inflight.release()
+                else:
+                    _st = "⏸ Local AI đang bận" if ok_llm else "⏸ Local AI chưa sẵn sàng"
+                    self.signals.update_ui.emit({
+                        "shiro_status": (_st, "warn"),
+                        "shiro_source_badge": ("offline", ""),
+                    })
+                    self.log("AI-CHAT", f"User chat skipped canned fallback ({_st}).")
+            except Exception as _cw_err:
+                self.log("AI-CHAT", f"chat_worker recovered: {_cw_err}")
 
         threading.Thread(target=_chat_worker, daemon=True).start()
 
@@ -10649,13 +7773,16 @@ class AssistantController:
     def _sync_clock_immediate(self, sct, roi: dict, is_new_game: bool = False):
         if is_new_game:
             self._ocr_buf.clear()
+            self.last_ocr_clock_t = 0.0
             self.virtual_secs_left = self.match_total_secs
         ocr_s = self.vision.read_clock_seconds(sct, roi)
         if ocr_s is not None and ocr_s >= 5.0:
             self._ocr_buf.append(ocr_s)
             med_s = float(np.median(self._ocr_buf))
             if self.tc_presets[self.tc_idx] is None:
-                if med_s > 320:
+                if med_s > 620:
+                    self.match_total_secs = 900.0
+                elif med_s > 320:
                     self.match_total_secs = 600.0
                 elif med_s > 190:
                     self.match_total_secs = 300.0
@@ -10666,6 +7793,7 @@ class AssistantController:
                 self.signals.update_ui.emit({"tc_label": f"⏱ Auto ({int(self.match_total_secs // 60)}p)"})
             if is_new_game or abs(med_s - self.virtual_secs_left) <= 45.0 or len(self._ocr_buf) >= 2:
                 self.virtual_secs_left = med_s
+                self.last_ocr_clock_t = time.monotonic()
 
     def on_select_tc_idx(self, idx: int):
         if 0 <= idx < len(self.tc_presets):
@@ -10712,12 +7840,10 @@ class AssistantController:
             if mv not in tmp.legal_moves:
                 break
             san_s = tmp.san(mv)
-            rec = self.move_review_history.get(ply_i + 1)
-            sym_s = f"{rec['sym']}" if (rec and rec.get("sym")) else ""
             if tmp.turn == chess.WHITE:
-                san_tokens.append(f"{tmp.fullmove_number}. {san_s}{sym_s}")
+                san_tokens.append(f"{tmp.fullmove_number}. {san_s}")
             else:
-                san_tokens.append(f"{san_s}{sym_s}")
+                san_tokens.append(san_s)
             tmp.push(mv)
         return " ".join(san_tokens)
 
@@ -10725,6 +7851,18 @@ class AssistantController:
         if getattr(self, "game_finished_reported", False):
             return
         self.game_finished_reported = True
+        _sym_ascii = {
+            "!!": "Thiên tài",
+            "!": "Hay",
+            "★": "Tốt nhất",
+            "✓": "Tốt",
+            "📖": "Sách",
+            "👍": "Ổn",
+            "□": "Duy nhất",
+            "?": "Sai lầm",
+            "??": "Blunder",
+            "✖": "Lỡ",
+        }
         tmp = board.root()
         move_lines = []
         counts = {chess.WHITE: {}, chess.BLACK: {}}
@@ -10736,9 +7874,12 @@ class AssistantController:
             c_side = tmp.turn
             rec = self.move_review_history.get(ply_i + 1, {})
             sym = rec.get("sym", "★")
-            tag = rec.get("tag", "Tốt")
+            tag = str(rec.get("tag", "Tốt") or "Tốt")
+            for _emo in ("📖", "★", "✓", "👍", "✖", "□"):
+                tag = tag.replace(_emo, "")
+            tag = tag.strip() or _sym_ascii.get(sym, "Tốt")
             counts[c_side][sym] = counts[c_side].get(sym, 0) + 1
-            entry = f"{san_s:<7} [{tag if tag.startswith(sym) else f'{sym} {tag}'}]"
+            entry = f"{san_s:<7} [{tag}]"
             if c_side == chess.WHITE:
                 pair_str = f"  {tmp.fullmove_number:>2}. {entry:<24}"
             else:
@@ -10751,16 +7892,21 @@ class AssistantController:
         my_c = chess.BLACK if self.flipped else chess.WHITE
         opp_c = not my_c
         def _fmt_cnt(d):
-            return " ".join(f"{k}:{v}" for k, v in d.items() if v > 0) or "Chưa có"
+            return ", ".join(f"{_sym_ascii.get(k, k)}:{v}" for k, v in d.items() if v > 0) or "Chưa có"
+
+        clean_reason = str(reason_str or "")
+        for _emo in ("🏁", "📜", "📖", "★", "✓", "👍", "✖", "□", "•", "⚠", "⚔", "👑", "🔥", "🎉", "😢"):
+            clean_reason = clean_reason.replace(_emo, "")
+        clean_reason = " ".join(clean_reason.split())
 
         pgn_text = self._format_live_pgn(board)
         report = [
             "=" * 54,
-            f"🏁 TỔNG KẾT VÁN ĐẤU: {reason_str}",
-            f"   • Bạn ({'Đen' if self.flipped else 'Trắng'}): {_fmt_cnt(counts[my_c])}",
-            f"   • Đối thủ    : {_fmt_cnt(counts[opp_c])}",
+            f"TỔNG KẾT VÁN ĐẤU: {clean_reason}",
+            f"   - Bạn ({'Đen' if self.flipped else 'Trắng'}): {_fmt_cnt(counts[my_c])}",
+            f"   - Đối thủ    : {_fmt_cnt(counts[opp_c])}",
             "-" * 54,
-            "📜 LỊCH SỬ NƯỚC ĐI CHI TIẾT:",
+            "LỊCH SỬ NƯỚC ĐI CHI TIẾT:",
         ] + (move_lines if move_lines else ["  (Chưa ghi nhận danh sách nước đi)"]) + [
             "-" * 54,
             f"PGN: {pgn_text}",
@@ -10815,6 +7961,24 @@ class AssistantController:
             self.analyzer.human_logic.notify_game_finished(outcome_str, my_acc_real, cur_gid)
             if getattr(self.analyzer.human_logic, "neural", None) is not None:
                 ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
+            try:
+                if self.fair_play_monitor is not None and getattr(self, "fair_play_baseline", None) is not None:
+                    _fp_final = dict(self.fair_play_monitor.snapshot())
+                    _fp_mid = str(_fp_final.get("matchId", "match-0"))
+                    _fp_final["matchId"] = f"{getattr(self, '_fp_session_tag', 's')}:{_fp_mid}"
+                    _p_cmp = self.fair_play_baseline.compare_report("player", _fp_final.get("player", {}))
+                    if (not _p_cmp.get("ready")) and hasattr(self.fair_play_baseline, "compare_with_cohort"):
+                        _p_elo_fp = int((load_config() or {}).get("personal_elo", 1800) or 1800)
+                        _p_cmp = self.fair_play_baseline.compare_with_cohort(
+                            _p_elo_fp,
+                            float(getattr(self, "match_total_secs", 180.0) or 180.0),
+                            _fp_final.get("player", {}),
+                        )
+                    self.fair_play_baseline.record_match_report(_fp_final)
+                    if _p_cmp.get("ready") and _p_cmp.get("summary"):
+                        self.log("FAIR-PLAY", str(_p_cmp["summary"]))
+            except Exception as _fpb_exc:
+                log_suppressed("shiro.desktop", "fair_play_baseline.record", _fpb_exc)
             # [BOND & MEMORY v4] Cap nhat quan he dai han & ghi 1 ky niem episodic khong goi LLM
             try:
                 _opp_id = str(getattr(self, "_active_opponent_id", "") or "local_player")
@@ -10845,13 +8009,15 @@ class AssistantController:
             pass
         self.game_opening_log.clear()
         self.signals.update_ui.emit({
-            "best_move": None, "alt_move": None, "ponder_move": None,
+            "best_move": None,
+            "opp_last_move": None,
+            "opp_sym": "",
             "threat_text": "",
             "set_pgn": pgn_text,
             "force_log_lines": report,
             "refresh_memory": True,
             "show_log_drawer": True,
-            "status_text": f"🏁 KẾT THÚC ({reason_str}) • Acc ~{my_acc_real:.1f}% • Đã tự học vào DB!"
+            "status_text": f"KẾT THÚC ({clean_reason}) • Acc ~{my_acc_real:.1f}% • Đã tự học vào DB!"
         })
 
     def _reset_neural_core_live(self):
@@ -10859,6 +8025,24 @@ class AssistantController:
             self.analyzer.human_logic.reset_neural_core()
             if getattr(self.analyzer.human_logic, "neural", None) is not None:
                 ADAPTIVE_MEM.save_neural_state(self.analyzer.human_logic.neural.to_dict())
+            try:
+                if self.fair_play_monitor is not None and getattr(self, "fair_play_baseline", None) is not None:
+                    _fp_final = dict(self.fair_play_monitor.snapshot())
+                    _fp_mid = str(_fp_final.get("matchId", "match-0"))
+                    _fp_final["matchId"] = f"{getattr(self, '_fp_session_tag', 's')}:{_fp_mid}"
+                    _p_cmp = self.fair_play_baseline.compare_report("player", _fp_final.get("player", {}))
+                    if (not _p_cmp.get("ready")) and hasattr(self.fair_play_baseline, "compare_with_cohort"):
+                        _p_elo_fp = int((load_config() or {}).get("personal_elo", 1800) or 1800)
+                        _p_cmp = self.fair_play_baseline.compare_with_cohort(
+                            _p_elo_fp,
+                            float(getattr(self, "match_total_secs", 180.0) or 180.0),
+                            _fp_final.get("player", {}),
+                        )
+                    self.fair_play_baseline.record_match_report(_fp_final)
+                    if _p_cmp.get("ready") and _p_cmp.get("summary"):
+                        self.log("FAIR-PLAY", str(_p_cmp["summary"]))
+            except Exception as _fpb_exc:
+                log_suppressed("shiro.desktop", "fair_play_baseline.record", _fpb_exc)
             self.log("NEURAL", "Đã reset vi mạch 24 nơ-ron về trọng số gốc.")
         except Exception:
             pass
@@ -10886,19 +8070,29 @@ class AssistantController:
 
     def shutdown(self):
         self.running = False
+        ui_t = getattr(self, "ui_timer", None)
+        if ui_t is not None:
+            try:
+                if QThread.currentThread() == ui_t.thread():
+                    ui_t.stop()
+            except Exception as exc:
+                log_suppressed("shiro.desktop", "shutdown.ui_timer", exc)
         if getattr(self, "panic_monitor", None) is not None:
             try:
                 self.panic_monitor.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_suppressed("shiro.desktop", "shutdown.panic_monitor", exc)
         self.analyzer.cancel.set()
         self.analysis_event.set()
-        self.analyzer.close()
+        try:
+            self.analyzer.close()
+        except Exception as exc:
+            log_suppressed("shiro.desktop", "shutdown.analyzer_close", exc)
         if os.name == "nt":
             try:
                 ctypes.windll.winmm.timeEndPeriod(1)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_suppressed("shiro.desktop", "shutdown.timeEndPeriod", exc)
 
     def _grab_clip_fen(self):
         self.clip_fen_board = None
@@ -11211,11 +8405,15 @@ class AssistantController:
             self.bullet_planner.reset()
             self.analyzer.clear_hash_on_new_game()
             self._eval_cache.clear()
+            self._eval_cands_cache.clear()
+            if hasattr(self, "_game_fen_counts"):
+                self._game_fen_counts.clear()
             self.move_review_history.clear()
             self.game_opening_log.clear()
             self._game_phase_stats.clear()
             self._game_mistake_candidates.clear()
             self._ocr_buf.clear()
+            self.last_ocr_clock_t = 0.0
             self.last_clock_tick = time.perf_counter()
             self.my_turn_stuck_t0 = None
             self.auto_deadline = 0.0
@@ -11282,7 +8480,7 @@ class AssistantController:
 
             if not b_an.is_valid():
                 self.signals.update_ui.emit({
-                    "best_move": None, "alt_move": None, "ponder_move": None,
+                    "best_move": None,
                     "status_text": "Thế cờ chưa hợp lệ! Hãy bấm [⚡ Đồng bộ]."
                 })
                 continue
@@ -11323,6 +8521,23 @@ class AssistantController:
                         _pre_opp_done = True
 
             try:
+                _mode_now_u = str(ELO_PRESETS[self.elo_idx]).upper()
+                if my_turn and _mode_now_u != "BOT" and self.fair_play_monitor is not None:
+                    import human_logic as _hl_mod_pre
+                    _u_fn_pre = getattr(_hl_mod_pre, "compute_unified_self_modulation", None)
+                    if callable(_u_fn_pre):
+                        _bot_rep_pre = self.fair_play_monitor.snapshot().get("bot", {})
+                        _cfg_now_u = load_config()
+                        _target_elo_u = float(_cfg_now_u.get("personal_elo", _cfg_now_u.get("human_elo", 2050)))
+                        self.analyzer._unified_modulation = _u_fn_pre(
+                            _bot_rep_pre,
+                            _target_elo_u,
+                            float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                            tension=(0.55 if b_an.is_check() else 0.35),
+                        )
+                else:
+                    self.analyzer._unified_modulation = None
+                self.analyzer._seen_fen_counts = dict(getattr(self, "_game_fen_counts", {}) or {})
                 res = self.analyzer.analyze(
                     b_an, human_mode=(self.human_mode if my_turn else 0),
                     secs_left=getattr(self, "virtual_secs_left", 180.0),
@@ -11338,7 +8553,7 @@ class AssistantController:
                 continue
 
             bar_ev = res.true_best_ev
-            meta = getattr(HumanMoveSelector, "last_move_meta", {})
+            meta = (getattr(res, "move_meta", None) or getattr(HumanMoveSelector, "last_move_meta", {}) or {})
             m_sym = meta.get("sym", "★")
             m_tag = meta.get("tag", "Tốt nhất")
             m_col = meta.get("color", "#22c55e") if my_turn else "#f87171"
@@ -11348,7 +8563,12 @@ class AssistantController:
             top1_uci = res.true_best_uci or (bm.uci() if bm else "")
             if len(self._eval_cache) > 160:
                 self._eval_cache.clear()
+                self._eval_cands_cache.clear()
             self._eval_cache[b_an.board_fen()] = (true_white_ev, sec_white_ev, top1_uci, res.true_best_mate)
+            self._eval_cands_cache[b_an.board_fen()] = [
+                {"uci": c.move.uci(), "eval_white": float(c.eval_white)}
+                for c in (res.candidates or [])[:5]
+            ]
 
             opp_tag = ""
             opp_mv_obj = None
@@ -11383,7 +8603,13 @@ class AssistantController:
                     _p_think_ms = max(120.0, min(180000.0, (_now_fp_p - getattr(self, "_last_turn_change_ts", _now_fp_p)) * 1000.0))
                     self._last_turn_change_ts = _now_fp_p
                     _pv_cands_p = []
-                    if prev_info is not None:
+                    _cached_cands_p = self._eval_cands_cache.get(prev_fen_k)
+                    if _cached_cands_p:
+                        _pv_cands_p = [
+                            {"uci": str(_c.get("uci", "")), "myEval": float(_c.get("eval_white", 0.0)) * _opp_sign_now}
+                            for _c in _cached_cands_p[:5]
+                        ]
+                    elif prev_info is not None:
                         _pv_cands_p = [
                             {"uci": str(prev_info[2] or ""), "myEval": float(prev_info[0]) * _opp_sign_now},
                             {"uci": "", "myEval": float(prev_info[1]) * _opp_sign_now},
@@ -11448,7 +8674,7 @@ class AssistantController:
                     self._report_game_over_history(b_an, res_reason)
                 else:
                     self.signals.update_ui.emit({
-                        "is_my_turn": my_turn, "best_move": None, "alt_move": None, "ponder_move": None,
+                        "is_my_turn": my_turn, "best_move": None,
                         "opp_last_move": opp_mv_obj, "opp_sym": opp_sym, "opp_color": opp_col,
                         "eval_score": bar_ev, "status_text": f"{last_s}Không có nước đi."
                     })
@@ -11503,10 +8729,9 @@ class AssistantController:
             elif _ev_my_av <= -1.3:
                 _av_mood = "confused"
             self.signals.update_ui.emit({
-                "is_my_turn": my_turn, "best_move": bm, "best_label": bbadge,
+                "is_my_turn": my_turn, "best_move": bm,
                 "best_sym": m_sym, "best_color": m_col,
                 "opp_last_move": opp_mv_obj, "opp_sym": opp_sym, "opp_color": opp_col,
-                "alt_move": am, "alt_label": f"{asan} ({ev2:+.1f})" if asan else "", "ponder_move": pm,
                 "eval_score": bar_ev,
                 "clock_text": clk_str,
                 "threat_text": (f"⚠️ Dọa: {th_s}" if th_s else ""),
@@ -11544,29 +8769,31 @@ class AssistantController:
                     if pm_mv is not None:
                         self.last_premove_fen = pm_fkey_safe
                         def _do_premove(mv_p=pm_mv, opp_p=bm, rsn=pm_reason, v=ver, sl=s_left_now):
-                            time.sleep(random.uniform(0.14, 0.28))
-                            if not self.running or not self.auto_play or getattr(self, "is_auto_hidden", False) or self.analysis_version != v or self.game_finished_reported:
-                                return
-                            if not self.browser_detector.is_chess_context_active():
-                                return
-                            if is_left_mouse_down():
-                                return
-                            my_c_chk = chess.BLACK if self.flipped else chess.WHITE
-                            with self.board_lock:
-                                if self.board.turn == my_c_chk:
-                                    return
-                            roi_p = self.frame.get_board_screen_roi()
-                            self.auto_moving = True
                             try:
-                                ok_pm = HumanAutoPlayer.execute_premove(
-                                    mv_p, roi_p, self.flipped,
-                                    lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported or (not self.browser_detector.is_chess_context_active())
-                                )
-                                time.sleep(0.08)
-                            finally:
-                                self.auto_moving = False
-                            if ok_pm:
-                                self.log("PREMOVE", f"Cạn giờ ({sl:.1f}s) -> Đặt sẵn premove an toàn {mv_p.uci()} ({rsn}, dự đoán {opp_p.uci()})")
+                                time.sleep(random.uniform(0.14, 0.28))
+                                if not self.running or not self.auto_play or getattr(self, "is_auto_hidden", False) or self.analysis_version != v or self.game_finished_reported:
+                                    return
+                                if not self.browser_detector.is_chess_context_active():
+                                    return
+                                if is_left_mouse_down():
+                                    return
+                                my_c_chk = chess.BLACK if self.flipped else chess.WHITE
+                                with self.board_lock:
+                                    if self.board.turn == my_c_chk:
+                                        return
+                                roi_p = self.frame.get_board_screen_roi()
+                                if not isinstance(roi_p, dict) or roi_p.get("width", 0) < 120 or roi_p.get("height", 0) < 120:
+                                    return
+                                with self._auto_moving_guard():
+                                    ok_pm = HumanAutoPlayer.execute_premove(
+                                        mv_p, roi_p, self.flipped,
+                                        lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported or (not self.browser_detector.is_chess_context_active())
+                                    )
+                                    time.sleep(0.08)
+                                if ok_pm:
+                                    self.log("PREMOVE", f"Cạn giờ ({sl:.1f}s) -> Đặt sẵn premove an toàn {mv_p.uci()} ({rsn}, dự đoán {opp_p.uci()})")
+                            except Exception as _pm_err:
+                                self.log("PREMOVE", f"do_premove recovered: {_pm_err}")
                         threading.Thread(target=_do_premove, daemon=True).start()
 
             if my_turn and self.auto_play and not b_an.is_game_over() and not self.game_finished_reported:
@@ -11600,11 +8827,13 @@ class AssistantController:
                             _ph_d = "opening" if _ply_d <= 14 else ("middlegame" if _ply_d <= 38 else "endgame")
                             _facet_d = str(getattr(self, "_last_shiro_facet", "TRICKSTER") or "TRICKSTER")
                             _inc_d = 2000.0 if getattr(self, "match_total_secs", 180.0) >= 120.0 else 0.0
-                            _bot_kal = (
-                                self.fair_play_monitor.snapshot().get("bot", {}).get("kaladin", {})
+                            _bot_rep_u = (
+                                self.fair_play_monitor.snapshot().get("bot", {})
                                 if self.fair_play_monitor is not None
                                 else {}
                             )
+                            _bot_kal = _bot_rep_u.get("kaladin", {}) if isinstance(_bot_rep_u.get("kaladin"), dict) else {}
+                            _u_mod_clk = getattr(self.analyzer, "_unified_modulation", None) or {}
                             _clk_res = _clk_fn(
                                 fen=b_an.fen(),
                                 ply=_ply_d,
@@ -11618,15 +8847,15 @@ class AssistantController:
                                 facet=_facet_d,
                                 tilt=float(getattr(getattr(_hl_inst, "soul", None), "tilt", 0.0)),
                                 fatigue=float(getattr(getattr(_hl_inst, "soul", None), "fatigue", 0.0)),
-                                kaladin_flat_timing_score=float(_bot_kal.get("flatTimingScore", 0.0) or 0.0),
-                                kaladin_cadence_cluster_ratio=float(_bot_kal.get("cadenceClusterRatio", 0.0) or 0.0),
+                                kaladin_flat_timing_score=float(_u_mod_clk.get("kaladinFlatInput", _bot_kal.get("flatTimingScore", 0.0)) or 0.0),
+                                kaladin_cadence_cluster_ratio=float(_u_mod_clk.get("kaladinClusterInput", _bot_kal.get("cadenceClusterRatio", 0.0)) or 0.0),
+                                deep_tank_boost_mult=float(_u_mod_clk.get("deepTankBoostMult", 1.0) or 1.0),
                             )
                             _target_s = float(_clk_res.get("think_time_ms", int(w_s * 1000))) / 1000.0
                             _clk_reason = str(_clk_res.get("reason", "log_normal"))
                             if _clk_res.get("kaladin_calibrated"):
                                 _clk_reason = f"{_clk_reason}+kaladin({int(_clk_res.get('kaladin_jitter_ms', 0)):+d}ms)"
-                            if self.fair_play_monitor is not None and len(b_an.move_stack) + 1 != self._last_fp_bot_ply:
-                                self._last_fp_bot_ply = len(b_an.move_stack) + 1
+                            if self.fair_play_monitor is not None:
                                 _s_bot_fp = 1.0 if b_an.turn == chess.WHITE else -1.0
                                 _cands_fp = [
                                     {"uci": c.move.uci(), "myEval": float(c.eval_white) * _s_bot_fp}
@@ -11635,35 +8864,34 @@ class AssistantController:
                                 _cp_loss_b = max(0.0, (float(res.true_best_ev) - float(ev1)) * _s_bot_fp)
                                 _ep_b_fp = HumanMoveSelector.expected_points(res.true_best_ev * _s_bot_fp, None if res.true_best_mate is None else res.true_best_mate * _s_bot_fp)
                                 _ep_c_fp = HumanMoveSelector.expected_points(ev1 * _s_bot_fp, None if mate_in is None else mate_in * _s_bot_fp)
-                                _fp_b_snap = self.fair_play_monitor.record_move(
-                                    _fair_play.build_fair_play_sample_from_analysis(
-                                        ply=len(b_an.move_stack) + 1,
-                                        move_number=b_an.fullmove_number,
-                                        side="bot",
-                                        san=bsan,
-                                        uci=bm.uci(),
-                                        think_time_ms=max(80.0, _target_s * 1000.0),
-                                        clock_secs_left=float(s_left),
-                                        phase=_ph_d.upper(),
-                                        legal_move_count=b_an.legal_moves.count(),
-                                        tension=0.55 if b_an.is_check() else 0.35,
-                                        in_check=b_an.is_check(),
-                                        is_book=(m_sym == "📖"),
-                                        is_recapture=_is_recap_d,
-                                        candidates=_cands_fp,
-                                        cp_loss_pawns=_cp_loss_b,
-                                        ep_loss=max(0.0, float(_ep_b_fp) - float(_ep_c_fp)),
-                                    )
-                                )
-                                self._last_turn_change_ts = time.perf_counter()
-                                self.signals.update_ui.emit({"fair_play_snapshot": _fp_b_snap})
-                    except Exception:
+                                _fp_bot_ctx = {
+                                    "ply": len(b_an.move_stack) + 1,
+                                    "move_number": b_an.fullmove_number,
+                                    "san": bsan,
+                                    "uci": bm.uci(),
+                                    "clock_secs_left": float(s_left),
+                                    "phase": _ph_d.upper(),
+                                    "legal_move_count": b_an.legal_moves.count(),
+                                    "tension": 0.55 if b_an.is_check() else 0.35,
+                                    "in_check": bool(b_an.is_check()),
+                                    "is_book": bool(m_sym == "📖"),
+                                    "is_recapture": bool(_is_recap_d),
+                                    "candidates": _cands_fp,
+                                    "cp_loss_pawns": float(_cp_loss_b),
+                                    "ep_loss": max(0.0, float(_ep_b_fp) - float(_ep_c_fp)),
+                                    "t_turn_start": float(getattr(self, "_last_turn_change_ts", time.perf_counter())),
+                                }
+                    except Exception as _clk_exc:
+                        log_suppressed("shiro.desktop", "human_think_clock_v46", _clk_exc)
                         _target_s = w_s
-                    if is_fast_reflex or s_left < 15.0 or is_bullet_1p_mode:
-                        _floor_rem = random.uniform(0.08, 0.22) if (s_left < 15.0 or is_bullet_1p_mode) else random.uniform(0.45, 0.85)
+                    if s_left < 15.0:
+                        rem = 0.0
+                    elif is_fast_reflex or is_bullet_1p_mode:
+                        _floor_rem = random.uniform(0.08, 0.22) if is_bullet_1p_mode else random.uniform(0.45, 0.85)
+                        rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
                     else:
                         _floor_rem = random.uniform(0.95, 1.45)
-                    rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
+                        rem = max(_floor_rem, _target_s - el_s * random.uniform(0.75, 0.90) - est_motor_s * 0.45)
                     if not is_bullet_1p_mode:
                         self.log("CLOCK", f"HumanThinkClock v4.6: target={_target_s:.2f}s, engine={el_s:.2f}s, wait={rem:.2f}s ({_clk_reason})")
 
@@ -11704,28 +8932,45 @@ class AssistantController:
                     cursor_style_now = str(getattr(self.analyzer, "last_cursor_style", "normal") or "normal")
                     tempted_bad_now = str(getattr(self.analyzer, "last_tempted_bad_move", "") or "")
                     bark_now = str(getattr(self.analyzer, "last_bark_text", "") or "")
-                    _lang_bark = (
-                        _shiro_nim.normalize_chat_language(getattr(self, "chat_language", "en"))
-                        if _shiro_nim is not None
-                        else ("vi" if str(getattr(self, "chat_language", "en")).strip().lower() == "vi" else "en")
-                    )
-                    if _lang_bark == "en":
-                        if bark_now and _shiro_nim is not None and not _shiro_nim.contains_vietnamese_text(bark_now):
-                            self.signals.update_ui.emit({"bark_text": bark_now})
-                    elif bark_now:
-                        self.signals.update_ui.emit({"bark_text": bark_now})
+                    # 100% Local AI dialogue mode: do not emit canned engine bark_now directly to chat/bubble.
+
+                    _fp_bot_snap_arg = locals().get("_fp_bot_ctx", None)
 
                     def _auto(
                         fk=fkey, m=bm, v=ver, rw=rem, urg=urgency,
                         fast_rfx=is_fast_reflex, dbl_tk=is_dbl_now, alt_hm=alt_hover_now,
-                        c_style=cursor_style_now, t_bad=tempted_bad_now,
+                        c_style=cursor_style_now, t_bad=tempted_bad_now, m_sym_snap=m_sym,
+                        fp_ctx=_fp_bot_snap_arg,
+                    ):
+                        try:
+                            return _auto_body(
+                                fk=fk, m=m, v=v, rw=rw, urg=urg,
+                                fast_rfx=fast_rfx, dbl_tk=dbl_tk, alt_hm=alt_hm,
+                                c_style=c_style, t_bad=t_bad, m_sym_snap=m_sym_snap,
+                                fp_ctx=fp_ctx,
+                            )
+                        except Exception as _auto_err:
+                            self.log("AUTO-ERR", f"Auto worker recovered cleanly: {_auto_err}")
+
+                    def _auto_body(
+                        fk=fkey, m=bm, v=ver, rw=rem, urg=urgency,
+                        fast_rfx=is_fast_reflex, dbl_tk=is_dbl_now, alt_hm=alt_hover_now,
+                        c_style=cursor_style_now, t_bad=tempted_bad_now, m_sym_snap=m_sym,
+                        fp_ctx=None,
                     ):
                         # [ARM v4.1] Recapture Snap nhanh; Tilted Flick chi tang toc vua phai khi con nhieu gio
-                        if c_style == "recapture_snap":
+                        secs_left_now = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
+                        if secs_left_now < 15.0:
+                            rw = 0.0
+                            urg = max(urg, 2.55)
+                        elif secs_left_now < 28.0:
+                            rw = min(rw, 0.35)
+                            urg = max(urg, 1.90)
+                        elif c_style == "recapture_snap":
                             rw = min(rw, 0.78)
                             urg = max(urg, 1.48)
                         elif c_style == "tilted_flick":
-                            rw = min(rw, 1.85) if float(getattr(self, "virtual_secs_left", 180.0) or 180.0) >= 35.0 else min(rw, 0.65)
+                            rw = min(rw, 1.85) if secs_left_now >= 35.0 else min(rw, 0.65)
                             urg = max(urg, 1.38)
                         t_start = time.perf_counter()
                         t_mono_start = time.monotonic()
@@ -11733,7 +8978,6 @@ class AssistantController:
                         user_msg_now = str(getattr(self, "_pending_user_chat", "") or "")
                         if user_msg_now:
                             self._pending_user_chat = ""
-                        secs_left_now = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
                         if _shiro_nim is not None and getattr(self, "ai_chat_enabled", True):
                             cfg_now = load_config()
                             api_k_now = _shiro_nim.resolve_nvidia_api_key(cfg_now)
@@ -11832,26 +9076,35 @@ class AssistantController:
                                 or bool(milestone_tag_now)
                                 or plan_status_now in ("DISRUPTED", "OPPORTUNITY_OVERRIDE")
                                 or dbl_tk
-                                or bark_now
                                 or c_style in ("memory_double_take", "muscle_memory_snap", "post_blunder_shock")
                             )
                             quiet_count_now = int(getattr(self, "_quiet_moves_since_shiro_talk", 0) or 0)
-                            should_talk, _talk_rsn = _shiro_nim.should_invoke_shiro_llm(
-                                ai_chat_enabled=True,
-                                has_api_key=bool(api_k_now),
-                                secs_left=secs_left_now,
-                                planned_delay_s=rw,
-                                is_recapture_or_premove=(c_style == "recapture_snap" or fast_rfx),
-                                is_user_chat=bool(user_msg_now),
-                                is_peak_event=is_peak_now,
-                                is_big_capture=is_big_cap_now,
-                                gives_check=is_chk_now,
-                                eval_swing=eval_swing_now,
-                                facet_switched=facet_switched_now,
-                                yandere_spike=yandere_spike_now,
-                                quiet_moves_since_last_talk=quiet_count_now,
-                                quota_guard=self.shiro_quota,
-                            )
+                            _prov_now = str(os.environ.get("SHIRO_LLM_PROVIDER") or cfg_now.get("llm_provider") or "local").strip().lower()
+                            _has_local_backend = (_prov_now != "offline") and ((getattr(self, "_local_ai_info", {}) or {}).get("state") == "online")
+                            _wall_gap_ok = (time.monotonic() - float(getattr(self, "_last_shiro_talk_wall_ts", 0.0) or 0.0)) >= 10.0
+                            _not_busy = not self._shiro_talk_inflight.locked()
+                            # Never let an unverified default 180s countdown silence async Local AI in a 15m game
+                            ai_secs_left_now = secs_left_now if self._is_clock_verified() else max(secs_left_now, 30.0)
+                            if (not _has_local_backend) or ai_secs_left_now < 18.0 or (not _not_busy) or ((not is_peak_now) and (not _wall_gap_ok) and (not user_msg_now)):
+                                should_talk, _talk_rsn = (False, "local_sparse_gate")
+                            else:
+                                should_talk, _talk_rsn = _shiro_nim.should_invoke_shiro_llm(
+                                    ai_chat_enabled=True,
+                                    has_api_key=_has_local_backend,
+                                    secs_left=ai_secs_left_now,
+                                    planned_delay_s=rw,
+                                    is_recapture_or_premove=(c_style == "recapture_snap" or fast_rfx),
+                                    is_user_chat=bool(user_msg_now),
+                                    is_peak_event=is_peak_now,
+                                    is_big_capture=is_big_cap_now,
+                                    gives_check=is_chk_now,
+                                    eval_swing=(eval_swing_now if abs(eval_swing_now) >= 1.5 else 0.0),
+                                    facet_switched=facet_switched_now,
+                                    yandere_spike=yandere_spike_now,
+                                    quiet_moves_since_last_talk=quiet_count_now,
+                                    quiet_move_interval=6,
+                                    quota_guard=self.shiro_quota,
+                                )
                             self._last_shiro_eval = eval_now_cog
                             self._last_shiro_facet = facet_name_now
                             if not should_talk:
@@ -11957,7 +9210,8 @@ class AssistantController:
                                     if_line=if_line_now,
                                     plan_status=plan_status_now,
                                     user_message=user_msg_now,
-                                    offline_fallback=fb_now,
+                                    offline_fallback="",
+                                    allow_offline_fallback=False,
                                     secs_left=secs_left_now,
                                     timeout_override=float(sync_plan["async_timeout_sec"]),
                                     abort_check=lambda sp=start_ply_now: (
@@ -11968,47 +9222,168 @@ class AssistantController:
                                 )
 
                                 def _bg_talk(kw=_bg_kwargs, ev=done_ev):
+                                    acquired = False
                                     try:
+                                        acquired = self._shiro_talk_inflight.acquire(blocking=False)
+                                        if not acquired:
+                                            return
+                                        self._last_shiro_talk_wall_ts = time.monotonic()
                                         self._run_shiro_talk_stream(**kw)
+                                    except Exception as _bt_err:
+                                        self.log("AI-CHAT", f"bg_talk recovered: {_bt_err}")
                                     finally:
+                                        if acquired:
+                                            self._shiro_talk_inflight.release()
                                         ev.set()
 
                                 threading.Thread(target=_bg_talk, daemon=True).start()
-                                if float(sync_plan["wait_budget_sec"]) > 0.0:
-                                    done_ev.wait(timeout=float(sync_plan["wait_budget_sec"]))
-                                stream_elapsed_s = max(0.0, time.monotonic() - t_mono_start)
-                                rem_after_stream = _shiro_nim.compute_post_stream_wait_sec(
-                                    rw, stream_elapsed_s, min_natural_s=_shiro_nim.MIN_NATURAL_TIME_SEC
-                                )
-                                t_start = time.perf_counter()
-                                # Respect HumanThinkClock v4.6 target instead of crushing every move to <= 2.2s
                                 if secs_left_now < 15.0:
-                                    rw = min(rem_after_stream, 0.75)
-                                elif secs_left_now < 45.0:
-                                    rw = min(rem_after_stream, 2.2)
-                                elif secs_left_now < 90.0:
-                                    rw = min(rem_after_stream, 5.5)
+                                    # Low clock (< 15s): play IMMEDIATELY, never block on talk stream or MIN_NATURAL_TIME_SEC!
+                                    rw = 0.0
+                                    t_start = time.perf_counter()
                                 else:
-                                    rw = min(rem_after_stream, 14.0)
-                        te = t_start + rw
-                        did_hover = False
-                        did_alt_fidget = False
+                                    if secs_left_now >= 28.0 and float(sync_plan["wait_budget_sec"]) > 0.0:
+                                        done_ev.wait(timeout=float(sync_plan["wait_budget_sec"]))
+                                    stream_elapsed_s = max(0.0, time.monotonic() - t_mono_start)
+                                    rem_after_stream = _shiro_nim.compute_post_stream_wait_sec(
+                                        rw, stream_elapsed_s, min_natural_s=(0.0 if secs_left_now < 28.0 else _shiro_nim.MIN_NATURAL_TIME_SEC)
+                                    )
+                                    t_start = time.perf_counter()
+                                    if secs_left_now < 28.0:
+                                        rw = min(rem_after_stream, 0.35)
+                                    elif secs_left_now < 45.0:
+                                        rw = min(rem_after_stream, 2.2)
+                                    elif secs_left_now < 90.0:
+                                        rw = min(rem_after_stream, 5.5)
+                                    else:
+                                        rw = min(rem_after_stream, 14.0)
+                        te = t_start + (0.0 if secs_left_now < 15.0 else rw)
                         did_dbl_hover = False
                         did_mem_dt = False
                         did_sketch_arrow = False
-                        sketch_at = t_start + rw * random.uniform(0.28, 0.50)
-                        alt_at = t_start + rw * random.uniform(0.22, 0.44)
-                        dbl_at = t_start + rw * random.uniform(0.42, 0.62)
-                        hover_at = t_start + rw * random.uniform(0.55, 0.80)
+                        did_emote = False
+                        did_draw_chesscom_arrows = False
+                        emote_id_em = "calm_rest"
+                        has_mate_em = False
+                        move_sym_em = str(m_sym_snap or "").strip()
+                        opp_sym_em = str(getattr(self.analyzer, "_last_opp_sym", "") or "")
+                        opp_drop_em = float(getattr(self.analyzer, "_last_opp_eval_drop", 0.0) or 0.0)
+                        secs_left_em = float(getattr(self, "virtual_secs_left", 180.0) or 180.0)
+                        with self.board_lock:
+                            _b_em = self.board.copy(stack=False)
+                        in_check_em = bool(_b_em.is_check())
+                        try:
+                            _ev_em = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
+                            if abs(_ev_em) >= 90.0:
+                                has_mate_em = True
+                            elif m in _b_em.legal_moves:
+                                _b_em.push(m)
+                                has_mate_em = _b_em.is_checkmate()
+                                _b_em.pop()
+                        except Exception:
+                            pass
+                        king_sq_em = _b_em.king(_b_em.turn)
+                        attacker_sq_em = None
+                        if king_sq_em is not None and in_check_em:
+                            try:
+                                _atks_em = list(_b_em.attackers(not _b_em.turn, king_sq_em))
+                                attacker_sq_em = _atks_em[0] if _atks_em else None
+                            except Exception:
+                                attacker_sq_em = None
+                        blunder_sq_em = _b_em.peek().to_square if _b_em.move_stack else m.to_square
+                        if _phantom_bridge is not None and hasattr(_phantom_bridge, "select_streamer_mouse_emote"):
+                            emote_id_em = _phantom_bridge.select_streamer_mouse_emote(
+                                secs_left=secs_left_em,
+                                move_sym=move_sym_em,
+                                opp_sym=opp_sym_em,
+                                opp_eval_drop=opp_drop_em,
+                                has_mate=has_mate_em,
+                                in_check=in_check_em,
+                                king_danger=in_check_em,
+                                is_deep_tank=(rw >= 3.2),
+                                has_alt_candidate=(alt_hm is not None and hasattr(alt_hm, "from_square")),
+                                eval_gap_cp=None,
+                                force_hesitation=bool((getattr(self.analyzer, "_unified_modulation", None) or {}).get("forceHesitationEmote", False)),
+                            )
+                        emote_at = t_start if emote_id_em == "time_scramble_jitter" else (t_start + min(0.35, rw * 0.20))
+                        if secs_left_em < 12.0:
+                            urg = max(urg, 2.05)
+                        elif secs_left_em < 28.0:
+                            urg = max(urg, 1.75)
+                        sketch_at = t_start + min(0.65, rw * 0.25)
+                        dbl_at = t_start + rw * random.uniform(0.32, 0.55)
                         while time.perf_counter() < te:
                             if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
                                 return
                             now_t = time.perf_counter()
-                            # [ARROWS] Sketch 1-2 Chess.com/Lichess intent arrows via safe right-drag when clock >= 45s
+                            # [EXPRESSIVE STREAMER MOUSE EMOTE & ACTING ENGINE] Purposeful bursts + calm natural rest
+                            if (
+                                (not did_emote)
+                                and emote_id_em != "calm_rest"
+                                and now_t >= emote_at
+                                and _phantom_bridge is not None
+                                and hasattr(_phantom_bridge, "execute_streamer_mouse_emote")
+                            ):
+                                if bool(getattr(self, "lichess_gate_enabled", False)):
+                                    did_emote = True
+                                    self.log("EMOTE", f"Skipped {emote_id_em}: lichess_gate_enabled")
+                                elif is_left_mouse_down():
+                                    pass  # wait until user releases mouse
+                                elif not self.browser_detector.is_chess_context_active():
+                                    did_emote = True
+                                    self.log("EMOTE", f"Skipped {emote_id_em}: browser_not_focused")
+                                else:
+                                    did_emote = True
+                                    if emote_id_em == "blunder_double_take":
+                                        did_dbl_hover = True
+                                    _arr_pairs_em: list[tuple[str, str]] = []
+                                    _circ_sqs_em: list[str] = []
+                                    if move_sym_em in ("!!", "!") and emote_id_em == "brilliant_showman" and bool(load_config().get("sketch_arrows_enabled", True)):
+                                        did_sketch_arrow = True
+                                        if _shiro_fp is not None and hasattr(_shiro_fp, "build_chained_pv_arrows"):
+                                            _ch_em = _shiro_fp.build_chained_pv_arrows(
+                                                _b_em,
+                                                [m.uci()] + ([alt_hm.uci()] if (alt_hm is not None and hasattr(alt_hm, "uci")) else []),
+                                                max_plies=5,
+                                                facet=str(getattr(self, "_current_shiro_facet", "TRICKSTER") or "TRICKSTER"),
+                                            )
+                                            _arr_pairs_em = [(x["from"], x["to"]) for x in _ch_em.get("arrows", [])[:5]]
+                                            _circ_sqs_em = [c["sq"] for c in _ch_em.get("circles", [])[:1]]
+                                        if not _arr_pairs_em:
+                                            _arr_pairs_em = [(m.uci()[:2], m.uci()[2:4])]
+                                    _roi_em_chk = self.frame.get_board_screen_roi()
+                                    if not isinstance(_roi_em_chk, dict) or _roi_em_chk.get("width", 0) < 120 or _roi_em_chk.get("height", 0) < 120:
+                                        self.log("EMOTE", f"Skipped {emote_id_em}: roi_invalid")
+                                        continue
+                                    with self._auto_moving_guard():
+                                        _ok_em, _tag_em, _drew_em = _phantom_bridge.execute_streamer_mouse_emote(
+                                            HumanAutoPlayer,
+                                            emote_id_em,
+                                            _roi_em_chk,
+                                            self.flipped,
+                                            primary_move=m,
+                                            alt_move=alt_hm,
+                                            blunder_sq=blunder_sq_em,
+                                            king_sq=king_sq_em,
+                                            attacker_sq=attacker_sq_em,
+                                            escape_sq=m.to_square,
+                                            chain_arrows=_arr_pairs_em,
+                                            circles=_circ_sqs_em,
+                                            secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                            lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
+                                            abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                            on_safety_trip=self._trip_safety_lock,
+                                        )
+                                        if _drew_em:
+                                            did_draw_chesscom_arrows = True
+                                        self.log("EMOTE", f"Streamer mouse emote={_tag_em} secs={secs_left_em:.1f} ok={_ok_em} shapes={_drew_em}")
+                            # [ARROWS] Strict Chess.com REAL OS right-click 4-5 ply calculation chain
+                            # ONLY on Brilliant (!!) or Great (!) moves while clock >= 45s.
                             if (
                                 (not did_sketch_arrow)
                                 and (not fast_rfx)
-                                and rw >= 1.65
+                                and move_sym_em in ("!!", "!")
+                                and rw >= 1.55
                                 and now_t >= sketch_at
                                 and (not is_left_mouse_down())
                                 and (not bool(getattr(self, "lichess_gate_enabled", False)))
@@ -12016,28 +9391,63 @@ class AssistantController:
                                 and float(getattr(self, "virtual_secs_left", 180.0) or 180.0) >= 45.0
                                 and _phantom_bridge is not None
                                 and hasattr(_phantom_bridge, "sketch_intent_arrows")
+                                and hasattr(_phantom_bridge, "should_sketch_chesscom_arrows")
                                 and self.browser_detector.is_chess_context_active()
                             ):
                                 did_sketch_arrow = True
-                                _arr_pairs = [(m.uci()[:2], m.uci()[2:4])]
-                                if alt_hm is not None and hasattr(alt_hm, "uci") and alt_hm.uci() != m.uci():
-                                    _arr_pairs.append((alt_hm.uci()[:2], alt_hm.uci()[2:4]))
-                                _prev_am = getattr(self, "auto_moving", False)
-                                self.auto_moving = True
+                                _mv_sym_sk = move_sym_em
+                                _ev_now_sk = float(getattr(self.frame, "eval_score", 0.0) or 0.0)
+                                _prev_ev_sk = getattr(self, "_last_shiro_eval", None)
+                                _ev_sw_sk = (_ev_now_sk - float(_prev_ev_sk)) if _prev_ev_sk is not None else 0.0
+                                with self.board_lock:
+                                    _b_sk = self.board.copy(stack=False)
+                                _is_chk_sk = False
+                                _is_sac_sk = False
                                 try:
-                                    _ok_a, _rsn_a, _tag_a = _phantom_bridge.sketch_intent_arrows(
-                                        HumanAutoPlayer,
-                                        _arr_pairs,
-                                        self.frame.get_board_screen_roi(),
-                                        self.flipped,
-                                        secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
-                                        lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
-                                        abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
-                                        on_safety_trip=self._trip_safety_lock,
-                                    )
-                                    self.log("ARROWS", f"Right-click intent arrows: ok={_ok_a} ({_rsn_a}) {_tag_a}")
-                                finally:
-                                    self.auto_moving = _prev_am
+                                    _is_chk_sk = _b_sk.gives_check(m)
+                                    _is_sac_sk = _b_sk.is_capture(m) and _b_sk.piece_at(m.from_square) is not None and _b_sk.is_attacked_by(not _b_sk.turn, m.to_square)
+                                except Exception:
+                                    pass
+                                _do_sk, _sk_rsn = _phantom_bridge.should_sketch_chesscom_arrows(
+                                    move_sym=_mv_sym_sk,
+                                    eval_swing=_ev_sw_sk,
+                                    is_deep_tank=(rw >= 3.2),
+                                    is_check=_is_chk_sk,
+                                    is_sacrifice=_is_sac_sk,
+                                    secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                    my_eval=_ev_now_sk * (-1.0 if self.flipped else 1.0),
+                                )
+                                if _do_sk:
+                                    _arr_pairs: list[tuple[str, str]] = []
+                                    _circ_sqs: list[str] = []
+                                    if _shiro_fp is not None and hasattr(_shiro_fp, "build_chained_pv_arrows"):
+                                        _ch_sk = _shiro_fp.build_chained_pv_arrows(
+                                            _b_sk,
+                                            [m.uci()] + ([alt_hm.uci()] if (alt_hm is not None and hasattr(alt_hm, "uci")) else []),
+                                            max_plies=5,
+                                            facet=str(getattr(self, "_current_shiro_facet", "TRICKSTER") or "TRICKSTER"),
+                                        )
+                                        _arr_pairs = [(x["from"], x["to"]) for x in _ch_sk.get("arrows", [])[:5]]
+                                        _circ_sqs = [c["sq"] for c in _ch_sk.get("circles", [])[:1]]
+                                    if not _arr_pairs:
+                                        _arr_pairs = [(m.uci()[:2], m.uci()[2:4])]
+                                    with self._auto_moving_guard():
+                                        _ok_a, _rsn_a, _tag_a = _phantom_bridge.sketch_intent_arrows(
+                                            HumanAutoPlayer,
+                                            _arr_pairs,
+                                            self.frame.get_board_screen_roi(),
+                                            self.flipped,
+                                            secs_left=float(getattr(self, "virtual_secs_left", 180.0) or 180.0),
+                                            lichess_gate_enabled=bool(getattr(self, "lichess_gate_enabled", False)),
+                                            abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                            on_safety_trip=self._trip_safety_lock,
+                                            circles=_circ_sqs,
+                                            max_arrows=5,
+                                            inter_arrow_pause_range=(0.18, 0.35),
+                                            clear_with_left_click=False,
+                                        )
+                                        did_draw_chesscom_arrows = did_draw_chesscom_arrows or bool(_ok_a)
+                                        self.log("ARROWS", f"Chess.com OS right-click chain ({_sk_rsn}, {len(_arr_pairs)} plies): ok={_ok_a} ({_rsn_a}) {_tag_a}")
                             # [ARM v4.1] Memory Double-Take: re ve nuoc xau cu & khang 0.7..1.1s
                             if c_style == "memory_double_take" and t_bad and (not did_mem_dt) and now_t >= (t_start + min(0.25, rw * 0.35)) and (not is_left_mouse_down()):
                                 did_mem_dt = True
@@ -12048,7 +9458,7 @@ class AssistantController:
                                         abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
                                         on_safety_trip=self._trip_safety_lock,
                                     )
-                            # Chay Blunder Double-Take TRONG cua so cho (khong cong don them 0.7s sau khi cho xong!)
+                            # Fallback blunder double-take hover only if emote handler wasn't available
                             if dbl_tk and (not did_dbl_hover) and rw >= 0.55 and now_t >= dbl_at and (not is_left_mouse_down()):
                                 did_dbl_hover = True
                                 if _phantom_bridge is not None:
@@ -12056,21 +9466,17 @@ class AssistantController:
                                         HumanAutoPlayer, m, self.frame.get_board_screen_roi(), self.flipped,
                                         lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported
                                     )
-                            if (not fast_rfx) and (not did_alt_fidget) and rw >= 1.75 and now_t >= alt_at and (not is_left_mouse_down()):
-                                did_alt_fidget = True
-                                if _phantom_bridge is not None and random.random() < 0.65:
-                                    _phantom_bridge.execute_thinking_micro_behaviors(
-                                        HumanAutoPlayer, alt_hm, self.frame.get_board_screen_roi(), self.flipped,
-                                        lambda: not self.running or not self.auto_play or self.analysis_version != v
-                                    )
-                            if (not fast_rfx) and (not dbl_tk) and (not did_hover) and rw >= 1.95 and now_t >= hover_at and (not is_left_mouse_down()):
-                                did_hover = True
-                                if random.random() < 0.38:
-                                    HumanAutoPlayer.pre_hover_near_move(
-                                        m, self.frame.get_board_screen_roi(), self.flipped,
-                                        lambda: not self.running or not self.auto_play or self.analysis_version != v
-                                    )
-                            time.sleep(0.018)
+                            time.sleep(0.020)
+
+                        # Cleanly left-click a neutral square to clear Chess.com right-click arrows right before moving
+                        if did_draw_chesscom_arrows and _phantom_bridge is not None and hasattr(_phantom_bridge, "clear_chesscom_arrows_left_click"):
+                            with self._auto_moving_guard():
+                                _phantom_bridge.clear_chesscom_arrows_left_click(
+                                    HumanAutoPlayer,
+                                    self.frame.get_board_screen_roi(),
+                                    flipped=self.flipped,
+                                    abort_check=lambda: not self.running or not self.auto_play or self.analysis_version != v or self.game_finished_reported,
+                                )
 
                         w_mouse = time.perf_counter() + 2.5
                         while is_left_mouse_down() and time.perf_counter() < w_mouse:
@@ -12094,8 +9500,7 @@ class AssistantController:
                             if not self.running or not self.auto_play or getattr(self, 'is_auto_hidden', False) or self.analysis_version != v or self.game_finished_reported:
                                 return
                             roi_now = self.frame.get_board_screen_roi()
-                            self.auto_moving = True
-                            try:
+                            with self._auto_moving_guard():
                                 # Lan thu 2 (attempt > 0) ep sang click-click giua tam o, bo overshoot de an 100%!
                                 ok_mv = HumanAutoPlayer.execute_human_move(
                                     m, roi_now, self.flipped,
@@ -12121,16 +9526,73 @@ class AssistantController:
                                                 if float(obs_chk.occ_prob[m.to_square]) >= 0.48:
                                                     settled_obs = obs_chk
                                                     break
-                                except Exception:
-                                    pass
+                                except Exception as _chk_exc:
+                                    log_suppressed("shiro.desktop", "auto_move_verify_capture", _chk_exc)
 
                                 if moved_ok:
                                     self.last_auto_fen = fk
+                                    _now_committed = time.perf_counter()
                                     with self.board_lock:
                                         if self.board.turn == my_c_now and m in self.board.legal_moves:
                                             self.board.push(m)
                                             valid_obs = settled_obs if (settled_obs and _mismatch(_board_state(self.board), settled_obs.state) == 0) else None
                                             self._commit_board(self.board, valid_obs)
+                                    # Record Fair-Play bot move ONLY after verified move execution, with actual elapsed time!
+                                    if (
+                                        isinstance(fp_ctx, dict)
+                                        and self.fair_play_monitor is not None
+                                        and int(fp_ctx.get("ply", -1)) != self._last_fp_bot_ply
+                                    ):
+                                        try:
+                                            self._last_fp_bot_ply = int(fp_ctx["ply"])
+                                            _actual_bot_ms = max(
+                                                80.0,
+                                                min(180000.0, (_now_committed - float(fp_ctx.get("t_turn_start", _now_committed))) * 1000.0),
+                                            )
+                                            _fp_b_snap = self.fair_play_monitor.record_move(
+                                                _fair_play.build_fair_play_sample_from_analysis(
+                                                    ply=int(fp_ctx["ply"]),
+                                                    move_number=int(fp_ctx["move_number"]),
+                                                    side="bot",
+                                                    san=str(fp_ctx["san"]),
+                                                    uci=str(fp_ctx["uci"]),
+                                                    think_time_ms=_actual_bot_ms,
+                                                    clock_secs_left=float(fp_ctx["clock_secs_left"]),
+                                                    phase=str(fp_ctx["phase"]),
+                                                    legal_move_count=int(fp_ctx["legal_move_count"]),
+                                                    tension=float(fp_ctx["tension"]),
+                                                    in_check=bool(fp_ctx["in_check"]),
+                                                    is_book=bool(fp_ctx["is_book"]),
+                                                    is_recapture=bool(fp_ctx["is_recapture"]),
+                                                    candidates=fp_ctx["candidates"],
+                                                    cp_loss_pawns=float(fp_ctx["cp_loss_pawns"]),
+                                                    ep_loss=float(fp_ctx["ep_loss"]),
+                                                )
+                                            )
+                                            self.signals.update_ui.emit({"fair_play_snapshot": _fp_b_snap})
+                                        except Exception as _fp_exc:
+                                            log_suppressed("shiro.desktop", "fair_play_record_bot_move", _fp_exc)
+                                    # Stamp opponent turn start RIGHT after our move finishes committing!
+                                    self._last_turn_change_ts = time.perf_counter()
+                                    # Celebratory streamer cursor swirl after delivering mate or !! tactic
+                                    if (
+                                        (has_mate_em or move_sym_em == "!!")
+                                        and (not bool(getattr(self, "lichess_gate_enabled", False)))
+                                        and _phantom_bridge is not None
+                                        and hasattr(_phantom_bridge, "execute_post_move_celebration_swirl")
+                                        and self.browser_detector.is_chess_context_active()
+                                    ):
+                                        try:
+                                            _phantom_bridge.execute_post_move_celebration_swirl(
+                                                HumanAutoPlayer,
+                                                m.to_square,
+                                                roi_now,
+                                                self.flipped,
+                                                abort_check=lambda: not self.running or not self.auto_play or self.game_finished_reported or is_left_mouse_down(),
+                                                on_safety_trip=self._trip_safety_lock,
+                                            )
+                                        except Exception as _sw_exc:
+                                            log_suppressed("shiro.desktop", "celebration_swirl", _sw_exc)
                                     self.request_analysis(self.board_snapshot.copy(), prefix=f"[Auto đã đi {m.uci()}]")
                                     break
                                 else:
@@ -12140,8 +9602,6 @@ class AssistantController:
                                     else:
                                         self.log("AUTO-RETRY", f"Lần 2 (Click-Click) chưa thấy bàn cờ đổi cho {m.uci()} -> Nhường chu kỳ quét kế tiếp.")
                                     time.sleep(0.09)
-                            finally:
-                                self.auto_moving = False
                     threading.Thread(target=_auto, daemon=True).start()
 
     def scan_loop(self):
@@ -12212,10 +9672,14 @@ class AssistantController:
                         self._last_req_key = None
                         self.analyzer.clear_hash_on_new_game()
                         self._eval_cache.clear()
+                        self._eval_cands_cache.clear()
+                        if hasattr(self, "_game_fen_counts"):
+                            self._game_fen_counts.clear()
                         self.move_review_history.clear()
                         self._game_phase_stats.clear()
                         self._game_mistake_candidates.clear()
                         self.last_clock_tick = time.perf_counter()
+                        self.last_ocr_clock_t = 0.0
                         self.my_turn_stuck_t0 = None
                         self.auto_deadline = 0.0
                         self.game_finished_reported = False
@@ -12273,8 +9737,9 @@ class AssistantController:
                     else:
                         self.my_turn_stuck_t0 = None
                         if self.auto_play and not is_my_turn_now and getattr(self, "virtual_secs_left", 180.0) > 25.0 and not getattr(self, "_drift_busy", False) and now >= getattr(self, "next_idle_drift_t", 0.0):
-                            self.next_idle_drift_t = now + random.uniform(8.0, 16.0)
-                            if random.random() < 0.35:
+                            # Calm natural rest: rare subtle drift only when idle > 20s (primary settle handled by _idle_mouse_loop)
+                            self.next_idle_drift_t = now + random.uniform(20.0, 32.0)
+                            if random.random() < 0.18:
                                 self._drift_busy = True
                                 def _run_drift(r_box=roi):
                                     try:
@@ -12364,7 +9829,7 @@ class AssistantController:
                         req_streak = 1 if conf_lvl == "high" else (3 if conf_lvl == "overlay" else 2)
                         self.resign_streak += 1
                         if self.resign_streak >= req_streak:
-                            self.analysis_version += 1
+                            self._bump_analysis_version()
                             self._report_game_over_history(snap_now.copy(), resign_info["reason"])
                     else:
                         self.resign_streak = 0
@@ -12489,15 +9954,32 @@ class _LocalOllamaLifecycle:
         cfg_exe = str((cfg or {}).get("ollama_exe_path") or "").strip()
         if cfg_exe:
             cands.append(cfg_exe)
-        parent_dir = os.path.dirname(os.path.abspath(BASE_DIR))
+        env_exe = str(os.environ.get("OLLAMA_EXE") or "").strip()
+        if env_exe:
+            cands.append(env_exe)
+        base_abs = os.path.abspath(BASE_DIR)
+        parent_dir = os.path.dirname(base_abs)
+        grandparent_dir = os.path.dirname(parent_dir)
+        cands.append(os.path.join(base_abs, "Ollama", "ollama.exe"))
         cands.append(os.path.join(parent_dir, "Ollama", "ollama.exe"))
-        cands.append(os.path.join(BASE_DIR, "Ollama", "ollama.exe"))
+        if grandparent_dir and grandparent_dir != parent_dir:
+            cands.append(os.path.join(grandparent_dir, "Ollama", "ollama.exe"))
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            cands.append(os.path.join(local_app, "Programs", "Ollama", "ollama.exe"))
         which_exe = shutil.which("ollama")
         if which_exe:
             cands.append(which_exe)
+        seen = set()
         for p in cands:
-            if p and os.path.isfile(p):
-                return os.path.abspath(p)
+            if not p:
+                continue
+            ap = os.path.abspath(p)
+            if ap in seen:
+                continue
+            seen.add(ap)
+            if os.path.isfile(ap):
+                return ap
         return ""
 
     def start_if_needed(self, cfg: dict | None = None, log_fn=None) -> bool:
@@ -12524,12 +10006,17 @@ class _LocalOllamaLifecycle:
                 return True
             exe_path = self._find_ollama_exe(cfg)
             if not exe_path:
+                if log_fn:
+                    try:
+                        log_fn("OLLAMA", "Không tìm thấy ollama.exe (đã dò build/CoVua/parent Ollama/, %LOCALAPPDATA%\\Programs\\Ollama, PATH).")
+                    except Exception:
+                        pass
                 return False
             self._exe_path = exe_path
             env = os.environ.copy()
             env["OLLAMA_HOST"] = self._host_port
             local_models = os.path.join(os.path.dirname(exe_path), "models")
-            if os.path.isdir(local_models):
+            if (not env.get("OLLAMA_MODELS")) and os.path.isdir(local_models):
                 env["OLLAMA_MODELS"] = local_models
             flags = 0
             if os.name == "nt":
@@ -12600,7 +10087,22 @@ _OLLAMA_LIFECYCLE = _LocalOllamaLifecycle()
 
 
 if __name__ == "__main__":
-    import atexit
+    import atexit, faulthandler
+    if sys.stderr is not None:
+        try:
+            faulthandler.enable()
+        except Exception:
+            pass
+    def _log_unhandled(exc_t, exc_v, exc_tb):
+        try:
+            msg = "".join(traceback.format_exception(exc_t, exc_v, exc_tb))
+            if sys.stderr is not None:
+                sys.stderr.write(f"[UNHANDLED] {msg}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
+    sys.excepthook = _log_unhandled
+    threading.excepthook = lambda args: _log_unhandled(args.exc_type, args.exc_value, args.exc_traceback)
     cleanup_orphaned_mei_temp()
     if os.name == "nt":
         try:

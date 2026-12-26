@@ -1069,9 +1069,39 @@ def execute_arm_command(
 
 
 ARROW_ENABLE_CLOCK_SEC = 45.0
+# Single shared non-reentrant OS mouse acting lock across _auto, _idle_mouse_loop, and Show-and-Tell
+_OS_MOUSE_ACTING_LOCK = threading.Lock()
 ARROW_AUTO_DISABLE_CLOCK_SEC = 35.0
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+
+
+def should_sketch_chesscom_arrows(
+    *,
+    move_sym: str = "",
+    eval_swing: float = 0.0,
+    eval_gap_cp: float | None = None,
+    tension: float = 0.0,
+    is_deep_tank: bool = False,
+    is_check: bool = False,
+    is_sacrifice: bool = False,
+    has_mate: bool = False,
+    secs_left: float = 180.0,
+    my_eval: float = 0.0,
+) -> tuple[bool, str]:
+    """
+    Strict Chess.com OS right-click arrow trigger rule:
+    ONLY sketch on Brilliant (!!) or Great (!) moves while clock >= 45s.
+    All other moves stay completely clean with zero drawn arrows.
+    """
+    if float(secs_left or 0.0) < ARROW_ENABLE_CLOCK_SEC:
+        return False, "low_clock"
+    sym = str(move_sym or "").strip()
+    if sym == "!!":
+        return True, "brilliant"
+    if sym == "!":
+        return True, "great"
+    return False, "routine_skip"
 
 
 def sketch_intent_arrows(
@@ -1084,19 +1114,25 @@ def sketch_intent_arrows(
     abort_check=None,
     on_safety_trip=None,
     allow_non_nt_for_test: bool = False,
+    circles: list[str] | None = None,
+    max_arrows: int = 5,
+    inter_arrow_pause_range: tuple[float, float] = (0.18, 0.35),
+    clear_with_left_click: bool = False,
 ) -> tuple[bool, str, str]:
     """
-    Ve 1-2 mui ten / khoanh o y do kieu Chess.com bang keo chuot phai (rightDown -> SigmaDrift -> rightUp).
-    - Tu khoa cung khi Lichess Bot Gate dang bat (khong dung chuot that!).
-    - Chi ve khi dong ho >= 45s (tu ngung neu < 35s).
-    - 4-Layer Safety Guard: bbox ROI + abort_check (ESC/F12 + Human-Touch Drift).
-    - BAT BUOC goi rightUp() trong khoi finally neu rightDown da kich hoat, khong bao gio ket phim chuot phai!
+    Draw native Chess.com/Lichess arrows & focal circles using REAL OS right-click
+    drags (rightDown -> WindMouse drag -> rightUp; right-click in place for circles).
+    - Supports up to 5-ply alternating PV sequences (both sides!).
+    - Natural 180-350ms pause between arrow drags.
+    - Optionally left-clicks a neutral square to clear arrows before moving.
+    - Hard-blocked when Lichess Bot Gate is active or clock < 45s.
+    - ALWAYS fires MOUSEEVENTF_RIGHTUP inside finally so right mouse never sticks!
     """
     if lichess_gate_enabled:
         return False, "blocked_lichess_gate_active", ""
     if not allow_non_nt_for_test and os.name != "nt":
         return False, "unsupported_os", ""
-    if not arrows:
+    if not arrows and not circles:
         return False, "empty_arrows", ""
     if float(secs_left or 0.0) < ARROW_ENABLE_CLOCK_SEC:
         return False, "low_clock_auto_disabled", ""
@@ -1105,7 +1141,7 @@ def sketch_intent_arrows(
     if abort_check and abort_check():
         return False, "aborted_before_sketch", ""
 
-    lock = getattr(auto_player_cls, "_mouse_lock", None)
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
     acquired = False
     if lock is not None:
         acquired = bool(lock.acquire(blocking=False))
@@ -1119,8 +1155,40 @@ def sketch_intent_arrows(
             lock.release()
         return False, "missing_send_mouse_input", ""
 
+    cap = max(1, min(5, int(max_arrows or 5)))
     try:
-        for from_sq, to_sq in list(arrows)[:2]:
+        # 1) Optional focal square circles (right-click in place)
+        for sq_c in list(circles or [])[:2]:
+            sq_clean = str(sq_c or "").strip().lower()
+            if len(sq_clean) != 2:
+                continue
+            if abort_check and abort_check():
+                return False, "aborted_during_circle", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+            try:
+                sq_obj = chess.parse_square(sq_clean) if chess is not None else sq_clean
+            except Exception:
+                continue
+            cx, cy = auto_player_cls.square_to_screen_xy(sq_obj, roi, flipped, jitter=0.06)
+            if not is_point_in_board_bbox(cx, cy, roi):
+                continue
+            if not bool(auto_player_cls.smooth_move_to(cx, cy, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)):
+                return False, "aborted_moving_to_circle", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+            r_down = False
+            try:
+                send_input(MOUSEEVENTF_RIGHTDOWN)
+                r_down = True
+                time.sleep(0.035 if not allow_non_nt_for_test else 0.001)
+            finally:
+                if r_down:
+                    try:
+                        send_input(MOUSEEVENTF_RIGHTUP)
+                    except Exception:
+                        pass
+            if not allow_non_nt_for_test:
+                time.sleep(random.uniform(0.12, 0.22))
+
+        # 2) Sequential 4-5 ply alternating arrow right-click drags
+        for idx, (from_sq, to_sq) in enumerate(list(arrows)[:cap]):
             f_clean = str(from_sq or "").strip().lower()
             t_clean = str(to_sq or "").strip().lower()
             if len(f_clean) != 2 or len(t_clean) != 2:
@@ -1132,15 +1200,15 @@ def sketch_intent_arrows(
                 sq_to = chess.parse_square(t_clean) if chess is not None else t_clean
             except Exception:
                 continue
-            x1, y1 = auto_player_cls.square_to_screen_xy(sq_from, roi, flipped, jitter=0.04)
-            x2, y2 = auto_player_cls.square_to_screen_xy(sq_to, roi, flipped, jitter=0.04)
+            x1, y1 = auto_player_cls.square_to_screen_xy(sq_from, roi, flipped, jitter=0.06)
+            x2, y2 = auto_player_cls.square_to_screen_xy(sq_to, roi, flipped, jitter=0.06)
             if not (is_point_in_board_bbox(x1, y1, roi) and is_point_in_board_bbox(x2, y2, roi)):
                 if callable(on_safety_trip):
                     on_safety_trip("bbox_guard_arrow_out_of_board")
                 return False, "bbox_guard_out_of_board", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
 
-            # Di chuyen toi tam o bat dau
-            ok_start = bool(auto_player_cls.smooth_move_to(x1, y1, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False))
+            # WindMouse glide to source square
+            ok_start = bool(auto_player_cls.smooth_move_to(x1, y1, random.uniform(0.13, 0.20), abort_check=abort_check, carry_inertia=True, allow_overshoot=False))
             if not ok_start or (abort_check and abort_check()):
                 return False, "aborted_moving_to_arrow_start", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
 
@@ -1152,7 +1220,7 @@ def sketch_intent_arrows(
                 if f_clean != t_clean:
                     if abort_check and abort_check():
                         return False, "aborted_during_right_drag", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
-                    ok_drag = bool(auto_player_cls.smooth_move_to(x2, y2, 0.18, abort_check=abort_check, carry_inertia=False, allow_overshoot=False))
+                    ok_drag = bool(auto_player_cls.smooth_move_to(x2, y2, random.uniform(0.16, 0.26), abort_check=abort_check, carry_inertia=False, allow_overshoot=False))
                     if not ok_drag:
                         return False, "aborted_during_right_drag", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
                 drawn.append((f_clean, t_clean))
@@ -1163,12 +1231,766 @@ def sketch_intent_arrows(
                     except Exception:
                         pass
 
+            # Natural streamer hesitation pause (180-350ms) between chained arrows
+            if idx + 1 < min(len(arrows), cap) and not allow_non_nt_for_test:
+                p_lo, p_hi = inter_arrow_pause_range
+                t_end = time.perf_counter() + random.uniform(float(p_lo), float(p_hi))
+                while time.perf_counter() < t_end:
+                    if abort_check and abort_check():
+                        return False, "aborted_between_arrows", (f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else "")
+                    time.sleep(0.02)
+
+        # 3) Optional neutral left-click to clear Chess.com arrows cleanly
+        if clear_with_left_click and drawn and not (abort_check and abort_check()):
+            nx = int(roi["left"] + roi["width"] * random.uniform(0.42, 0.58))
+            ny = int(roi["top"] + roi["height"] * random.uniform(0.42, 0.58))
+            if is_point_in_board_bbox(nx, ny, roi):
+                if bool(auto_player_cls.smooth_move_to(nx, ny, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)):
+                    try:
+                        send_input(0x0002)
+                        if not allow_non_nt_for_test:
+                            time.sleep(0.025)
+                    finally:
+                        try:
+                            send_input(0x0004)
+                        except Exception:
+                            pass
+
         tag = f"[ARROW_DRAWN: {drawn[0][0]}->{drawn[0][1]}]" if drawn else ""
         return bool(drawn), ("sketched" if drawn else "no_valid_arrows"), tag
     finally:
         if acquired and lock is not None:
             lock.release()
 
+
+def clear_chesscom_arrows_left_click(
+    auto_player_cls,
+    roi: dict,
+    neutral_square: int | None = None,
+    flipped: bool = False,
+    abort_check=None,
+) -> bool:
+    """Quick gentle left-click on an empty neutral square to wipe Chess.com's drawn arrows."""
+    if os.name != "nt" or not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        return False
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+    acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+    if lock is not None and not acquired:
+        return False
+    try:
+        if abort_check and abort_check():
+            return False
+        if neutral_square is not None:
+            tx, ty = auto_player_cls.square_to_screen_xy(neutral_square, roi, flipped, jitter=0.14)
+        else:
+            tx = int(roi["left"] + roi["width"] * random.uniform(0.44, 0.56))
+            ty = int(roi["top"] + roi["height"] * random.uniform(0.44, 0.56))
+        if not is_point_in_board_bbox(tx, ty, roi):
+            return False
+        if not bool(auto_player_cls.smooth_move_to(tx, ty, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)):
+            return False
+        send_input = getattr(auto_player_cls, "_send_mouse_input", None)
+        if callable(send_input):
+            try:
+                send_input(0x0002)
+                time.sleep(0.024)
+            finally:
+                try:
+                    send_input(0x0004)
+                except Exception:
+                    pass
+            return True
+        return False
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+def perform_opponent_turn_idle_drift(
+    auto_player_cls,
+    roi: dict,
+    flipped: bool,
+    *,
+    focus_square: int | None = None,
+    alt_square: int | None = None,
+    abort_check=None,
+    on_safety_trip=None,
+) -> bool:
+    """
+    Continuous streamer idle cursor presence during opponent's turn:
+    Non-blocking gentle hover near expected recapture / focal squares or subtle
+    12-36px casual hand drift inside board ROI. Strictly respects all 4 safety locks.
+    """
+    if os.name != "nt" or not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        return False
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+    acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+    if lock is not None and not acquired:
+        return False
+    try:
+        if abort_check and abort_check():
+            return False
+        cx, cy = auto_player_cls.get_cursor_pos()
+        if FAILSAFE and is_failsafe_corner(cx, cy):
+            if callable(on_safety_trip):
+                on_safety_trip("panic_failsafe_corner_0_0")
+            return False
+        roll = random.random()
+        if focus_square is not None and roll < 0.45:
+            tx, ty = auto_player_cls.square_to_screen_xy(focus_square, roi, flipped, jitter=0.22)
+        elif alt_square is not None and roll < 0.72:
+            tx, ty = auto_player_cls.square_to_screen_xy(alt_square, roi, flipped, jitter=0.22)
+        elif is_point_in_board_bbox(cx, cy, roi):
+            tx = cx + random.randint(-34, 34)
+            ty = cy + random.randint(-28, 28)
+        else:
+            tx = int(roi["left"] + roi["width"] * random.uniform(0.32, 0.68))
+            ty = int(roi["top"] + roi["height"] * random.uniform(0.32, 0.68))
+        # Clamp inside safe board interior margin
+        pad = 24
+        tx = max(int(roi["left"]) + pad, min(int(roi["left"] + roi["width"]) - pad, int(tx)))
+        ty = max(int(roi["top"]) + pad, min(int(roi["top"] + roi["height"]) - pad, int(ty)))
+        if math.hypot(tx - cx, ty - cy) < 5:
+            return False
+        return bool(
+            auto_player_cls.smooth_move_to(
+                tx, ty, random.uniform(0.22, 0.42),
+                abort_check=abort_check,
+                carry_inertia=True,
+                allow_overshoot=False,
+            )
+        )
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+# ==============================================================================
+# [EXPRESSIVE STREAMER MOUSE EMOTE & ACTING ENGINE] (1:1 parity w/ sigmaDriftCursor.ts)
+# ==============================================================================
+
+
+def extract_mentioned_squares_from_text(text: str, max_squares: int = 2) -> list[str]:
+    """Extract concrete chess squares mentioned in Shiro commentary (e.g., 'Nxf7+' -> ['f7'])."""
+    import re as _re_mod
+    s = str(text or "")
+    if not s:
+        return []
+    pat = _re_mod.compile(
+        r"\b(?:[KQRBN][a-h]?[1-8]?x?([a-h][1-8])(?:=[QRBN])?[+#]?|[a-h]x([a-h][1-8])(?:=[QRBN])?[+#]?|([a-h][1-8]))\b"
+    )
+    out: list[str] = []
+    for m in pat.finditer(s):
+        sq = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+        if len(sq) == 2 and sq not in out:
+            out.append(sq)
+        if len(out) >= max(1, int(max_squares)):
+            break
+    return out
+
+
+def select_streamer_mouse_emote(
+    *,
+    secs_left: float = 180.0,
+    move_sym: str = "",
+    opp_sym: str = "",
+    opp_eval_drop: float = 0.0,
+    has_mate: bool = False,
+    in_check: bool = False,
+    king_danger: bool = False,
+    is_deep_tank: bool = False,
+    has_alt_candidate: bool = False,
+    eval_gap_cp: float | None = None,
+    force_hesitation: bool = False,
+) -> str:
+    """
+    Deterministic priority selector matching TS selectStreamerMouseEmote():
+      1. time_scramble_jitter (< 28s urgent / < 12s panic)
+      2. brilliant_showman (!! / ! / forced mate)
+      3. blunder_double_take (opp ?? or eval drop >= 2.0)
+      4. check_danger_pointer (in check or heavy king danger)
+      5. candidate_reject_shake (DEEP_TANK with close alt candidate <= 45cp, OR unified force_hesitation)
+      6. calm_rest (natural still rest, NO aimless wandering)
+    """
+    if float(secs_left or 0.0) < 28.0:
+        return "time_scramble_jitter"
+    m_s = str(move_sym or "").strip()
+    if m_s in ("!!", "!") or bool(has_mate):
+        return "brilliant_showman"
+    o_s = str(opp_sym or "").strip()
+    if o_s == "??" or float(opp_eval_drop or 0.0) >= 2.0:
+        return "blunder_double_take"
+    if bool(in_check) or bool(king_danger):
+        return "check_danger_pointer"
+    if bool(has_alt_candidate) and (
+        bool(force_hesitation)
+        or (bool(is_deep_tank) and (eval_gap_cp is None or float(eval_gap_cp) <= 45.0))
+    ):
+        return "candidate_reject_shake"
+    return "calm_rest"
+
+
+def build_head_shake_wiggle_path(
+    cx: float,
+    cy: float,
+    amplitude_px: float = 16.0,
+    cycles: int = 3,
+    steps_per_cycle: int = 6,
+) -> list[tuple[int, int]]:
+    """Rapid horizontal 'NO, not that' mouse wiggle centered at (cx, cy)."""
+    pts: list[tuple[int, int]] = []
+    total = max(1, int(cycles)) * max(4, int(steps_per_cycle))
+    for i in range(total + 1):
+        u = i / float(total)
+        damp = 1.0 - 0.35 * u
+        dx = math.sin(u * float(cycles) * 2.0 * math.pi) * float(amplitude_px) * damp
+        dy = math.sin(u * float(cycles) * 4.0 * math.pi) * 1.4
+        pts.append((int(round(cx + dx)), int(round(cy + dy))))
+    return pts
+
+
+def build_nod_path(
+    cx: float,
+    cy: float,
+    amplitude_px: float = 8.0,
+    cycles: int = 2,
+    steps_per_cycle: int = 6,
+) -> list[tuple[int, int]]:
+    """Confident subtle vertical 'YES, that's the move' mouse nod centered at (cx, cy)."""
+    pts: list[tuple[int, int]] = []
+    total = max(1, int(cycles)) * max(4, int(steps_per_cycle))
+    for i in range(total + 1):
+        u = i / float(total)
+        damp = 1.0 - 0.30 * u
+        dy = math.sin(u * float(cycles) * 2.0 * math.pi) * float(amplitude_px) * damp
+        pts.append((int(round(cx)), int(round(cy + dy))))
+    return pts
+
+
+def build_victory_swirl_path(
+    cx: float,
+    cy: float,
+    radius_px: float = 36.0,
+    loops: float = 2.0,
+    steps: int = 24,
+) -> list[tuple[int, int]]:
+    """Expressive celebratory cursor swirl after delivering mate / winning tactic."""
+    n = max(10, int(steps))
+    pts: list[tuple[int, int]] = []
+    for i in range(n + 1):
+        u = i / float(n)
+        ang = u * float(loops) * 2.0 * math.pi
+        r_now = float(radius_px) * (0.45 + 0.55 * math.sin(u * math.pi))
+        pts.append((int(round(cx + math.cos(ang) * r_now)), int(round(cy + math.sin(ang) * r_now))))
+    return pts
+
+
+def build_panic_scramble_jitter_path(
+    cx: float,
+    cy: float,
+    amplitude_px: float = 19.0,
+    cycles: int = 4,
+    steps_per_cycle: int = 4,
+) -> list[tuple[int, int]]:
+    """High-energy irregular x/y adrenaline hand tremor for low-clock (< 28s / < 12s) scramble."""
+    pts: list[tuple[int, int]] = []
+    total = max(2, int(cycles)) * max(3, int(steps_per_cycle))
+    amp = max(4.0, float(amplitude_px))
+    for i in range(total + 1):
+        u = i / float(total)
+        env = 1.0 - 0.18 * u
+        dx = (math.sin(u * cycles * 2.0 * math.pi) * 0.72 + math.sin(u * cycles * 5.3 * math.pi + 0.9) * 0.35) * amp * env
+        dy = (math.cos(u * cycles * 3.1 * math.pi + 0.4) * 0.65 + math.sin(u * cycles * 6.7 * math.pi) * 0.28) * amp * 0.78 * env
+        pts.append((int(round(cx + dx)), int(round(cy + dy))))
+    return pts
+
+
+def _replay_safe_points(
+    auto_player_cls,
+    pts: list[tuple[int, int]],
+    roi: dict,
+    step_sleep_s: float = 0.016,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+) -> bool:
+    for idx, (px, py) in enumerate(pts):
+        if abort_check and abort_check():
+            return False
+        if not is_point_in_board_bbox(px, py, roi):
+            continue
+        if (not allow_non_nt_for_test) and os.name == "nt":
+            cx, cy = auto_player_cls.get_cursor_pos()
+            if FAILSAFE and is_failsafe_corner(cx, cy):
+                if callable(on_safety_trip):
+                    on_safety_trip("panic_failsafe_corner_0_0")
+                return False
+            if idx > 0:
+                prev_x, prev_y = pts[idx - 1]
+                if detect_human_touch_drift((cx, cy), (prev_x, prev_y), HUMAN_TOUCH_INTERRUPT_PX):
+                    if callable(on_safety_trip):
+                        on_safety_trip("human_touch_interrupt_25px")
+                    return False
+        if hasattr(auto_player_cls, "set_cursor_pos"):
+            auto_player_cls.set_cursor_pos(int(px), int(py))
+        if not allow_non_nt_for_test:
+            time.sleep(step_sleep_s)
+    return True
+
+
+def _pulse_right_click_circle(
+    auto_player_cls,
+    tx: int,
+    ty: int,
+    send_input,
+    *,
+    count: int = 1,
+    hold_s: float = 0.032,
+    gap_s: float = 0.095,
+    abort_check=None,
+    allow_non_nt_for_test: bool = False,
+) -> int:
+    fired = 0
+    for i in range(max(1, int(count))):
+        if abort_check and abort_check():
+            break
+        r_down = False
+        try:
+            send_input(MOUSEEVENTF_RIGHTDOWN)
+            r_down = True
+            if not allow_non_nt_for_test:
+                time.sleep(hold_s)
+            fired += 1
+        finally:
+            if r_down:
+                try:
+                    send_input(MOUSEEVENTF_RIGHTUP)
+                except Exception:
+                    pass
+        if i + 1 < count and not allow_non_nt_for_test:
+            time.sleep(gap_s)
+    return fired
+
+
+def execute_streamer_mouse_emote(
+    auto_player_cls,
+    emote_id: str,
+    roi: dict,
+    flipped: bool,
+    *,
+    primary_move=None,
+    alt_move=None,
+    blunder_sq: int | str | None = None,
+    king_sq: int | str | None = None,
+    attacker_sq: int | str | None = None,
+    escape_sq: int | str | None = None,
+    chain_arrows: list[tuple[str, str]] | None = None,
+    circles: list[str] | None = None,
+    secs_left: float = 180.0,
+    lichess_gate_enabled: bool = False,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+    allow_shapes_on_non_brilliant: bool = False,
+) -> tuple[bool, str, bool]:
+    """
+    Execute an expressive Shorts/TikTok-style streamer mouse emote on Chess.com.
+    Returns (ok, emote_executed, drew_chesscom_shapes).
+    Always enforces all 4 safety locks and releases right/left buttons in finally.
+    """
+    if lichess_gate_enabled:
+        return False, "blocked_lichess_gate", False
+    if not allow_non_nt_for_test and os.name != "nt":
+        return False, "unsupported_os", False
+    if not isinstance(roi, dict) or roi.get("width", 0) < 120 or roi.get("height", 0) < 120:
+        return False, "missing_roi", False
+    if emote_id == "calm_rest":
+        return True, "calm_rest", False
+    if abort_check and abort_check():
+        return False, "aborted", False
+
+    def _resolve_sq(sq_val):
+        if sq_val is None:
+            return None
+        if isinstance(sq_val, int):
+            return sq_val
+        s_clean = str(sq_val).strip().lower()
+        if len(s_clean) == 2 and chess is not None and hasattr(chess, "parse_square"):
+            try:
+                return chess.parse_square(s_clean)
+            except Exception:
+                return None
+        return s_clean if len(s_clean) == 2 else None
+
+    send_input = getattr(auto_player_cls, "_send_mouse_input", None)
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+
+    # 1) BRILLIANT SHOWMAN (!! / ! / forced mate): real OS right-click 4-5 ply chain + excited hover
+    if emote_id == "brilliant_showman":
+        if float(secs_left or 0.0) >= ARROW_ENABLE_CLOCK_SEC and callable(send_input) and (chain_arrows or circles):
+            ok_sk, _rsn_sk, _tag_sk = sketch_intent_arrows(
+                auto_player_cls,
+                list(chain_arrows or [])[:5],
+                roi,
+                flipped,
+                secs_left=secs_left,
+                lichess_gate_enabled=lichess_gate_enabled,
+                abort_check=abort_check,
+                on_safety_trip=on_safety_trip,
+                allow_non_nt_for_test=allow_non_nt_for_test,
+                circles=list(circles or [])[:1],
+                max_arrows=5,
+                inter_arrow_pause_range=(0.18, 0.30),
+                clear_with_left_click=False,
+            )
+            if primary_move is not None and hasattr(primary_move, "from_square"):
+                acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+                if lock is None or acquired:
+                    try:
+                        hx, hy = auto_player_cls.square_to_screen_xy(primary_move.from_square, roi, flipped, jitter=0.08)
+                        if is_point_in_board_bbox(hx, hy, roi):
+                            auto_player_cls.smooth_move_to(hx, hy, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)
+                            _replay_safe_points(
+                                auto_player_cls,
+                                build_nod_path(hx, hy, amplitude_px=6.5, cycles=2, steps_per_cycle=5),
+                                roi, 0.015, abort_check, on_safety_trip, allow_non_nt_for_test,
+                            )
+                    finally:
+                        if acquired and lock is not None:
+                            lock.release()
+            return bool(ok_sk), "brilliant_showman", bool(ok_sk)
+        return True, "brilliant_showman", False
+
+    # 2) BLUNDER DOUBLE-TAKE (??): 320ms freeze -> snap -> 3x rapid right-click circle flash + sink-in pause
+    if emote_id == "blunder_double_take":
+        sq_b = _resolve_sq(blunder_sq)
+        if sq_b is None and primary_move is not None and hasattr(primary_move, "to_square"):
+            sq_b = primary_move.to_square
+        if sq_b is None:
+            return False, "missing_blunder_sq", False
+        # Dramatic "WAIT... what?" freeze (clearly visible double-take)
+        if not allow_non_nt_for_test:
+            t_freeze = time.perf_counter() + 0.42
+            while time.perf_counter() < t_freeze:
+                if abort_check and abort_check():
+                    return False, "aborted_freeze", False
+                time.sleep(0.025)
+        acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+        if lock is not None and not acquired:
+            return False, "mouse_lock_busy", False
+        drew = False
+        try:
+            bx, by = auto_player_cls.square_to_screen_xy(sq_b, roi, flipped, jitter=0.06)
+            if not is_point_in_board_bbox(bx, by, roi):
+                return False, "bbox_guard_blunder", False
+            if not bool(auto_player_cls.smooth_move_to(bx, by, 0.12, abort_check=abort_check, carry_inertia=True, allow_overshoot=True)):
+                return False, "aborted_snap", False
+            if allow_shapes_on_non_brilliant and callable(send_input) and float(secs_left or 0.0) >= ARROW_ENABLE_CLOCK_SEC:
+                # Right-click circle flash only when explicitly allowed (strict !! / ! rule)
+                fired = _pulse_right_click_circle(
+                    auto_player_cls, bx, by, send_input, count=3, hold_s=0.036, gap_s=0.135,
+                    abort_check=abort_check, allow_non_nt_for_test=allow_non_nt_for_test,
+                )
+                drew = fired > 0
+            # Small shocked hover loop around the blundered piece
+            _replay_safe_points(
+                auto_player_cls,
+                build_victory_swirl_path(bx, by, radius_px=12.0, loops=1.0, steps=12),
+                roi, 0.011, abort_check, on_safety_trip, allow_non_nt_for_test,
+            )
+            if not allow_non_nt_for_test:
+                time.sleep(0.24)
+            return True, "blunder_double_take", drew
+        finally:
+            if acquired and lock is not None:
+                lock.release()
+
+    # 3) CANDIDATE REJECTION ("NO, not that" Head-Shake): point Cand #2 -> quick arrow -> horizontal shake -> wipe -> nod on Cand #1
+    if emote_id == "candidate_reject_shake":
+        if alt_move is None or not hasattr(alt_move, "from_square"):
+            return True, "calm_rest", False
+        drew = False
+        if allow_shapes_on_non_brilliant and callable(send_input) and float(secs_left or 0.0) >= ARROW_ENABLE_CLOCK_SEC:
+            alt_pair = [(str(alt_move.uci()[:2]), str(alt_move.uci()[2:4]))]
+            ok_alt, _r, _t = sketch_intent_arrows(
+                auto_player_cls, alt_pair, roi, flipped, secs_left=secs_left,
+                lichess_gate_enabled=lichess_gate_enabled, abort_check=abort_check,
+                on_safety_trip=on_safety_trip, allow_non_nt_for_test=allow_non_nt_for_test,
+                max_arrows=1, clear_with_left_click=False,
+            )
+            drew = bool(ok_alt)
+        acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+        if lock is not None and not acquired:
+            return drew, "candidate_reject_shake", drew
+        try:
+            ax, ay = auto_player_cls.square_to_screen_xy(alt_move.from_square, roi, flipped, jitter=0.08)
+            if is_point_in_board_bbox(ax, ay, roi):
+                auto_player_cls.smooth_move_to(ax, ay, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)
+                _replay_safe_points(
+                    auto_player_cls,
+                    build_head_shake_wiggle_path(ax, ay, amplitude_px=34.0, cycles=3, steps_per_cycle=5),
+                    roi, 0.013, abort_check, on_safety_trip, allow_non_nt_for_test,
+                )
+        finally:
+            if acquired and lock is not None:
+                lock.release()
+        # Neutral left-click wipes the rejected arrow cleanly
+        if drew and not (abort_check and abort_check()):
+            if allow_non_nt_for_test and callable(send_input):
+                try:
+                    send_input(0x0002)
+                finally:
+                    send_input(0x0004)
+                drew = False
+            else:
+                if clear_chesscom_arrows_left_click(auto_player_cls, roi, flipped=flipped, abort_check=abort_check):
+                    drew = False
+        # Confident vertical nod on Candidate #1
+        if primary_move is not None and hasattr(primary_move, "from_square") and not (abort_check and abort_check()):
+            acquired2 = bool(lock.acquire(blocking=False)) if lock is not None else False
+            if lock is None or acquired2:
+                try:
+                    px, py = auto_player_cls.square_to_screen_xy(primary_move.from_square, roi, flipped, jitter=0.08)
+                    if is_point_in_board_bbox(px, py, roi):
+                        auto_player_cls.smooth_move_to(px, py, 0.14, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)
+                        _replay_safe_points(
+                            auto_player_cls,
+                            build_nod_path(px, py, amplitude_px=18.0, cycles=2, steps_per_cycle=5),
+                            roi, 0.014, abort_check, on_safety_trip, allow_non_nt_for_test,
+                        )
+                finally:
+                    if acquired2 and lock is not None:
+                        lock.release()
+        return True, "candidate_reject_shake", drew
+
+    # 4) CHECK / KING DANGER POINTER: King -> attacker line of sight -> escape/block square
+    if emote_id == "check_danger_pointer":
+        acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+        if lock is not None and not acquired:
+            return False, "mouse_lock_busy", False
+        try:
+            k_sq = _resolve_sq(king_sq)
+            a_sq = _resolve_sq(attacker_sq)
+            e_sq = _resolve_sq(escape_sq) or (primary_move.to_square if (primary_move is not None and hasattr(primary_move, "to_square")) else None)
+            for idx_ck, (sq_item, dur_s) in enumerate(((k_sq, 0.09), (a_sq, 0.13), (e_sq, 0.12))):
+                if sq_item is None or (abort_check and abort_check()):
+                    continue
+                tx, ty = auto_player_cls.square_to_screen_xy(sq_item, roi, flipped, jitter=0.07)
+                if is_point_in_board_bbox(tx, ty, roi):
+                    auto_player_cls.smooth_move_to(tx, ty, dur_s, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)
+                    if idx_ck == 0:
+                        _replay_safe_points(
+                            auto_player_cls,
+                            build_head_shake_wiggle_path(tx, ty, amplitude_px=12.0, cycles=2, steps_per_cycle=4),
+                            roi, 0.010, abort_check, on_safety_trip, allow_non_nt_for_test,
+                        )
+                    if not allow_non_nt_for_test:
+                        time.sleep(0.08)
+            return True, "check_danger_pointer", False
+        finally:
+            if acquired and lock is not None:
+                lock.release()
+
+    # 5) TIME SCRAMBLE (< 28s urgent / < 12s panic): unmistakably frantic adrenaline tremor & snap-back flick
+    if emote_id == "time_scramble_jitter":
+        if primary_move is None or not hasattr(primary_move, "from_square"):
+            return True, "time_scramble_jitter", False
+        acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+        if lock is not None and not acquired:
+            return False, "mouse_lock_busy", False
+        try:
+            secs_now_em = float(secs_left or 0.0)
+            # Under 15s: instant move priority — zero alt flick or long jitter!
+            if secs_now_em < 15.0:
+                return True, "time_scramble_instant", False
+            sx, sy = auto_player_cls.square_to_screen_xy(primary_move.from_square, roi, flipped, jitter=0.08)
+            if not is_point_in_board_bbox(sx, sy, roi):
+                return False, "bbox_guard_scramble", False
+            auto_player_cls.smooth_move_to(sx, sy, 0.06, abort_check=abort_check, carry_inertia=True, allow_overshoot=True)
+            _replay_safe_points(
+                auto_player_cls,
+                build_panic_scramble_jitter_path(
+                    sx, sy,
+                    amplitude_px=12.5,
+                    cycles=2,
+                    steps_per_cycle=4,
+                ),
+                roi, 0.008, abort_check, on_safety_trip, allow_non_nt_for_test,
+            )
+            return True, "time_scramble_jitter", False
+        finally:
+            if acquired and lock is not None:
+                lock.release()
+
+    return True, "calm_rest", False
+
+
+def execute_post_move_celebration_swirl(
+    auto_player_cls,
+    target_square,
+    roi: dict,
+    flipped: bool,
+    *,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+) -> bool:
+    """Tiny celebratory cursor swirl after dropping a forced mate or brilliant tactic."""
+    if not allow_non_nt_for_test and os.name != "nt":
+        return False
+    if not isinstance(roi, dict) or roi.get("width", 0) < 120 or target_square is None:
+        return False
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+    acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+    if lock is not None and not acquired:
+        return False
+    try:
+        cx, cy = auto_player_cls.square_to_screen_xy(target_square, roi, flipped, jitter=0.04)
+        if not is_point_in_board_bbox(cx, cy, roi):
+            return False
+        pts = build_victory_swirl_path(cx, cy, radius_px=38.0, loops=2.0, steps=24)
+        return _replay_safe_points(auto_player_cls, pts, roi, 0.012, abort_check, on_safety_trip, allow_non_nt_for_test)
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+def point_at_commentary_square(
+    auto_player_cls,
+    square_name: str,
+    roi: dict,
+    flipped: bool,
+    *,
+    circle_with_right_click: bool = False,
+    secs_left: float = 180.0,
+    lichess_gate_enabled: bool = False,
+    abort_check=None,
+    on_safety_trip=None,
+    allow_non_nt_for_test: bool = False,
+) -> bool:
+    """
+    Dialogue-synchronized 'Show & Tell': point cursor (or right-click circle)
+    at the exact square mentioned by Shiro's live commentary.
+    """
+    if lichess_gate_enabled:
+        return False
+    if not allow_non_nt_for_test and os.name != "nt":
+        return False
+    sq_clean = str(square_name or "").strip().lower()
+    if len(sq_clean) != 2 or not isinstance(roi, dict) or roi.get("width", 0) < 120:
+        return False
+    try:
+        sq_obj = chess.parse_square(sq_clean) if (chess is not None and hasattr(chess, "parse_square")) else sq_clean
+    except Exception:
+        return False
+    lock = getattr(auto_player_cls, "_mouse_lock", None) or _OS_MOUSE_ACTING_LOCK
+    acquired = bool(lock.acquire(blocking=False)) if lock is not None else False
+    if lock is not None and not acquired:
+        return False
+    try:
+        tx, ty = auto_player_cls.square_to_screen_xy(sq_obj, roi, flipped, jitter=0.06)
+        if not is_point_in_board_bbox(tx, ty, roi):
+            return False
+        if not bool(auto_player_cls.smooth_move_to(tx, ty, 0.16, abort_check=abort_check, carry_inertia=True, allow_overshoot=False)):
+            return False
+        send_input = getattr(auto_player_cls, "_send_mouse_input", None)
+        if circle_with_right_click and callable(send_input) and float(secs_left or 0.0) >= ARROW_ENABLE_CLOCK_SEC:
+            _pulse_right_click_circle(
+                auto_player_cls, tx, ty, send_input, count=1, hold_s=0.032, gap_s=0.05,
+                abort_check=abort_check, allow_non_nt_for_test=allow_non_nt_for_test,
+            )
+        return True
+    finally:
+        if acquired and lock is not None:
+            lock.release()
+
+
+
+def gaussian_square_landing(
+    square_center: tuple[float, float],
+    square_px: float,
+    jitter: float = 0.14,
+    rng: random.Random | None = None,
+) -> tuple[int, int]:
+    """Return a Gaussian off-center landing point inside a square (never dead-center every move)."""
+    r = rng if rng is not None else random
+    lim = max(2.0, float(square_px) * 0.24)
+    ox = max(-lim, min(lim, r.gauss(0.0, float(square_px) * float(jitter))))
+    oy = max(-lim, min(lim, r.gauss(0.0, float(square_px) * float(jitter))))
+    return (int(round(square_center[0] + ox)), int(round(square_center[1] + oy)))
+
+
+def generate_windmouse_turbulent_path(
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+    *,
+    gravity: float = 9.0,
+    wind: float = 3.4,
+    max_step: float = 16.5,
+    target_area: float = 14.0,
+    time_scramble: bool = False,
+    allow_overshoot: bool = True,
+    rng: random.Random | None = None,
+) -> list[tuple[int, int]]:
+    """
+    WindMouse physics path (gravity + turbulent wind drift + damped deceleration)
+    with slight overshoot + corrective settle on medium/long fast sweeps.
+    """
+    r = rng if rng is not None else random
+    dx_total = float(tx - sx)
+    dy_total = float(ty - sy)
+    total_dist = math.hypot(dx_total, dy_total)
+    if total_dist < 2.5:
+        return [(int(round(tx)), int(round(ty)))]
+
+    g = 13.5 if time_scramble else float(gravity)
+    w_base = 1.6 if time_scramble else float(wind)
+    ms = 26.0 if time_scramble else float(max_step)
+    do_over = (not time_scramble) and allow_overshoot and total_dist >= 160.0 and r.random() < 0.38
+    ux = dx_total / total_dist
+    uy = dy_total / total_dist
+    over_d = min(18.0, total_dist * r.uniform(0.025, 0.05)) if do_over else 0.0
+    aim_x = tx + ux * over_d
+    aim_y = ty + uy * over_d
+
+    cur_x, cur_y = float(sx), float(sy)
+    vx = vy = wx = wy = 0.0
+    sqrt3 = math.sqrt(3.0)
+    sqrt5 = math.sqrt(5.0)
+    pts: list[tuple[int, int]] = [(int(round(sx)), int(round(sy)))]
+
+    for _ in range(96):
+        dist = math.hypot(aim_x - cur_x, aim_y - cur_y)
+        if dist < 1.8:
+            break
+        w_mag = min(w_base, dist)
+        if dist >= target_area:
+            wx = wx / sqrt3 + (2.0 * r.random() - 1.0) * w_mag / sqrt5
+            wy = wy / sqrt3 + (2.0 * r.random() - 1.0) * w_mag / sqrt5
+        else:
+            wx /= sqrt3
+            wy /= sqrt3
+            ms = (3.0 + r.random() * 3.0) if ms < 3.0 else (ms / sqrt5)
+        vx += wx + g * (aim_x - cur_x) / dist
+        vy += wy + g * (aim_y - cur_y) / dist
+        v_mag = math.hypot(vx, vy)
+        if v_mag > ms:
+            clip = ms * 0.5 + r.random() * (ms * 0.5)
+            vx = (vx / v_mag) * clip
+            vy = (vy / v_mag) * clip
+        cur_x += vx
+        cur_y += vy
+        pts.append((int(round(cur_x)), int(round(cur_y))))
+
+    if do_over:
+        for s in range(1, 6):
+            u = s / 5.0
+            ease = 1.0 - (1.0 - u) * (1.0 - u)
+            pts.append((int(round(cur_x + (tx - cur_x) * ease)), int(round(cur_y + (ty - cur_y) * ease))))
+    pts[-1] = (int(round(tx)), int(round(ty)))
+    return pts
 
 
 def install_ballistic_mouse_upgrade(auto_player_cls):

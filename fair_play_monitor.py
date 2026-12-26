@@ -24,14 +24,14 @@ FULL_CONFIDENCE_SAMPLES = 18
 MAX_CPL_CLAMP = 600
 TIME_BUCKET_EDGES_SEC: tuple[float, ...] = (0.6, 1.2, 2.0, 3.2, 5.0, 8.0, 14.0, 25.0)
 
-IRWIN_BIAS = -2.55
-IRWIN_W_TOP1 = 5.2
-IRWIN_W_TOP3 = 1.4
-IRWIN_W_ACPL = 1.25
-IRWIN_W_ZERO_LOSS = 2.1
-IRWIN_W_CRITICAL = 2.4
-IRWIN_W_STREAK = 0.28
-IRWIN_W_LOW_CLOCK = 0.65
+IRWIN_BIAS = -0.4801
+IRWIN_W_TOP1 = 1.3317
+IRWIN_W_TOP3 = 2.3826
+IRWIN_W_ACPL = 0.0339
+IRWIN_W_ZERO_LOSS = 0.0452
+IRWIN_W_CRITICAL = 0.5144
+IRWIN_W_STREAK = 0.1316
+IRWIN_W_LOW_CLOCK = 0.2645
 
 KALADIN_BIAS = -2.35
 KALADIN_W_FLAT = 3.1
@@ -39,8 +39,15 @@ KALADIN_W_CADENCE = 1.9
 KALADIN_W_ENTROPY = 1.0
 KALADIN_W_SHIFT = 1.35
 
-FUSION_IRWIN_WEIGHT = 0.66
-FUSION_KALADIN_WEIGHT = 0.34
+FUSION_IRWIN_WEIGHT = 0.85
+FUSION_KALADIN_WEIGHT = 0.15
+SYNERGY_MIN_COMPLEXITY = 0.42
+SYNERGY_MIN_GAP_CP = 35
+SYNERGY_GAP_SCALE_CP = 120
+SYNERGY_FAST_THRESHOLD_SEC = 2.8
+SYNERGY_SPEED_RATIO_REF = 0.72
+SYNERGY_FUSION_WEIGHT = 0.18
+SYNERGY_ALERT_THRESHOLD = 40
 RISK_HIGH_THRESHOLD = 72
 RISK_ELEVATED_THRESHOLD = 54
 RISK_MODERATE_THRESHOLD = 36
@@ -141,6 +148,15 @@ class FairPlayMoveSample:
     is_book: bool = False
     is_recapture: bool = False
     in_check: bool = False
+    complexity: float | None = None
+    is_critical: bool | None = None
+    is_forced: bool | None = None
+    is_mate_in_1: bool = False
+    top1_uniqueness: float | None = None
+    has_timing_snapshot: bool = False
+
+
+MoveFeatureSnapshot = FairPlayMoveSample
 
 
 def _compute_position_complexity(sample: FairPlayMoveSample) -> float:
@@ -168,6 +184,112 @@ def _is_critical_sample(sample: FairPlayMoveSample) -> bool:
         return False
     ph = str(sample.phase or "MIDDLEGAME").upper()
     return sample.pv1_gap_cp >= 70 or (sample.tension >= 0.45 and ph != "OPENING")
+
+
+def _compute_top1_uniqueness(sample: FairPlayMoveSample, is_forced: bool) -> float:
+    if sample.is_book or sample.is_recapture or is_forced or sample.legal_move_count < 4:
+        return 0.0
+    is_top1 = (
+        (sample.pv_rank == 1)
+        if sample.pv_rank is not None
+        else (_clamp(sample.cp_loss, 0.0, float(MAX_CPL_CLAMP)) <= 3.0)
+    )
+    if not is_top1:
+        return 0.0
+    gap_norm = _clamp((sample.pv1_gap_cp - 15.0) / float(SYNERGY_GAP_SCALE_CP), 0.0, 1.0)
+    ten_norm = _clamp((sample.tension - 0.35) / 0.55, 0.0, 1.0) if sample.tension >= 0.55 else 0.0
+    return _round_to(_clamp(max(gap_norm, ten_norm), 0.0, 1.0), 4)
+
+
+def build_move_feature_snapshot(
+    sample: FairPlayMoveSample,
+    explicit_has_timing: bool | None = None,
+) -> FairPlayMoveSample:
+    """Phase 1: Single-pass O(1) MoveFeatureSnapshot extractor matching TS 1:1."""
+    legal_cnt = max(1, _js_round(sample.legal_move_count or 1))
+    tension = _clamp(sample.tension, 0.0, 1.0)
+    cp_loss = _clamp(sample.cp_loss, 0.0, float(MAX_CPL_CLAMP))
+    ep_loss = _clamp(sample.ep_loss, 0.0, 1.0)
+    pv1_gap = float(max(0.0, sample.pv1_gap_cp)) if math.isfinite(sample.pv1_gap_cp) else 0.0
+    think_ms = _clamp(sample.think_time_ms, 0.0, 180000.0) if math.isfinite(sample.think_time_ms) else 0.0
+    clk_left = _clamp(sample.clock_secs_left, 0.0, 36000.0) if math.isfinite(sample.clock_secs_left) else 180.0
+    is_forced = bool(sample.is_forced) if sample.is_forced is not None else (legal_cnt <= 1)
+    is_mate_1 = bool(sample.is_mate_in_1) or (str(sample.san or "").endswith("#") and cp_loss <= 1.0)
+    norm = FairPlayMoveSample(
+        ply=int(sample.ply),
+        move_number=int(sample.move_number),
+        side=str(sample.side),
+        san=str(sample.san),
+        uci=str(sample.uci),
+        think_time_ms=think_ms,
+        clock_secs_left=clk_left,
+        phase=str(sample.phase or "MIDDLEGAME").upper(),
+        legal_move_count=legal_cnt,
+        tension=tension,
+        pv_rank=sample.pv_rank,
+        cp_loss=cp_loss,
+        ep_loss=ep_loss,
+        pv1_gap_cp=pv1_gap,
+        is_book=bool(sample.is_book),
+        is_recapture=bool(sample.is_recapture),
+        in_check=bool(sample.in_check),
+        is_forced=is_forced,
+        is_mate_in_1=is_mate_1,
+    )
+    comp = (
+        _round_to(_clamp(sample.complexity, 0.0, 1.25), 4)
+        if (sample.complexity is not None and math.isfinite(sample.complexity))
+        else _round_to(_compute_position_complexity(norm), 4)
+    )
+    is_crit = bool(sample.is_critical) if sample.is_critical is not None else _is_critical_sample(norm)
+    has_tim = (
+        (bool(explicit_has_timing) and think_ms > 0.0)
+        if explicit_has_timing is not None
+        else (bool(sample.has_timing_snapshot) and think_ms > 0.0)
+    )
+    t1_uniq = (
+        _round_to(_clamp(sample.top1_uniqueness, 0.0, 1.0), 4)
+        if (sample.top1_uniqueness is not None and math.isfinite(sample.top1_uniqueness))
+        else _compute_top1_uniqueness(norm, is_forced)
+    )
+    norm.complexity = comp
+    norm.is_critical = is_crit
+    norm.has_timing_snapshot = has_tim
+    norm.top1_uniqueness = t1_uniq
+    return norm
+
+
+def compute_instant_synergy(snap: FairPlayMoveSample, routine_mean_sec: float) -> float:
+    """Instantaneous complexity x top1_uniqueness x speed_anomaly score [0..1]."""
+    if (
+        (not snap.has_timing_snapshot)
+        or snap.is_book
+        or snap.is_recapture
+        or bool(snap.is_forced)
+        or bool(snap.is_mate_in_1)
+        or snap.legal_move_count < 4
+    ):
+        return 0.0
+    comp = float(snap.complexity or 0.0)
+    if comp < SYNERGY_MIN_COMPLEXITY:
+        return 0.0
+    _snap_is_top1 = (snap.pv_rank == 1) if snap.pv_rank is not None else (snap.cp_loss <= 3.0)
+    if (not _snap_is_top1) or snap.cp_loss > 12.0:
+        return 0.0
+    if snap.pv1_gap_cp < SYNERGY_MIN_GAP_CP and snap.tension < 0.55:
+        return 0.0
+
+    comp_norm = _clamp((comp - SYNERGY_MIN_COMPLEXITY) / (1.05 - SYNERGY_MIN_COMPLEXITY), 0.0, 1.0)
+    uniq_norm = _clamp(float(snap.top1_uniqueness or 0.0), 0.0, 1.0)
+    if comp_norm <= 0.0 or uniq_norm <= 0.0:
+        return 0.0
+
+    think_sec = _clamp(snap.think_time_ms / 1000.0, 0.05, 180.0)
+    abs_speed = _clamp((SYNERGY_FAST_THRESHOLD_SEC - think_sec) / (SYNERGY_FAST_THRESHOLD_SEC - 0.35), 0.0, 1.0)
+    rel_speed = _clamp((SYNERGY_SPEED_RATIO_REF - think_sec / routine_mean_sec) / 0.55, 0.0, 1.0) if routine_mean_sec > 0.25 else 0.0
+    flat_crit = 0.55 if (routine_mean_sec >= 1.5 and abs(think_sec - routine_mean_sec) <= 0.45 and comp >= 0.72) else 0.0
+    speed_anom = _clamp(max(abs_speed, rel_speed, flat_crit), 0.0, 1.0)
+    return _round_to(_clamp(comp_norm * uniq_norm * speed_anom, 0.0, 1.0), 4)
 
 
 def _compute_cadence_cluster_ratio(times_sec: Sequence[float]) -> float:
@@ -263,6 +385,10 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
                 "midGameAccuracyJump": 0.0,
                 "midGameTempoDrop": 0.0,
             },
+            "irwinKaladinSynergyScore": 0,
+            "synergyHits": 0,
+            "synergyTriggered": False,
+            "hasSnapshotData": False,
             "flags": [],
             "summary": "Chưa đủ nước đi ngoài khai cuộc để đánh giá Fair-Play.",
         }
@@ -286,7 +412,7 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         cpl = _clamp(s.cp_loss, 0.0, float(MAX_CPL_CLAMP))
         cpls.append(cpl)
         ep_losses.append(_clamp(s.ep_loss, 0.0, 1.0))
-        is_top1 = (s.pv_rank == 1) or (cpl <= 3.0)
+        is_top1 = (s.pv_rank == 1) if s.pv_rank is not None else (cpl <= 3.0)
         is_top2 = (s.pv_rank <= 2) if s.pv_rank is not None else (cpl <= 18.0)
         is_top3 = (s.pv_rank <= 3) if s.pv_rank is not None else (cpl <= 35.0)
 
@@ -304,7 +430,7 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         if cpl <= 8.0:
             zero_loss_hits += 1
 
-        if _is_critical_sample(s):
+        if bool(s.is_critical) if s.is_critical is not None else _is_critical_sample(s):
             crit_total += 1
             if is_top1:
                 crit_top1 += 1
@@ -362,8 +488,8 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         split = eff_count // 2
         first = eff[:split]
         second = eff[split:]
-        r1 = sum(1 for s in first if (s.pv_rank == 1 or s.cp_loss <= 3.0)) / float(max(1, len(first)))
-        r2 = sum(1 for s in second if (s.pv_rank == 1 or s.cp_loss <= 3.0)) / float(max(1, len(second)))
+        r1 = sum(1 for s in first if ((s.pv_rank == 1) if s.pv_rank is not None else (s.cp_loss <= 3.0))) / float(max(1, len(first)))
+        r2 = sum(1 for s in second if ((s.pv_rank == 1) if s.pv_rank is not None else (s.cp_loss <= 3.0))) / float(max(1, len(second)))
         mid_game_acc_jump = r2 - r1
 
         t1 = [_clamp(s.think_time_ms / 1000.0, 0.05, 180.0) for s in first]
@@ -387,13 +513,36 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
         else 12
     )
 
-    # 3. Hybrid Meta-Fusion with Confidence Dampening
+    # 3. Joint Non-Linear Irwin x Kaladin Cross-Interaction & Meta-Fusion
+    snap_eff = [
+        s if (s.complexity is not None and s.top1_uniqueness is not None) else build_move_feature_snapshot(s)
+        for s in eff
+    ]
+    routine_times = [
+        _clamp(s.think_time_ms / 1000.0, 0.05, 180.0)
+        for s in snap_eff
+        if s.has_timing_snapshot and float(s.complexity or 0.0) < 0.72
+    ]
+    routine_mean_sec = _mean(routine_times) if len(routine_times) >= 2 else (mean_think_sec if len(t_samples) >= 3 else 0.0)
+    has_snapshot_data = any(s.has_timing_snapshot for s in snap_eff)
+    synergy_score = 0
+    synergy_hits = 0
+    if has_snapshot_data:
+        inst_scores = [compute_instant_synergy(s, routine_mean_sec) for s in snap_eff]
+        synergy_hits = sum(1 for v in inst_scores if v >= 0.35)
+        mean_inst = _mean(inst_scores)
+        top3_mean = _mean(sorted(inst_scores, reverse=True)[:3])
+        raw_syn = _clamp(mean_inst * 1.45 + top3_mean * 0.72 + min(0.35, synergy_hits * 0.08), 0.0, 1.0)
+        synergy_score = _js_round(raw_syn * 100.0)
+    synergy_triggered = has_snapshot_data and synergy_score >= SYNERGY_ALERT_THRESHOLD
+
     synergy_bonus = (
         min(18.0, ((irwin_score - 50) * (kaladin_score - 45)) / 140.0)
         if (irwin_score >= 60 and kaladin_score >= 55)
         else 0.0
     )
-    raw_composite = irwin_score * FUSION_IRWIN_WEIGHT + kaladin_score * FUSION_KALADIN_WEIGHT + synergy_bonus
+    cross_term = (synergy_score / 100.0) * (SYNERGY_FUSION_WEIGHT * 100.0) if has_snapshot_data else 0.0
+    raw_composite = irwin_score * FUSION_IRWIN_WEIGHT + kaladin_score * FUSION_KALADIN_WEIGHT + synergy_bonus + cross_term
     dampened = raw_composite * (0.35 + 0.65 * confidence)
     suspicion_score = _js_round(_clamp(dampened, 0.0, 100.0))
     human_likeness_score = 100 - suspicion_score
@@ -483,6 +632,14 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
             "label": "Quá chính xác khi cạn giờ (<15s)",
             "detail": f"{_js_round(low_clock_top1_rate * 100)}% Top-1 trong áp lực đồng hồ.",
         })
+    if synergy_triggered:
+        flags.append({
+            "code": "CRITICAL_SPEED_SYNERGY",
+            "source": "hybrid",
+            "severity": "high" if synergy_score >= 65 else "warn",
+            "label": "Tương tác PV1 × Tốc độ bất thường",
+            "detail": f"Synergy {synergy_score}/100 ({synergy_hits} nước phức tạp đi đúng duy nhất quá nhanh).",
+        })
 
     if risk_level == "INSUFFICIENT_DATA":
         summary = f"Đang thu thập mẫu ({eff_count}/{MIN_SAMPLES_FOR_VERDICT} nước ngoài khai cuộc)."
@@ -530,6 +687,10 @@ def _evaluate_side(side: str, acc: _SideAccumulator) -> dict[str, Any]:
             "midGameAccuracyJump": _round_to(mid_game_acc_jump, 3),
             "midGameTempoDrop": _round_to(mid_game_tempo_drop, 3),
         },
+        "irwinKaladinSynergyScore": synergy_score,
+        "synergyHits": synergy_hits,
+        "synergyTriggered": synergy_triggered,
+        "hasSnapshotData": has_snapshot_data,
         "flags": flags,
         "summary": summary,
     }
@@ -578,6 +739,12 @@ class FairPlayMonitor:
                 is_book=bool(sample.get("is_book", sample.get("isBook", False))),
                 is_recapture=bool(sample.get("is_recapture", sample.get("isRecapture", False))),
                 in_check=bool(sample.get("in_check", sample.get("inCheck", False))),
+                complexity=sample.get("complexity"),
+                is_critical=sample.get("is_critical", sample.get("isCritical")),
+                is_forced=sample.get("is_forced", sample.get("isForced")),
+                is_mate_in_1=bool(sample.get("is_mate_in_1", sample.get("isMateIn1", False))),
+                top1_uniqueness=sample.get("top1_uniqueness", sample.get("top1Uniqueness")),
+                has_timing_snapshot=bool(sample.get("has_timing_snapshot", sample.get("hasTimingSnapshot", False))),
             )
         else:
             s = sample
@@ -587,7 +754,7 @@ class FairPlayMonitor:
             return self.snapshot()
         acc.all.append(s)
 
-        is_forced = s.legal_move_count <= 1
+        is_forced = bool(s.is_forced) if s.is_forced is not None else (s.legal_move_count <= 1)
         if (not s.is_book) and (not is_forced):
             acc.effective.append(s)
         if (not is_forced) and s.think_time_ms > 0.0 and math.isfinite(s.think_time_ms):
@@ -642,6 +809,7 @@ def build_fair_play_sample_from_analysis(
     candidates: Sequence[dict[str, Any]],
     cp_loss_pawns: float,
     ep_loss: float,
+    is_mate_in_1: bool = False,
 ) -> FairPlayMoveSample:
     pv_rank: int | None = None
     for idx, c in enumerate(candidates):
@@ -657,22 +825,26 @@ def build_fair_play_sample_from_analysis(
         e1 = float(c1.get("myEval", 0.0) if isinstance(c1, dict) else getattr(c1, "eval_white", 0.0))
         pv1_gap_cp = float(max(0, _js_round(abs(e0 - e1) * 100.0)))
 
-    return FairPlayMoveSample(
-        ply=int(ply),
-        move_number=int(move_number),
-        side=str(side),
-        san=str(san),
-        uci=str(uci),
-        think_time_ms=float(max(50, _js_round(think_time_ms))),
-        clock_secs_left=float(max(0.0, clock_secs_left)) if math.isfinite(clock_secs_left) else 180.0,
-        phase=str(phase).upper(),
-        legal_move_count=max(1, int(legal_move_count)),
-        tension=_clamp(tension, 0.0, 1.0),
-        pv_rank=pv_rank,
-        cp_loss=float(max(0, _js_round(cp_loss_pawns * 100.0))),
-        ep_loss=_clamp(ep_loss, 0.0, 1.0),
-        pv1_gap_cp=pv1_gap_cp,
-        is_book=bool(is_book),
-        is_recapture=bool(is_recapture),
-        in_check=bool(in_check),
+    return build_move_feature_snapshot(
+        FairPlayMoveSample(
+            ply=int(ply),
+            move_number=int(move_number),
+            side=str(side),
+            san=str(san),
+            uci=str(uci),
+            think_time_ms=float(max(50, _js_round(think_time_ms))),
+            clock_secs_left=float(max(0.0, clock_secs_left)) if math.isfinite(clock_secs_left) else 180.0,
+            phase=str(phase).upper(),
+            legal_move_count=max(1, int(legal_move_count)),
+            tension=_clamp(tension, 0.0, 1.0),
+            pv_rank=pv_rank,
+            cp_loss=float(max(0, _js_round(cp_loss_pawns * 100.0))),
+            ep_loss=_clamp(ep_loss, 0.0, 1.0),
+            pv1_gap_cp=pv1_gap_cp,
+            is_book=bool(is_book),
+            is_recapture=bool(is_recapture),
+            in_check=bool(in_check),
+            is_mate_in_1=bool(is_mate_in_1),
+        ),
+        explicit_has_timing=True,
     )

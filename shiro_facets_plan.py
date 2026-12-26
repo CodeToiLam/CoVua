@@ -1171,7 +1171,7 @@ def format_bond_memory_block(relationship: dict[str, Any], memory: Optional[dict
     return bond_part
 
 
-_KATANA_TAG_TOKEN_RE = re.compile(r"(\[(?:/)?(?:shake|wave|glitch|whisper|accent|fast|slow)\]|\[pause\]|\[HESITATE\])", re.IGNORECASE)
+_KATANA_TAG_TOKEN_RE = re.compile(r"(\[(?:/)?(?:shake|wave|glitch|slam|whisper|accent|fast|slow)\]|\[pause\]|\[HESITATE\])", re.IGNORECASE)
 
 
 def strip_dialogue_tags(text: str) -> str:
@@ -1219,10 +1219,10 @@ def parse_dialogue_tags(text: str) -> list[dict[str, str]]:
                     speed_stack.pop(idx)
                     break
             continue
-        if low in ("[shake]", "[wave]", "[glitch]", "[whisper]", "[accent]"):
+        if low in ("[shake]", "[wave]", "[glitch]", "[slam]", "[whisper]", "[accent]"):
             stack.append(low[1:-1])
             continue
-        if low in ("[/shake]", "[/wave]", "[/glitch]", "[/whisper]", "[/accent]"):
+        if low in ("[/shake]", "[/wave]", "[/glitch]", "[/slam]", "[/whisper]", "[/accent]"):
             closing = low[2:-1]
             if closing in stack:
                 # Pop back to matching tag safely
@@ -2148,6 +2148,94 @@ def db_grade_weakness_puzzle(
         "solved": bool(solved),
         "roast": roast,
     }
+
+
+def build_chained_pv_arrows(
+    board: Any,
+    seed_pv_uci: Optional[list[str]] = None,
+    *,
+    max_plies: int = 6,
+    facet: str = FACET_TRICKSTER,
+) -> dict[str, Any]:
+    """
+    Build a coherent 4-6 ply connected variation chain (alternating our move ->
+    opponent reply -> follow-up) plus focal target circle squares for Desktop
+    BoardCanvasOverlay so desktop matches Web streamer-style calculation arrows.
+    """
+    cap = max(4, min(6, int(max_plies or 6)))
+    if board is None:
+        return {"arrows": [], "circles": [], "summary_san": ""}
+    arrows: list[dict[str, Any]] = []
+    circles: list[dict[str, str]] = []
+    sans: list[str] = []
+    seeds = [str(u or "").strip().lower() for u in (seed_pv_uci or []) if str(u or "").strip()]
+    sim = board.copy(stack=False)
+    our_turn = sim.turn
+    seen_undir: dict[str, int] = {}
+
+    for ply in range(cap):
+        if sim.is_game_over():
+            break
+        chosen = None
+        if ply < len(seeds):
+            try:
+                import chess  # type: ignore
+                mv_c = chess.Move.from_uci(seeds[ply])
+                if mv_c in sim.legal_moves:
+                    chosen = mv_c
+            except Exception:
+                chosen = None
+        if chosen is None:
+            chosen = _heuristic_pick_reply(sim)
+        if chosen is None:
+            break
+        is_us = sim.turn == our_turn
+        try:
+            san = sim.san(chosen)
+        except Exception:
+            san = chosen.uci()
+        uci = chosen.uci()
+        from_sq = uci[:2]
+        to_sq = uci[2:4]
+        is_cap = bool(sim.is_capture(chosen))
+        sim.push(chosen)
+        is_chk = bool(sim.is_check())
+        key = "-".join(sorted((from_sq, to_sq)))
+        occ = seen_undir.get(key, 0)
+        seen_undir[key] = occ + 1
+        curve_off = 0 if occ == 0 else (22 if occ % 2 == 1 else -22)
+        if is_us:
+            color = "#EF4444" if (facet == FACET_YANDERE_BERSERK or is_chk) else "#F59E0B"
+            dashed = False
+        else:
+            color = "#FB7185"
+            dashed = True
+        arrows.append({
+            "move": chosen,
+            "from": from_sq,
+            "to": to_sq,
+            "side": "shiro" if is_us else "opponent",
+            "step": ply + 1,
+            "san": san,
+            "color": color,
+            "dashed": dashed,
+            "is_capture": is_cap,
+            "is_check": is_chk,
+            "curve_offset": curve_off,
+        })
+        sans.append(san)
+
+    if arrows:
+        circles.append({"sq": arrows[0]["to"], "color": arrows[0]["color"], "kind": "target"})
+        last_to = arrows[-1]["to"]
+        if last_to != arrows[0]["to"]:
+            circles.append({"sq": last_to, "color": "#FB7185", "kind": "threat"})
+    return {
+        "arrows": arrows,
+        "circles": circles,
+        "summary_san": " → ".join(sans),
+    }
+
 
 
 

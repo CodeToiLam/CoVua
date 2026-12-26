@@ -340,10 +340,146 @@ class ShiroCommentaryDirector:
         )
 
 
-def build_v47_system_prompt(*, lang: str = "en", tier: str = "CASUAL_PRO", facet: str = "TRICKSTER") -> str:
+def select_rotated_few_shot(
+    *,
+    lang: str = "en",
+    tier: str = "CASUAL_PRO",
+    facet: str = "TRICKSTER",
+    rotation_seed: int = 1,
+    max_examples: int = 4,
+) -> list[dict[str, Any]]:
     l_key = "vi" if lang == "vi" else "en"
     f_key = normalize_commentary_facet(facet)
-    examples = SHIRO_DIALOGUE_BANK_V47["fewShot"][l_key]
+    pool = list(SHIRO_DIALOGUE_BANK_V47["fewShot"][l_key])
+    k = max(1, min(len(pool), int(max_examples)))
+    s = (int(rotation_seed) & 0xFFFFFFFF) or 1
+    for i in range(len(pool) - 1, 0, -1):
+        s = (s * 1664525 + 1013904223) & 0xFFFFFFFF
+        j = int((s / 4294967296.0) * (i + 1)) % (i + 1)
+        pool[i], pool[j] = pool[j], pool[i]
+    scored = [
+        ((2 if ex.get("tier") == tier else 0) + (1 if ex.get("facet") == f_key else 0), idx, ex)
+        for idx, ex in enumerate(pool)
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in scored[:k]]
+
+
+import re as _re
+
+_CHESS_SAN_RE = _re.compile(
+    r"\b(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?|[a-h]x[a-h][1-8](?:=[QRBN])?[+#]?|[a-h][1-8](?:=[QRBN])?[+#])\b"
+)
+_HYPE_WORD_RE = _re.compile(
+    r"\b(checkmate|mate in \d+|blunder|free queen|hanging|brilliant|gotcha|no escape|check!|chiếu hết|chiếu|bắt đôi|treo quân|dâng hậu|lật kèo|!!)([!?]*)",
+    _re.IGNORECASE,
+)
+_EXISTING_TAG_RE = _re.compile(r"\[(?:shake|wave|glitch|slam|whisper|accent|fast|slow|pause)\]", _re.IGNORECASE)
+
+
+def auto_inject_katana_tags(
+    text: str,
+    facet: str = "TRICKSTER",
+    *,
+    tier: str = "",
+    event_kind: str = "quiet",
+) -> str:
+    """
+    Mirror of TS autoInjectKatanaTags() for LOCAL Desktop Coach Bubble only
+    (NEVER used for Lichess public chat, which must call strip_dialogue_tags()).
+    """
+    raw = str(text or "").strip()
+    if not raw or _EXISTING_TAG_RE.search(raw):
+        return raw
+
+    f_norm = normalize_commentary_facet(facet)
+    is_overdrive = str(tier or "").upper() == "OVERDRIVE_HYPE" or f_norm == "YANDERE_BERSERK"
+    ev_low = str(event_kind or "quiet").strip().lower()
+    is_peak = bool(is_overdrive or ev_low in ("blunder", "check", "mate", "sweet_trap", "interrupt"))
+
+    # Routine / quiet lines: clean white typewriter text, at most 1 subtle [accent] on a SAN move.
+    # NEVER inject [slow], [pause], [wave], [shake], or [glitch] onto ordinary conversation!
+    if not is_peak:
+        m_san = _CHESS_SAN_RE.search(raw)
+        if m_san:
+            val = m_san.group(0)
+            if val.endswith("#"):
+                return raw[: m_san.start()] + f"[slam]{val}[/slam]" + raw[m_san.end() :]
+            return raw[: m_san.start()] + f"[accent]{val}[/accent]" + raw[m_san.end() :]
+        if "!!" in raw or "checkmate" in raw.lower() or "chiếu hết" in raw.lower():
+            m_h = _HYPE_WORD_RE.search(raw)
+            if m_h:
+                val = m_h.group(0)
+                return raw[: m_h.start()] + f"[slam]{val}[/slam]" + raw[m_h.end() :]
+        return raw
+
+    hits = [0]
+
+    def _repl_hype(m: _re.Match[str]) -> str:
+        hits[0] += 1
+        val = m.group(0)
+        if hits[0] > 2:
+            return val
+        if any(k in val.lower() for k in ("checkmate", "chiếu hết", "free queen", "dâng hậu", "!!")):
+            return f"[slam]{val}[/slam]"
+        if is_overdrive or ev_low in ("blunder", "check") or "blunder" in val.lower():
+            return f"[shake]{val}[/shake]"
+        return f"[accent]{val}[/accent]"
+
+    styled = _HYPE_WORD_RE.sub(_repl_hype, raw)
+
+    san_done = [False]
+
+    def _repl_san(m: _re.Match[str]) -> str:
+        val = m.group(0)
+        if san_done[0] or f"[shake]{val}[/shake]" in styled or f"[slam]{val}[/slam]" in styled or f"[accent]{val}[/accent]" in styled:
+            return val
+        san_done[0] = True
+        if val.endswith("#"):
+            return f"[slam]{val}[/slam]"
+        if val.endswith("+"):
+            return f"[shake]{val}[/shake]"
+        return f"[accent]{val}[/accent]"
+
+    styled = _CHESS_SAN_RE.sub(_repl_san, styled)
+    if _EXISTING_TAG_RE.search(styled):
+        if is_overdrive and "[pause]" not in styled and "! " in styled:
+            styled = styled.replace("! ", "! [pause] ", 1)
+        if (is_overdrive or ev_low in ("blunder", "check")) and "[slow]" not in styled:
+            m_lead = _re.match(r"^([^\[,!?.]{6,26}?)\s+(\[(?:shake|slam)\])", styled)
+            if m_lead:
+                styled = f"[slow]{m_lead.group(1)}[/slow] [pause] {styled[m_lead.start(2):]}"
+        return styled
+
+    # Multi-effect emotional combo reserved strictly for genuine peak moments
+    words = raw.split()
+    if len(words) >= 6:
+        return f"[slow]{' '.join(words[:2])}[/slow] [pause] [shake]{' '.join(words[2:4])}[/shake] [fast]{' '.join(words[4:])}[/fast]"
+    if len(words) >= 4:
+        return f"[shake]{' '.join(words[:2])}[/shake] [pause] [fast]{' '.join(words[2:])}[/fast]"
+    return f"[shake]{raw}[/shake]"
+
+
+def build_v47_system_prompt(
+    *,
+    lang: str = "en",
+    tier: str = "CASUAL_PRO",
+    facet: str = "TRICKSTER",
+    rotation_seed: Optional[int] = None,
+    max_examples: int = 4,
+) -> str:
+    l_key = "vi" if lang == "vi" else "en"
+    f_key = normalize_commentary_facet(facet)
+    if rotation_seed is not None:
+        examples = select_rotated_few_shot(
+            lang=l_key,
+            tier=tier,
+            facet=f_key,
+            rotation_seed=rotation_seed,
+            max_examples=max_examples,
+        )
+    else:
+        examples = SHIRO_DIALOGUE_BANK_V47["fewShot"][l_key]
     ex_lines = "\n".join(f"[{e['tier']} | {e['facet']}] {e['fact']} -> {e['reply']}" for e in examples)
 
     if l_key == "vi":

@@ -58,7 +58,7 @@ export const CommandHubDock: React.FC<CommandHubDockProps> = ({
       <aside
         aria-label="Thanh điều hướng dọc"
         data-testid="command-hub-dock"
-        className="hidden md:flex flex-col items-center justify-between w-[52px] shrink-0 bg-[#09090b] border-r border-[#27272a] py-3 sticky top-0 h-screen z-30 select-none"
+        className="hidden md:flex flex-col items-center justify-between w-[46px] shrink-0 bg-[#09090b] border-r border-[#27272a] py-2 sticky top-0 h-screen z-30 select-none"
       >
         <div className="flex flex-col items-center gap-3 w-full">
           {/* Minimal Shiro crest */}
@@ -89,7 +89,7 @@ export const CommandHubDock: React.FC<CommandHubDockProps> = ({
                   title={tab.label}
                   data-testid={`hub-tab-${tab.id}`}
                   onClick={() => onSelectTab(tab.id)}
-                  className={`relative w-9 h-9 rounded-lg flex items-center justify-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[#6366f1] ${
+                  className={`relative w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[#6366f1] ${
                     selected
                       ? 'bg-[#18181b] text-[#fafafa]'
                       : 'text-[#a1a1aa] hover:text-[#fafafa] hover:bg-[#121215]'

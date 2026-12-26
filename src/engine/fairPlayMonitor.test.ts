@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFairPlaySampleFromAnalysis,
+  buildMoveFeatureSnapshot,
   FairPlayMonitor,
   type FairPlayMoveSample,
 } from './fairPlayMonitor';
+import { computeHumanThinkClockV46, computeUnifiedSelfModulation } from './humanMimicry';
 
 function makeSample(overrides: Partial<FairPlayMoveSample> & { ply: number; moveNumber: number }): FairPlayMoveSample {
   return {
@@ -198,4 +200,155 @@ test('FairPlayMonitor detects mid-game selective engine toggle and isolates cons
   });
   assert.equal(built.pvRank, 1);
   assert.equal(built.pv1GapCp, 90);
+  assert.equal(built.hasTimingSnapshot, true);
+});
+
+test('Irwin x Kaladin synergy isolates honest fast play from suspicious critical-moment snipes', () => {
+  const mon = new FairPlayMonitor('synergy-test');
+  // Honest fast recaptures, low-complexity opening moves, and mate-in-1 -> synergy MUST stay 0
+  const honestFast: FairPlayMoveSample[] = [
+    { ply: 1, moveNumber: 1, side: 'player', san: 'Nxd4', uci: 'f3d4', thinkTimeMs: 420, clockSecsLeft: 170, phase: 'MIDDLEGAME', legalMoveCount: 22, tension: 0.25, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 120, isBook: false, isRecapture: true, inCheck: false, hasTimingSnapshot: true },
+    { ply: 3, moveNumber: 2, side: 'player', san: 'Nf3', uci: 'g1f3', thinkTimeMs: 650, clockSecsLeft: 169, phase: 'OPENING', legalMoveCount: 16, tension: 0.12, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 10, isBook: false, isRecapture: false, inCheck: false, hasTimingSnapshot: true },
+    { ply: 5, moveNumber: 3, side: 'player', san: 'e4', uci: 'e2e4', thinkTimeMs: 500, clockSecsLeft: 168, phase: 'OPENING', legalMoveCount: 20, tension: 0.15, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 90, isBook: true, isRecapture: false, inCheck: false, hasTimingSnapshot: true },
+    { ply: 7, moveNumber: 4, side: 'player', san: 'Qh7#', uci: 'h5h7', thinkTimeMs: 380, clockSecsLeft: 167, phase: 'MIDDLEGAME', legalMoveCount: 28, tension: 0.9, pvRank: 1, cpLoss: 0, epLoss: 0, pv1GapCp: 999, isBook: false, isRecapture: false, inCheck: true, isMateIn1: true, hasTimingSnapshot: true },
+  ];
+  for (const s of honestFast) mon.recordMove(buildMoveFeatureSnapshot(s, true));
+  // Suspicious fast unique Top-1 critical snipes
+  for (let i = 0; i < 6; i++) {
+    mon.recordMove(
+      buildMoveFeatureSnapshot(
+        {
+          ply: i * 2 + 2,
+          moveNumber: i + 1,
+          side: 'bot',
+          san: 'Bxf7+',
+          uci: 'c4f7',
+          thinkTimeMs: 520 + (i % 2) * 80,
+          clockSecsLeft: 150 - i * 2,
+          phase: 'MIDDLEGAME',
+          legalMoveCount: 36,
+          tension: 0.88,
+          pvRank: 1,
+          cpLoss: 0,
+          epLoss: 0,
+          pv1GapCp: 165,
+          isBook: false,
+          isRecapture: false,
+          inCheck: false,
+        },
+        true
+      )
+    );
+  }
+  const snap = mon.snapshot();
+  assert.equal(snap.player.irwinKaladinSynergyScore, 0);
+  assert.equal(snap.player.synergyTriggered, false);
+  assert.ok(snap.bot.irwinKaladinSynergyScore >= 40, `Expected synergy >= 40, got ${snap.bot.irwinKaladinSynergyScore}`);
+  assert.equal(snap.bot.synergyTriggered, true);
+  assert.ok(snap.bot.flags.some((f) => f.code === 'CRITICAL_SPEED_SYNERGY'));
+});
+
+test('computeUnifiedSelfModulation enforces warmup, blunder caps, clock boost & <15s scramble bypass', () => {
+  const hotReport = {
+    effectiveSamples: 14,
+    suspicionScore: 86,
+    irwin: { score: 84 },
+    kaladin: { score: 72, flatTimingScore: 0.82, cadenceClusterRatio: 0.78 },
+    irwinKaladinSynergyScore: 76,
+  };
+  const warmup = computeUnifiedSelfModulation({ ...hotReport, effectiveSamples: 4 }, 2000, 120, { tension: 0.8 });
+  assert.equal(warmup.active, false);
+  assert.equal(warmup.reason, 'warmup');
+
+  const scramble = computeUnifiedSelfModulation(hotReport, 2000, 12, { tension: 0.8 });
+  assert.equal(scramble.active, false);
+  assert.equal(scramble.reason, 'time_scramble');
+  assert.equal(scramble.moveTempBump, 0);
+  assert.equal(scramble.deepTankBoostMult, 1.0);
+
+  const forced = computeUnifiedSelfModulation(hotReport, 2000, 120, { isForcedRecapture: true, tension: 0.8 });
+  assert.equal(forced.active, false);
+  assert.equal(forced.reason, 'forced_or_mate');
+
+  const hot = computeUnifiedSelfModulation(hotReport, 2000, 120, { tension: 0.75 });
+  assert.equal(hot.active, true);
+  assert.equal(hot.preferPracticalTopK, true);
+  assert.equal(hot.forceHesitationEmote, true);
+  assert.ok(hot.moveTempBump > 0 && hot.moveTempBump <= 0.24);
+  assert.ok(hot.mistakeToleranceBumpPawns > 0 && hot.mistakeToleranceBumpPawns <= 0.14);
+  assert.ok(hot.deepTankBoostMult > 1.0 && hot.deepTankBoostMult <= 1.38);
+
+  // Clock boost deepens critical deep-tank latency while preserving <15s scramble guard
+  const baseClk = computeHumanThinkClockV46({
+    fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7',
+    ply: 18,
+    remainingMs: 140000,
+    incrementMs: 2000,
+    phase: 'middlegame',
+    maiaProbsTop5: [0.3, 0.25, 0.2, 0.15, 0.1],
+    deepTankBoostMult: 1.0,
+  });
+  const boostedClk = computeHumanThinkClockV46({
+    fen: 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 4 7',
+    ply: 18,
+    remainingMs: 140000,
+    incrementMs: 2000,
+    phase: 'middlegame',
+    maiaProbsTop5: [0.3, 0.25, 0.2, 0.15, 0.1],
+    deepTankBoostMult: hot.deepTankBoostMult,
+  });
+  assert.ok(boostedClk.thinkTimeMs >= baseClk.thinkTimeMs);
+});
+
+test('FairPlayMonitor honors explicit isCritical and isForced boolean overrides', () => {
+  const monCrit = new FairPlayMonitor('crit-override');
+  for (let i = 0; i < 6; i++) {
+    monCrit.recordMove(
+      makeSample({
+        ply: i * 2 + 1,
+        moveNumber: i + 1,
+        tension: 0.9,
+        pv1GapCp: 150,
+        pvRank: 3,
+        cpLoss: 60,
+        epLoss: 0.06,
+        isCritical: false,
+      })
+    );
+  }
+  for (let j = 0; j < 2; j++) {
+    const i = 6 + j;
+    monCrit.recordMove(
+      makeSample({
+        ply: i * 2 + 1,
+        moveNumber: i + 1,
+        tension: 0.1,
+        pv1GapCp: 5,
+        pvRank: 1,
+        cpLoss: 0,
+        epLoss: 0,
+        isCritical: true,
+      })
+    );
+  }
+  assert.equal(monCrit.snapshot().player.irwin.criticalTop1Rate, 1);
+
+  const monForced = new FairPlayMonitor('forced-override');
+  monForced.recordMove(makeSample({ ply: 1, moveNumber: 1, legalMoveCount: 30, isForced: true }));
+  monForced.recordMove(makeSample({ ply: 3, moveNumber: 2, legalMoveCount: 1, isForced: false }));
+  const repForced = monForced.snapshot().player;
+  assert.equal(repForced.totalMoves, 2);
+  assert.equal(repForced.effectiveSamples, 1);
+});
+
+test('FairPlayMonitor does not inflate top1Rate when pvRank > 1 despite cpLoss = 0', () => {
+  const mon = new FairPlayMonitor('no-top1-inflation');
+  for (let i = 0; i < 6; i++) {
+    mon.recordMove(makeSample({ ply: i * 2 + 1, moveNumber: i + 1, pvRank: 2, cpLoss: 0, epLoss: 0 }));
+  }
+  assert.equal(mon.snapshot().player.irwin.top1Rate, 0);
+
+  const monFb = new FairPlayMonitor('top1-fallback');
+  monFb.recordMove(makeSample({ ply: 1, moveNumber: 1, pvRank: null, cpLoss: 0, epLoss: 0 }));
+  assert.equal(monFb.snapshot().player.irwin.top1Rate, 1);
 });

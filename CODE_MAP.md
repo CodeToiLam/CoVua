@@ -2,7 +2,7 @@
 
 > Hướng dẫn thao tác nhanh, lệnh build/test và quy tắc cập nhật `.zip` cho AI agent nằm tại [AGENTS.md](AGENTS.md).
 
-Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web React/TypeScript ↔ Python Desktop PyQt6 ↔ SQLite `memory.db` v5 ↔ Lichess Gate & Ollama/NIM). Mọi khoảng dòng được trích từ AST thực tế sau đợt kiểm định **Shiro Hardening v4.8.1**.
+Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web React/TypeScript ↔ Python Desktop PyQt6 đã tách module ↔ SQLite `memory.db` v5 ↔ Lichess Gate & Local Ollama). Mọi khoảng dòng của khối Desktop chính được trích từ AST thực tế sau đợt tách module & hardening **Shiro Desktop v4.9**.
 
 ## 1. Sơ đồ kiến trúc & luồng dữ liệu
 
@@ -11,7 +11,7 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 |                              SHIRO WEB (React/TS)                            |
 |  index.html -> src/App.tsx (3-Zone Icon Rail: Board / Overlay / Gate / Brain)|
 |   ├─ src/components/board/ShiroCoachBubble.tsx + ShiroLayeredAvatar.tsx      |
-|   │   └─ 14 WebP Clips / 12 DiceBear Lorelei SVGs (public/assets/shiro_*)   |
+|   │   └─ 14 WebP Clips (from stickers, loop=0) / 12 SVG (public/assets/*)    |
 |   ├─ src/components/board/{ChessBoardView,GameSidebar,HumiliationPanel}.tsx  |
 |   ├─ src/components/modals/{GameModals,LocalExportModal,SettingsDrawer}.tsx  |
 |   ├─ src/components/tabs/{CommandHubDock,GlassOverlayWorkspace,              |
@@ -22,60 +22,65 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
                                        |  node scripts/verify_parity.mjs
                                        |  (maxErr=0.00e+0 + ast.parse)
 +--------------------------------------v---------------------------------------+
-|                       SHIRO DESKTOP (Python / PyQt6)                         |
-|  chess_assistant.py (12,254 dòng, đọc shared_overlay_ui_spec.json)           |
+|                    SHIRO DESKTOP (Python / PyQt6 — Modular)                  |
+|  chess_assistant.py (9,954 dòng — Orchestrator, Memory v5, Vision & UI Shell)|
+|   ├─ config_store.py (130)      RLock + mtime RAM cache + atomic .tmp->replace|
+|   ├─ overlay_widgets.py (743)   BoardCanvasOverlay (Review arrow+badge ONLY), |
+|   │                             KatanaZeroDialogueWidget 60FPS, RespondBar    |
+|   ├─ auto_player.py (529)       HumanAutoPlayer + Win32 mouse structures      |
+|   ├─ engine_core.py (2,715)     StockfishCore, MaiaPolicy, HybridReranker,    |
+|   │                             HumanMoveSelector, ChessBrain (move_meta)     |
 |   ├─ Vision: BrowserChessDetector -> BoardVision (template + Hungarian)      |
-|   ├─ Engine: StockfishCore + MaiaPolicy + HybridReranker + HumanMoveSelector |
 |   ├─ Memory: AdaptiveMemory (SQLite WAL, memory.db user_version = 5)         |
 |   │          ├─ v0..v3: mistake_memory (LRU 500), game_history, neural_state |
-|   │          ├─ v4: player_relationships, episodic_memories (LRU 80/100)     |
+|   │          ├─ v4: player_relationships, episodic_memories (LRU 80)         |
 |   │          └─ v5: weakness_puzzles (LRU 120) + weakness_profile_json       |
-|   ├─ UI: GlassFrameWindow ("Shiro") + LogDrawerWindow ("Shiro")              |
-|   │      + ShiroAvatarWidget (QMovie CacheAll WebP + DiceBear QSvgRenderer)  |
-|   └─ Worker: AssistantController -> HumanAutoPlayer / local_upgrade_bridge   |
+|   ├─ UI: GlassFrameWindow ("Shiro", cmb_tc 128px live countdown)             |
+|   │      + LogDrawerWindow ("Shiro", RespondBar ẩn tạm) + ShiroAvatarWidget  |
+|   └─ Worker: AssistantController (_auto_moving_guard + _bump_analysis_version)|
 +---------------------+--------------------------------+-----------------------+
                       |                                |
         +-------------v-------------+    +-------------v-------------+
-        |  Local AI / Cloud NIM     |    |    Lichess Bot Gate       |
+        |  Local AI (Ollama GPU)    |    |    Lichess Bot Gate       |
         |  shiro_nim_client.py      |    |    shiro_lichess_gate.py  |
-        |  Ollama (250ms probe)     |    |    ND-JSON / --uci        |
-        |  -> NIM failover (3m CB)  |    |    4 chốt AFK + strip tag |
+        |  qwen3.5:4b KV-cache warm |    |    ND-JSON / --uci        |
+        |  ceiling 960 + retry x1   |    |    4 chốt AFK + strip tag |
         |  -> Offline ShuffleBag    |    |    nước đầu < 2.0s        |
         +---------------------------+    +---------------------------+
 ```
 
 ## 2. Chỉ mục chi tiết theo khoảng dòng (Line-Range Index)
 
-### `chess_assistant.py` (12,630 dòng)
+### `chess_assistant.py` (9,954 dòng)
 
 | Thành phần | Dòng | Vai trò |
 |---|---:|---|
-| `cleanup_orphaned_mei_temp` | 110–126 | Dọn thư mục tạm PyInstaller `_MEIxxxxxx` |
-| `load_config` / `save_config` | 129–161 | Đọc/ghi `chess_overlay_config.json` (giữ khóa `personal_elo`, `personal_style_mode`) |
-| `find_stockfish` | 164–192 | Tự dò Stockfish cục bộ |
-| `exclude_window_from_capture`, `set_window_click_through`, `get_physical_window_rect` | 195–242 | Tiện ích Win32 cho Overlay xuyên chuột & chống tự bắt hình |
-| `BrowserChessDetector` | 270–421 | Phát hiện vùng bàn cờ trình duyệt |
-| `AdaptiveMemory` | 424–1557 | SQLite WAL `memory.db`, tự migrate `v0..v4 -> user_version = 5`, `weakness_puzzles` LRU 120 |
-| `AnalysisResult` / `ChessUtils` | 1589–1897 | Kết quả phân tích & tiện ích cờ vua |
-| `StockfishCore` | 1903–2101 | Wrapper UCI Stockfish MultiPV |
-| `_install_builtin_hf_hub_shim` | 2107–2191 | Shim nạp model Maia3 offline |
-| `MaiaPolicy` | 2368–2685 | Suy luận phân phối người thật Maia3-79M / 23M |
-| `HybridReranker` | 2692–2830 | Pha trộn điểm Stockfish & xác suất Maia |
-| `HumanMoveSelector` | 2839–3686 | Chọn nước giống người, kết hợp `HumanLogicEngine` |
-| `ChessBrain` | 3692–4120 | Điều phối Stockfish + Maia + Memory |
-| `VisionObservation` / `_hungarian_min_cost` | 4125–4174 | Khớp quân bằng thuật toán Hungarian |
-| `HumanAutoPlayer` | 4195–4685 | Thực thi chuột tự động + cầu nối `local_upgrade_bridge` |
-| `solve_piece_types` / `BoardVision` | 4689–6344 | Nhận diện 64 ô bằng template & kiểm tra logic |
-| `_format_mode_label`, `_set_style_if_changed`, `_set_text_if_changed`, `_load_shared_overlay_ui_spec` | 6347–6420 | Chống re-render thừa Qt + đồng bộ Dark Zinc từ `shared_overlay_ui_spec.json` |
-| `LichessMiniBoardWidget` | 6423–6491 | Bàn cờ thu nhỏ Live Spectator |
-| `ShiroAvatarWidget` | 6494–6698 | Dual-mode `QMovie(CacheAll)` `.webp` alpha + DiceBear Lorelei SVG (`QSvgRenderer`/`QPixmap`) |
-| `LogDrawerWindow` | 6699–7995 | Cửa sổ `"Shiro"` Fluent Dark Zinc (`shared_overlay_ui_spec.json`), gồm thẻ **Fair-Play (Irwin + Kaladin)** (`update_fair_play_card`) |
-| `BoardCanvasOverlay` | 7868–8205 | Lớp vẽ mũi tên ý định trong suốt lên bàn cờ (nét `7px`) |
-| `GlassFrameWindow` | 8207–8780 | Khung kính chính `"Shiro"` Fluent Dark Zinc đính kèm bàn cờ |
-| `AssistantController` | 8723–11409 | Bộ điều phối luồng Vision / Brain / AutoPlayer / Lichess / Shiro |
-| `_LocalOllamaLifecycle` | 11412–11554 | Quản lý vòng đời tiến trình Ollama cục bộ |
+| `_resolve_runtime_base_dir`, `cleanup_orphaned_mei_temp` | 106–163 | Xác định thư mục chạy & dọn `_MEIxxxxxx` |
+| `load_config` / `save_config` | 166–171 | Ủy quyền sang `config_store.py` (truyền động `CONFIG_FILE`) |
+| `find_stockfish`, `is_left_mouse_down`, `format_move_vi`, `build_side_by_side_ascii` | 174–240 | Tiện ích hệ thống & hiển thị bàn cờ ASCII |
+| `BrowserChessDetector` | 243–394 | Phát hiện vùng bàn cờ trình duyệt |
+| `AdaptiveMemory` | 397–1542 | SQLite WAL `memory.db`, tự migrate `v0..v4 -> user_version = 5`, `weakness_puzzles` LRU 120 |
+| `WorkerSignals` | 1548–1549 | Kênh tín hiệu GUI an toàn đa luồng |
+| `VisionObservation`, `_hungarian_min_cost`, `solve_piece_types` | 1581–1718 | Khớp quân bằng thuật toán Hungarian |
+| `BoardVision` | 1722–3293 | Nhận diện 64 ô bằng template, resign/flag & kiểm tra logic |
+| `_format_mode_label`, `_load_shared_overlay_ui_spec` | 3296–3358 | Đồng bộ Dark Zinc từ `shared_overlay_ui_spec.json` |
+| `LichessMiniBoardWidget` | 3361–3429 | Bàn cờ thu nhỏ Live Spectator |
+| `ShiroAvatarWidget` | 3432–3742 | Dual-mode `QMovie(CacheMode.CacheAll)` `.webp` alpha + DiceBear Lorelei SVG |
+| `LogDrawerWindow` | 3753–5536 | Cửa sổ `"Shiro"` Fluent Dark Zinc (single-slot paged card, Fair-Play + Synergy bar, `play_hero_katana_line`, `RespondBar` ẩn tạm) |
+| `GlassFrameWindow` | 5542–6231 | Khung kính `"Shiro"` (nút `cmb_tc` `128×28` đếm ngược trực tiếp theo `virtual_secs_left`) |
+| `AssistantController` | 6236–9760 | Điều phối Vision / Brain / AutoPlayer / Lichess / Local AI (`_auto_moving_guard`, `_bump_analysis_version`, đo Fair-Play sau `moved_ok`, `< 15s` đánh ngay, PGN sạch không emoji) |
+| `_LocalOllamaLifecycle` | 9763–9905 | Quản lý vòng đời tiến trình Ollama cục bộ |
 
-### `human_logic.py` (5,218 dòng)
+### Các module Desktop mới tách ra
+
+| File (Số dòng) | Thành phần chính (Khoảng dòng) | Vai trò |
+|---|---|---|
+| `config_store.py` (130) | `log_suppressed` (34–39), `_apply_defaults` (42–46), `clear_config_cache` (49–54), `load_config` (57–92), `save_config` (95–130) | `RLock` + cache RAM theo `mtime_ns` + ghi JSON nguyên tử `.tmp` → `fsync` → `os.replace()` |
+| `overlay_widgets.py` (743) | `exclude_window_from_capture` (20–36), `set_window_click_through` (38–46), `get_physical_window_rect` (48–61), `_set_style_if_changed` (63–69), `_set_text_if_changed` (71–76), `RespondBarWidget` (78–129), `KatanaZeroDialogueWidget` (131–581), `BoardCanvasOverlay` (583–743) | Widget PyQt6 thuần UI-thread: typography Katana ZERO 60 FPS + overlay Chess.com Review tối giản (chỉ mũi tên `best_move` & huy hiệu tròn `opp_sym`/`best_sym`) |
+| `auto_player.py` (529) | `_clamp` (17–18), `_MOUSEINPUT` (21–29), `_INPUT` (32–36), `HumanAutoPlayer` (39–529) | Điều khiển chuột Win32 SendInput + hook nâng cấp Ballistic Inertia từ `local_upgrade_bridge.py` |
+| `engine_core.py` (2,715) | `configure_engine_core` (52–62), `AnalysisResult` kèm `move_meta` (69–110), `ChessUtils` (120–379), `StockfishCore` (385–600), `_install_builtin_hf_hub_shim` (606–690), `MaiaPolicy` (905–1273), `HybridReranker` (1280–1418), `HumanMoveSelector` (1427–2274), `ChessBrain` (2280–2714) | Lõi tính nước cờ độc lập, nhận runtime deps (`BASE_DIR`, `ADAPTIVE_MEM`, `load_config`, `save_config`) qua `configure_engine_core()` |
+
+### `human_logic.py` (5,352 dòng)
 
 | Thành phần | Dòng | Vai trò |
 |---|---:|---|
@@ -96,15 +101,15 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 
 | File (Số dòng) | Hàm / Class trọng yếu (Khoảng dòng) |
 |---|---|
-| `fair_play_monitor.py` (678) | `FairPlayMoveSample` (115–133), `_evaluate_side` (196–499), `FairPlayMonitor` (502–585), `build_fair_play_sample_from_analysis` (588–678) — Irwin Multi-PV/CPL + Kaladin timing/cadence/mid-game shift (`reset`, `pop_moves`) |
-| `shiro_facets_plan.py` (2,139) | `FacetController` (300–450), `build_greedy_short_plan` (527–594), `evaluate_plan_continuity` (597–657), `translate_if_line_en` (672–694), `build_post_game_mini_review` (905–982), `ensure_relational_schema_v4` (1295–1328), `db_record_episodic_memory` (1539–1594), `pick_grudge_roast_line` (1892–1899), `compute_ebbinghaus_next_due` (1902–1913), `ensure_relational_schema_v5` (1916–1935), `db_get_weakness_profile` (1949–1962), `db_record_weakness_puzzle` (1965–2043), `db_list_due_weakness_puzzles` (2046–2080), `db_grade_weakness_puzzle` (2083–2135) |
-| `shiro_lichess_gate.py` (2,227) | `build_uci_history_position_cmd` (63–76), `sanitize_lichess_chat` (180–208), `filter_online_bots` (364–448), `compute_talk_then_move_wait` (499–528), `ensure_legal_move_uci` (531–573), `LichessChatRateLimiter` (604–621), `LichessHttpClient` (682–889), `upgrade_bot_account` (892–917), `ShiroLichessGate` (920–2024), `ShiroLichessHomemade` (2027–2079), `handle_uci_command` (2082–2153), `run_uci_loop` (2156–2172) |
-| `shiro_nim_client.py` (2,568) | `ShuffleBag` (218–237), `strip_thinking_blocks` (341–350), `detect_sweet_trap` (375–395), `classify_fading_memory` (398–436), `extract_caissa_lite_fact` (478–601), `NimModelCircuitBreaker` (644–725), `build_offline_shiro_reply` (1084–1239), `ShiroQuotaGuard` (1242–1286), `build_shiro_payload` (1374–1579), `_NimKeepAliveClient` (1663–1815), `stream_shiro_thought` (1828–2084), `_validate_local_llm_url` (2128–2148), `probe_local_llm` (2168–2249), `stream_local_llm_thought` (2300–2473), `stream_hybrid_shiro_thought` (2482–2559) |
-| `shiro_neural_core.py` (430) | `build_sensory_vector` (123–146), `ShiroNeuralCore` (149–430) |
-| `shiro_avatar_director.py` (241) | `normalize_avatar_facet` (68–70), `compute_blink_interval_ms` (73–77), `detect_fx_from_text` (80–86), `resolve_reaction_clip_id` (89–108), `resolve_mouth_shape` (111–124), `ShiroAvatarDirector` (140–241) |
-| `shiro_commentary_director.py` (373) | `DIALOGUE_SCHEMA_VERSION` (`4.7.0`), `ShiroCommentaryDirector` (108–340), `compute_silence_cooldown_ply` (44–47), `find_banned_dialogue_terms` (50–52), `build_v47_system_prompt` (343–372) |
-| `local_upgrade_bridge.py` (1,521) | `verify_vision_sanity` (88–155), `PanicKillSwitchMonitor` (158–261), `find_chat_input_box` (684–714), `execute_arm_command` (943–1052), `sketch_intent_arrows` (1061–1154), `install_ballistic_mouse_upgrade` (1158–1367), `find_stockfish_universal` (1411–1443), `resolve_local_maia3_dir` (1446–1474) |
-| `generate_phantom_icon.py` (220) | `_sample_phantom_crest` (58–142), `generate_phantom_ico` (194–214) |
+| `fair_play_monitor.py` (845) | `MoveFeatureSnapshot`, `compute_instant_synergy`, `_evaluate_side`, `FairPlayMonitor` (`reset`, `pop_moves`, `irwinKaladinSynergyScore`), `build_fair_play_sample_from_analysis` |
+| `shiro_facets_plan.py` (2,242) | `FacetController`, `build_greedy_short_plan`, `build_chained_pv_arrows`, `evaluate_plan_continuity`, `translate_if_line_en`, `build_post_game_mini_review`, `ensure_relational_schema_v4/v5`, `db_record_episodic_memory`, `db_*_weakness_puzzle*` |
+| `shiro_lichess_gate.py` (2,229) | `build_uci_history_position_cmd`, `sanitize_lichess_chat`, `filter_online_bots`, `compute_talk_then_move_wait`, `ensure_legal_move_uci`, `LichessChatRateLimiter`, `LichessHttpClient`, `ShiroLichessGate`, `ShiroLichessHomemade`, `run_uci_loop` |
+| `shiro_nim_client.py` (2,765) | `ShuffleBag`, `strip_thinking_blocks`, `detect_sweet_trap`, `classify_fading_memory`, `extract_caissa_lite_fact`, `warmup_local_llm`, `LOCAL_LLM_STREAM_TOKEN_CEILING = 960`, `trim_payload_to_ceiling` (cắt dần từng dòng cũ nhất trong `RECENT_LINES`), `is_near_duplicate_reply` (đối chiếu cả vòng 20 câu `recent_lines`), `build_offline_shiro_reply`, `ShiroQuotaGuard`, `build_shiro_payload`, `probe_local_llm`, `stream_local_llm_thought`, `stream_hybrid_shiro_thought` |
+| `shiro_neural_core.py` (430) | `build_sensory_vector`, `ShiroNeuralCore` |
+| `shiro_avatar_director.py` (332) | `normalize_avatar_facet`, `compute_blink_interval_ms`, `detect_fx_from_text`, `resolve_reaction_clip_id`, `resolve_mouth_shape`, `ShiroAvatarDirector` |
+| `shiro_commentary_director.py` (508) | `DIALOGUE_SCHEMA_VERSION` (`4.7.0`), `ShiroCommentaryDirector`, `select_rotated_few_shot`, `auto_inject_katana_tags` (thoại thường sạch, hiệu ứng mạnh chỉ cho peak), `compute_silence_cooldown_ply`, `find_banned_dialogue_terms`, `build_v47_system_prompt` |
+| `local_upgrade_bridge.py` (2,359) | `verify_vision_sanity`, `PanicKillSwitchMonitor`, `should_sketch_chesscom_arrows` (`!!`/`!` ONLY + `>= 45s`), `sketch_intent_arrows`, `clear_chesscom_arrows_left_click`, `select_streamer_mouse_emote`, `execute_streamer_mouse_emote` (`time_scramble_instant` dưới `15s`), `point_at_commentary_square`, `generate_windmouse_turbulent_path`, `install_ballistic_mouse_upgrade`, `find_stockfish_universal`, `resolve_local_maia3_dir` |
+| `generate_phantom_icon.py` (220) | `_sample_phantom_crest`, `generate_phantom_ico` |
 
 ### Frontend Web (`src/App.tsx`, Components & `src/engine/*`)
 
@@ -140,7 +145,9 @@ Bản đồ điều hướng nhanh cho toàn bộ mã nguồn **Shiro** (Web Rea
 | `src/engine/pythonSuiteGenerator.ts` | `PYTHON_SUITE_META`, `buildPythonSuiteFromSources`, `loadUpgradedPythonSuite` |
 | `scripts/generate_shiro_portraits.mjs` (93) | Sinh 12 SVG DiceBear Lorelei dùng chung cho Web & PyQt6 |
 | `scripts/generate_shiro_webp_clips.py` | Sinh 14 clip `.webp` động nền trong suốt (< 80 KB/clip) vào `public/assets/shiro_clips/` |
-| `tests/test_fair_play_monitor.py` | Unit tests Python đối xứng cho `fair_play_monitor.py` |
+| `tests/test_fair_play_monitor.py` | Unit tests Python đối xứng cho `fair_play_monitor.py` & `irwinKaladinSynergyScore` |
+| `tests/test_desktop_hardening.py` | Test khóa ghi config nguyên tử, cache `mtime`, refcount `_auto_moving_guard`, `_bump_analysis_version`, cắt dần `RECENT_LINES` & chống lặp 20 câu |
+| `tests/test_shiro_upgrades_v49.py` | Test rule mũi tên `!!`/`!`, WindMouse, emote chuột, cross-thread Auto-Play, `cmb_tc` đếm ngược & PGN sạch không emoji |
 | `requirements.txt` | Phụ thuộc Python & PyInstaller tương thích cho ứng dụng Desktop |
 
 ## 3. Bảng đối chiếu Parity 1-1 (Python ↔ TypeScript)

@@ -17,10 +17,13 @@ const DEFAULT_NIM_MODELS = [
 const SHIRO_MODEL = DEFAULT_NIM_MODELS[0];
 const LOCAL_LLM_DEFAULT_URL = 'http://127.0.0.1:11434';
 const DEFAULT_LOCAL_MODEL = 'qwen3.5:4b';
-const LOCAL_PROBE_TIMEOUT_MS = 250;
+const LOCAL_PROBE_TIMEOUT_MS = 1500;
+const LOCAL_LLM_TTFT_TIMEOUT_MS = 5500;
+const LOCAL_LLM_HARD_TIMEOUT_MS = 6000;
+const RECENT_LINES_RING_MAX = 20;
 const LOCAL_LLM_KEEP_ALIVE = '30m';
 const LOCAL_LLM_NUM_CTX = 2048;
-const LOCAL_TOKEN_CEILING = 380;
+const LOCAL_TOKEN_CEILING = 560;
 const CLOUD_TOKEN_CEILING = 220;
 const MODEL_COOLDOWN_MS = 180_000;
 const TTFT_TIMEOUT_MS = 2200;
@@ -81,15 +84,22 @@ function validateLocalLlmUrl(raw: unknown): { ok: true; url: string } | { ok: fa
 
 function pickLightweightLocalModel(names: string[], preferred: string): string {
   if (names.length === 0) return '';
+  const chatModels = names.filter((m) => !/embed|bge-|e5-|nomic-|mxbai-|whisper|tts/i.test(m));
+  const pool = chatModels.length > 0 ? chatModels : names;
   const prefLow = preferred.toLowerCase();
-  const exact = names.find((m) => m.toLowerCase() === prefLow || m.toLowerCase().startsWith(prefLow));
+  const exact = pool.find((m) => m.toLowerCase() === prefLow || m.toLowerCase().startsWith(prefLow));
   if (exact) return exact;
-  const hints = ['3b', '4b', 'e4b', '2b', '1.5b', '1b', 'mini', '7b', '8b'];
-  for (const h of hints) {
-    const found = names.find((m) => m.toLowerCase().includes(h));
+  const familyHints = ['qwen3', 'qwen2.5', 'qwen', 'llama3', 'gemma', 'mistral', 'phi', 'deepseek'];
+  for (const fam of familyHints) {
+    const found = pool.find((m) => m.toLowerCase().includes(fam));
     if (found) return found;
   }
-  return names[0];
+  const hints = ['3b', '4b', 'e4b', '2b', '1.5b', '1b', 'mini', '7b', '8b'];
+  for (const h of hints) {
+    const found = pool.find((m) => m.toLowerCase().includes(h));
+    if (found) return found;
+  }
+  return pool[0];
 }
 
 async function probeLocalLlm(
@@ -401,7 +411,8 @@ function extractSseDelta(rawLine: string): { delta: string | null; done: boolean
 function buildShiroPrompt(
   body: Record<string, unknown>,
   lang: 'en' | 'vi',
-  recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>
+  recentHistory: Array<{ role: 'user' | 'assistant'; content: string }>,
+  recentLinesRing: string[] = []
 ): string {
   const moodLabel = cleanText(body.moodLabel, 64) || (lang === 'en' ? 'Sweet Predator' : 'Ngọt ngào rình mồi');
   const tilt = clampNum(body.tilt, 0, 10, 0);
@@ -428,12 +439,29 @@ function buildShiroPrompt(
   const bondMemoryLine = cleanText(body.bondMemoryLine, 115);
   const idleChatter = Boolean(body.idleChatter);
   const arrowTag = cleanText(body.arrowTag, 64);
-  const recentAssistantLines = extractRecentAssistantLines(recentHistory, 4, lang === 'en' ? 42 : 44);
+  const moveSan = cleanText(body.moveSan, 24);
+  const tacticalMotif = cleanText(body.tacticalMotif, 48);
+  const clockSecsLeft = body.clockSecsLeft !== undefined ? clampNum(body.clockSecsLeft, 0, 7200, -1) : -1;
+  const evalDeltaCp = body.evalDeltaCp !== undefined ? clampNum(body.evalDeltaCp, -3000, 3000, 0) : 0;
+  const incomingRecent = Array.isArray(body.recentLines)
+    ? body.recentLines.map((x) => cleanText(x, 64)).filter(Boolean)
+    : [];
+  const histLines = extractRecentAssistantLines(recentHistory, RECENT_LINES_RING_MAX, 64);
+  const recentSet: string[] = [];
+  for (const ln of [...incomingRecent, ...recentLinesRing, ...histLines]) {
+    if (ln && !recentSet.includes(ln)) recentSet.push(ln);
+    if (recentSet.length >= RECENT_LINES_RING_MAX) break;
+  }
+  const recentAssistantLines = recentSet;
 
   if (lang === 'en') {
     const parts = [`F:${facet}(t${tilt.toFixed(0)},c${confidence.toFixed(0)},f${fatigue.toFixed(0)})`];
     if (facet === 'COLD_PRODIGY') parts.push('NO emoji/~');
+    if (moveSan) parts.push(`SAN:${moveSan}`);
     if (evalText) parts.push(`E:${evalText}`);
+    if (Math.abs(evalDeltaCp) >= 35) parts.push(`dE:${evalDeltaCp >= 0 ? '+' : ''}${Math.round(evalDeltaCp)}cp`);
+    if (clockSecsLeft >= 0) parts.push(`CLK:${Math.round(clockSecsLeft)}s`);
+    if (tacticalMotif) parts.push(`MOTIF:${tacticalMotif}`);
     if (planStatus && planStatus !== 'NONE') parts.push(`P:${planStatus}`);
     if (playerTriggerTag) parts.push(`TRG:${playerTriggerTag}`);
     if (idleChatter) {
@@ -558,10 +586,45 @@ async function createServer() {
     next(err);
   });
 
-  // Lightweight sliding window guard to stay safely beneath NVIDIA NIM ~40 req/min
+  // Lightweight sliding window guard + rolling anti-repeat ring buffer (18 lines)
   const hitTimestamps: number[] = [];
   const MAX_REQS_PER_MIN = 36;
   const circuitBreaker = new ServerNimCircuitBreaker(MODEL_COOLDOWN_MS);
+  const recentLinesRing: string[] = [];
+  const recordRecentLine = (line: string) => {
+    const clean = line.replace(/\s+/g, ' ').trim().slice(0, 64);
+    if (!clean) return;
+    const idx = recentLinesRing.indexOf(clean);
+    if (idx >= 0) recentLinesRing.splice(idx, 1);
+    recentLinesRing.unshift(clean);
+    if (recentLinesRing.length > RECENT_LINES_RING_MAX) recentLinesRing.length = RECENT_LINES_RING_MAX;
+  };
+  const FEW_SHOT_ROTATE_EN = [
+    'Opening uncastled center -> "Delaying castling makes the center spicy."',
+    'Equal queen trade -> "Trading queens keeps this way simpler."',
+    'Opponent quiet defense -> "Hold on, clean find. Missed that idea."',
+    'Repeated side-pawn grab -> "Same side pawn habit as last game?"',
+    'Rook sac on f7 -> "Straight into f7! No hesitation!"',
+    'Hung queen blunder -> "Wait a second—free queen? Appreciate it!"',
+  ];
+  const FEW_SHOT_ROTATE_VI = [
+    'Chưa nhập thành đẩy Tốt -> "Đẩy Tốt sớm thế thì trung tâm căng lắm."',
+    'Đổi Hậu trung cuộc -> "Đổi Hậu bớt cho nhẹ đầu, cờ cù nhầy quá."',
+    'Đối thủ phòng thủ kín -> "Ơ khoan, nước này kín đấy."',
+    'Lặp lại lỗi tham Tốt -> "Lại tham ăn con Tốt đó nữa rồi."',
+    'Thí Xe công Vua -> "Đóng thẳng Xe vào luôn, không nghĩ nữa!"',
+    'Bỏ không con Hậu -> "Ơ kìa, bỏ không con Hậu thật luôn à?"',
+  ];
+  let fewShotCursor = 0;
+  const pickRotatedFewShotBlock = (lang: 'en' | 'vi'): string => {
+    const src = lang === 'en' ? FEW_SHOT_ROTATE_EN : FEW_SHOT_ROTATE_VI;
+    const picked: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      picked.push(src[(fewShotCursor + i) % src.length]);
+    }
+    fewShotCursor = (fewShotCursor + 2) % src.length;
+    return lang === 'en' ? `\nEXAMPLES (vary phrasing):\n- ${picked.join('\n- ')}` : `\nVÍ DỤ XOAY VÒNG (không chép lại):\n- ${picked.join('\n- ')}`;
+  };
 
   app.get('/api/shiro-status', async (_req: Request, res: Response) => {
     const localUrl = (process.env.SHIRO_LOCAL_LLM_URL || LOCAL_LLM_DEFAULT_URL).trim();
@@ -573,8 +636,11 @@ async function createServer() {
       localLatencyMs: localProbe.latencyMs,
       localEngine: localProbe.engine,
       localUrl,
+      localModel: localProbe.model || localModel,
       timeoutMs: HARD_TIMEOUT_MS,
       ttftTimeoutMs: TTFT_TIMEOUT_MS,
+      localTtftTimeoutMs: LOCAL_LLM_TTFT_TIMEOUT_MS,
+      localHardTimeoutMs: LOCAL_LLM_HARD_TIMEOUT_MS,
     });
   });
 
@@ -640,8 +706,9 @@ async function createServer() {
 
     const chatLangLoc = normalizeChatLang(bodyEarly.chatLanguage);
     const recentHistLoc = extractRecentHistory(bodyEarly.recentHistory);
-    const promptLoc = buildShiroPrompt(bodyEarly, chatLangLoc, recentHistLoc);
-    const sysLoc = chatLangLoc === 'en' ? SHIRO_SYSTEM_PROMPT_EN : SHIRO_SYSTEM_PROMPT;
+    const promptLoc = buildShiroPrompt(bodyEarly, chatLangLoc, recentHistLoc, recentLinesRing);
+    const sysBaseLoc = chatLangLoc === 'en' ? SHIRO_SYSTEM_PROMPT_EN : SHIRO_SYSTEM_PROMPT;
+    const sysLoc = `${sysBaseLoc}${pickRotatedFewShotBlock(chatLangLoc)}`;
     const msgLoc: Array<{ role: string; content: string }> = [
       { role: 'system', content: sysLoc },
       ...recentHistLoc,
@@ -660,7 +727,9 @@ async function createServer() {
           model: probe.model,
           messages: msgLoc,
           max_tokens: MAX_TOKENS,
-          temperature: TEMPERATURE,
+          temperature: 0.88,
+          frequency_penalty: 0.45,
+          presence_penalty: 0.45,
           stream: true,
           chat_template_kwargs: { enable_thinking: false },
         }
@@ -672,14 +741,18 @@ async function createServer() {
           keep_alive: LOCAL_LLM_KEEP_ALIVE,
           options: {
             num_ctx: LOCAL_LLM_NUM_CTX,
-            num_predict: MAX_TOKENS,
-            temperature: TEMPERATURE,
+            num_predict: Math.max(180, MAX_TOKENS),
+            temperature: 0.90,
             top_p: TOP_P,
+            repeat_penalty: 1.22,
+            repeat_last_n: 128,
           },
         };
 
+    const reqTimeout = Math.max(HARD_TIMEOUT_MS, Math.min(LOCAL_LLM_HARD_TIMEOUT_MS, Number(bodyEarly.timeoutMs) || LOCAL_LLM_TTFT_TIMEOUT_MS));
     const locCtrl = new AbortController();
-    const locTimer = setTimeout(() => locCtrl.abort('local_timeout'), HARD_TIMEOUT_MS);
+    const locTimer = setTimeout(() => locCtrl.abort('local_timeout'), reqTimeout);
+    let accumulatedOut = '';
     try {
       const up = await fetch(chatEndpoint, {
         method: 'POST',
@@ -725,7 +798,8 @@ async function createServer() {
             const safe = filter.push(d);
             if (safe && !res.writableEnded) {
               emitted = true;
-              res.write(`data: ${JSON.stringify({ delta: safe })}\n\n`);
+              accumulatedOut += safe;
+              res.write(`data: ${JSON.stringify({ delta: safe, source: 'local', model: probe.model })}\n\n`);
             }
           }
         }
@@ -733,10 +807,14 @@ async function createServer() {
       const tail = filter.flush();
       if (tail && !res.writableEnded) {
         emitted = true;
-        res.write(`data: ${JSON.stringify({ delta: tail })}\n\n`);
+        accumulatedOut += tail;
+        res.write(`data: ${JSON.stringify({ delta: tail, source: 'local', model: probe.model })}\n\n`);
+      }
+      if (accumulatedOut.trim()) {
+        recordRecentLine(accumulatedOut);
       }
       if (!emitted && !res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ fallback: true, reason: 'local_empty' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ fallback: true, reason: 'local_empty', source: 'offline' })}\n\n`);
       }
       if (!res.writableEnded) res.write('data: [DONE]\n\n');
       res.end();

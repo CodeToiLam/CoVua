@@ -509,6 +509,8 @@ export function resolveThreatMoveUci(fen: string, threatMoveSan: string | null |
  * intent PV sequence, threat arrow, and engine hint arrows) so the board never
  * displays cluttered or contradictory overlapping arrows.
  */
+export const DEFAULT_MAX_DISPLAY_ARROWS = 6;
+
 export function reconcileBoardArrows<T extends { from: Square; to: Square; color: string; dashed?: boolean }>(opts: {
   maxArrows?: number;
   premoveArrow?: T | null;
@@ -517,7 +519,7 @@ export function reconcileBoardArrows<T extends { from: Square; to: Square; color
   hintArrows?: T[];
   threatArrow?: T | null;
 }): T[] {
-  const maxArrows = Math.max(1, Math.min(6, opts.maxArrows ?? 4));
+  const maxArrows = Math.max(1, Math.min(6, opts.maxArrows ?? DEFAULT_MAX_DISPLAY_ARROWS));
   const out: T[] = [];
   const seenDirected = new Set<string>();
 
@@ -543,8 +545,11 @@ export function reconcileBoardArrows<T extends { from: Square; to: Square; color
   const hints = opts.hintArrows ?? [];
 
   if (intent.length > 0) {
-    // Show clean tactical sequence first (skip redundant duplicate moves before counting cap)
-    const intentCap = maxArrows - (opts.threatArrow ? 1 : 0);
+    // Preserve full 4–6 ply connected variation chain; reserve 1 slot for concrete threat when distinct
+    const threatDistinct =
+      Boolean(opts.threatArrow) &&
+      !intent.some((a) => a.from === opts.threatArrow!.from && a.to === opts.threatArrow!.to);
+    const intentCap = threatDistinct ? Math.max(1, maxArrows - 1) : maxArrows;
     for (let i = 0; i < intent.length && out.length < intentCap; i++) {
       pushUnique(intent[i]);
     }

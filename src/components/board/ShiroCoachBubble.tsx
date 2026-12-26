@@ -3,6 +3,7 @@ import { ImagePlus, Volume2, VolumeX } from 'lucide-react';
 import type { ShiroAvatarMood, ShiroCoachReaction } from '../../engine/shiroCoachReactor';
 import type { ShiroFacet } from '../../engine/shiroFacetsPlan';
 import {
+  autoInjectKatanaTags,
   buildTypewriterTimeline,
   getFacetBlipProfile,
   KatanaTagEffect,
@@ -60,63 +61,54 @@ export const ShiroAvatarSvg: React.FC<ShiroAvatarSvgProps> = ({
 };
 
 function renderKatanaGroups(
-  groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'> }>
+  groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'>; speed?: 'normal' | 'fast' | 'slow' }>
 ) {
   let charOffset = 0;
+  const splitChars = (text: string, cls: string) =>
+    Array.from(text).map((ch, ci) => {
+      const idx = charOffset++;
+      if (ch === ' ') {
+        return (
+          <span key={ci} className="inline-block w-[0.26em]" aria-hidden="true">
+            {' '}
+          </span>
+        );
+      }
+      return (
+        <span
+          key={ci}
+          className={cls}
+          style={{ ['--char-idx' as string]: idx }}
+        >
+          {ch}
+        </span>
+      );
+    });
+
   return groups.map((g, gi) => {
     if (g.effect === 'shake') {
-      // Group per word so micro-tremor feels crisp and readable, never jarring letter chaos
-      const words = g.text.split(/(\s+)/);
-      return (
-        <span key={gi} className="inline">
-          {words.map((w, wi) => {
-            if (!w) return null;
-            if (/^\s+$/.test(w)) return <React.Fragment key={wi}>{w}</React.Fragment>;
-            const idx = charOffset++;
-            return (
-              <span
-                key={wi}
-                className="shiro-tag-shake"
-                style={{ animationDelay: `${(idx % 4) * -70}ms` }}
-              >
-                {w}
-              </span>
-            );
-          })}
-        </span>
-      );
+      return <span key={gi} className="inline">{splitChars(g.text, 'shiro-tag-shake')}</span>;
     }
     if (g.effect === 'wave') {
-      const chars = Array.from(g.text);
+      return <span key={gi} className="inline">{splitChars(g.text, 'shiro-tag-wave')}</span>;
+    }
+    if (g.effect === 'glitch') {
+      return <span key={gi} className="inline">{splitChars(g.text, 'shiro-tag-glitch')}</span>;
+    }
+    if (g.effect === 'slam') {
+      // Word-level slam: whole words hammer onto screen with scale overshoot
       return (
         <span key={gi} className="inline">
-          {chars.map((ch, ci) => {
-            const idx = charOffset++;
-            if (ch === ' ') {
-              return (
-                <span key={ci} className="inline-block w-[0.26em]" aria-hidden="true">
-                  {' '}
-                </span>
-              );
-            }
+          {g.text.split(/(\s+)/).map((tok, wi) => {
+            if (!tok) return null;
+            if (/^\s+$/.test(tok)) return <React.Fragment key={wi}>{tok}</React.Fragment>;
+            charOffset += tok.length;
             return (
-              <span
-                key={ci}
-                className="shiro-tag-wave"
-                style={{ animationDelay: `${idx * 65}ms` }}
-              >
-                {ch}
+              <span key={wi} className="shiro-tag-slam">
+                {tok}
               </span>
             );
           })}
-        </span>
-      );
-    }
-    if (g.effect === 'glitch') {
-      charOffset += g.text.length;
-      return (
-        <span key={gi} className="shiro-tag-glitch">
-          {g.text}
         </span>
       );
     }
@@ -137,6 +129,9 @@ function renderKatanaGroups(
       );
     }
     charOffset += g.text.length;
+    if (g.speed === 'slow') {
+      return <span key={gi} className="shiro-tag-slow">{g.text}</span>;
+    }
     return <React.Fragment key={gi}>{g.text}</React.Fragment>;
   });
 }
@@ -182,6 +177,7 @@ interface ShiroCoachBubbleProps {
   sfxBlip?: boolean;
   onToggleSfxBlip?: () => void;
   onInterrupt?: () => void;
+  onPlayerReaction?: (action: 'pat' | 'tease' | 'offer_draw') => void;
   onTypingChange?: (isTyping: boolean) => void;
   interruptSignal?: number;
   customPortraitUrl?: string | null;
@@ -192,6 +188,7 @@ interface ShiroCoachBubbleProps {
   dynamicMood?: string;
   dynamicReactionClipId?: string;
   avatarContextKey?: string;
+  textSource?: string | null;
 }
 
 export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
@@ -203,6 +200,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   sfxBlip = false,
   onToggleSfxBlip,
   onInterrupt,
+  onPlayerReaction,
   onTypingChange,
   interruptSignal = 0,
   customPortraitUrl = null,
@@ -213,6 +211,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   dynamicMood,
   dynamicReactionClipId,
   avatarContextKey = '',
+  textSource = null,
 }) => {
   const mood: string =
     dynamicMood ||
@@ -226,7 +225,23 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
           : 'playful');
 
   const isStreaming = Boolean(streamingThought && streamingThought.trim());
-  const bubbleRaw = (streamingThought && streamingThought.trim()) || reaction?.bubbleText || idleText;
+  const rawIncoming = (streamingThought && streamingThought.trim()) || reaction?.bubbleText || idleText;
+  const bubbleRaw = useMemo(
+    () =>
+      isStreaming
+        ? rawIncoming
+        : autoInjectKatanaTags(rawIncoming, facet, {
+            eventKind:
+              mood === 'yandere' || reaction?.badgeSym === '??' || reaction?.badgeSym === '✖'
+                ? 'blunder'
+                : mood === 'shocked'
+                  ? 'check'
+                  : reaction?.badgeSym === '#'
+                    ? 'mate'
+                    : 'quiet',
+          }),
+    [rawIncoming, isStreaming, facet, mood, reaction?.badgeSym]
+  );
   const reactionTs = reaction?.timestampMs ?? 0;
   const hasReaction = Boolean(reaction);
   const timeline = useMemo(
@@ -236,10 +251,16 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
 
   const [visibleCount, setVisibleCount] = useState<number>(timeline.length);
   const [cutFlash, setCutFlash] = useState<boolean>(false);
+  const [slamBumpKey, setSlamBumpKey] = useState<number>(0);
+  const [shatterShards, setShatterShards] = useState<
+    Array<{ id: number; ch: string; leftPct: number; topPx: number; sx: number; sy: number; sr: number; color: string }>
+  >([]);
+  const [respondProgress, setRespondProgress] = useState<number>(1);
   const [blipPulse, setBlipPulse] = useState<number>(0);
   const [reactionTriggerKey, setReactionTriggerKey] = useState<number>(0);
   const timerRef = useRef<number | null>(null);
   const blipDecayRef = useRef<number | null>(null);
+  const shatterTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastRawRef = useRef<string>('');
   const lastReactionTsRef = useRef<number>(0);
@@ -249,6 +270,35 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
   sfxRef.current = sfxBlip;
   facetRef.current = facet;
   onTypingChangeRef.current = onTypingChange;
+
+  const triggerGlassShatter = (chars: Array<{ ch: string; effect: Exclude<KatanaTagEffect, 'pause'> }>) => {
+    const visibleChars = chars.filter((c) => c.ch.trim()).slice(0, 30);
+    const shards = visibleChars.map((c, i) => ({
+      id: Date.now() + i,
+      ch: c.ch,
+      leftPct: Math.min(92, 4 + ((i * 88) / Math.max(1, visibleChars.length))),
+      topPx: 10 + (i % 3) * 14,
+      sx: ((i % 2 === 0 ? -1 : 1) * (18 + ((i * 23) % 58))),
+      sy: 52 + ((i * 19) % 72),
+      sr: ((i % 2 === 0 ? -1 : 1) * (70 + ((i * 37) % 190))),
+      color:
+        c.effect === 'shake'
+          ? '#ff5f6d'
+          : c.effect === 'wave'
+            ? '#67e8f9'
+            : c.effect === 'slam'
+              ? '#fbbf24'
+              : '#f4f4f5',
+    }));
+    setShatterShards(shards);
+    setCutFlash(true);
+    if (sfxRef.current) soundFx.playShiroShatter();
+    if (shatterTimerRef.current !== null) window.clearTimeout(shatterTimerRef.current);
+    shatterTimerRef.current = window.setTimeout(() => {
+      setShatterShards([]);
+      setCutFlash(false);
+    }, 700);
+  };
 
   const textFx = useMemo(() => detectFxFromText(bubbleRaw), [bubbleRaw]);
   const reactionClipId = useMemo(() => {
@@ -306,32 +356,41 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
 
     if (!prevRaw && !hasReaction && !isStreaming) {
       setVisibleCount(timeline.length);
+      setRespondProgress(1);
       onTypingChangeRef.current?.(false);
       return;
     }
 
     let idx = 0;
     setVisibleCount(0);
+    setRespondProgress(0);
     onTypingChangeRef.current?.(true);
 
     const step = () => {
       idx += 1;
       setVisibleCount(idx);
+      setRespondProgress(Math.min(1, idx / Math.max(1, timeline.length)));
       const item = timeline[idx - 1];
       if (item && item.ch.trim()) {
         const pulse = idx % 2 === 1 ? 0.9 : 0.42;
         setBlipPulse(pulse);
         if (blipDecayRef.current !== null) window.clearTimeout(blipDecayRef.current);
         blipDecayRef.current = window.setTimeout(() => setBlipPulse(0), 110);
-        if (sfxRef.current && idx % 2 === 1) {
+        if (item.effect === 'slam' && (idx === 1 || timeline[idx - 2]?.effect !== 'slam')) {
+          setSlamBumpKey((k) => k + 1);
+          if (sfxRef.current) soundFx.playShiroSlam();
+        } else if (sfxRef.current && idx % 2 === 1) {
           const prof = getFacetBlipProfile(facetRef.current);
-          soundFx.playShiroBlip(prof.freqHz, prof.durationMs, prof.wave, prof.jitterHz);
+          const fMul = item.speed === 'slow' ? 0.62 : item.speed === 'fast' ? 1.24 : item.effect === 'shake' ? 1.12 : 1.0;
+          const dMs = item.speed === 'slow' ? prof.durationMs + 8 : item.speed === 'fast' ? 12 : prof.durationMs;
+          soundFx.playShiroBlip(Math.round(prof.freqHz * fMul), dMs, prof.wave, prof.jitterHz);
         }
       }
       if (idx < timeline.length) {
         timerRef.current = window.setTimeout(step, item?.delayMs ?? 18);
       } else {
         timerRef.current = null;
+        setRespondProgress(1);
         onTypingChangeRef.current?.(false);
       }
     };
@@ -351,13 +410,14 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
 
   useEffect(() => {
     if (interruptSignal > 0) {
-      setCutFlash(true);
-      const t = window.setTimeout(() => setCutFlash(false), 320);
-      return () => window.clearTimeout(t);
+      triggerGlassShatter(timeline.slice(0, Math.max(1, visibleCount)));
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [interruptSignal]);
 
   const isMidTypewriter = visibleCount < timeline.length || isStreaming;
+  const _respondPct = respondProgress;
+  void _respondPct;
 
   const handleBubbleClick = () => {
     if (!isMidTypewriter) return;
@@ -365,23 +425,23 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    triggerGlassShatter(timeline.slice(0, Math.max(1, visibleCount)));
     setVisibleCount(timeline.length);
+    setRespondProgress(1);
     setBlipPulse(0);
-    setCutFlash(true);
-    window.setTimeout(() => setCutFlash(false), 300);
     onTypingChangeRef.current?.(false);
     onInterrupt?.();
   };
 
   const renderedSpans = useMemo(() => {
     const slice = timeline.slice(0, visibleCount);
-    const groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'> }> = [];
+    const groups: Array<{ text: string; effect: Exclude<KatanaTagEffect, 'pause'>; speed?: 'normal' | 'fast' | 'slow' }> = [];
     for (const item of slice) {
       const last = groups[groups.length - 1];
-      if (last && last.effect === item.effect) {
+      if (last && last.effect === item.effect && last.speed === item.speed) {
         last.text += item.ch;
       } else {
-        groups.push({ text: item.ch, effect: item.effect });
+        groups.push({ text: item.ch, effect: item.effect, speed: item.speed });
       }
     }
     return groups;
@@ -424,6 +484,18 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
                 />
                 {FACET_LABELS[facet]}
               </span>
+              {textSource && (
+                <span
+                  data-testid="shiro-source-badge"
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono-num font-semibold uppercase tracking-wide border shrink-0 ${
+                    textSource.startsWith('local')
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                  }`}
+                >
+                  {textSource.startsWith('local') ? textSource.toUpperCase() : 'OFFLINE BANK'}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
@@ -481,6 +553,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
               }`}
             />
             <div
+              key={slamBumpKey > 0 ? `b-${slamBumpKey}` : 'b-0'}
               data-testid="shiro-coach-bubble"
               onClick={handleBubbleClick}
               role={isMidTypewriter ? 'button' : undefined}
@@ -493,7 +566,7 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
                 }
               }}
               className={`shiro-katana-box ${isYandere ? 'shiro-katana-box-yandere' : ''} ${
-                cutFlash ? 'shiro-box-settle' : ''
+                cutFlash ? 'shiro-box-settle' : (slamBumpKey > 0 || /\[(?:slam|shake)\]/i.test(bubbleRaw)) ? 'shiro-impact-shake' : ''
               } pl-3 pr-4 py-2.5 text-[13.5px] leading-relaxed text-[#fafafa] break-words min-h-[2.75rem] ${
                 isMidTypewriter ? 'cursor-pointer' : ''
               }`}
@@ -505,12 +578,52 @@ export const ShiroCoachBubble: React.FC<ShiroCoachBubbleProps> = ({
                   className="shiro-slash-overlay"
                 />
               )}
+              {shatterShards.length > 0 && (
+                <div aria-hidden="true" data-testid="shiro-glass-shatter" className="pointer-events-none absolute inset-0 overflow-hidden z-[5]">
+                  {shatterShards.map((sd) => (
+                    <span
+                      key={sd.id}
+                      className="shiro-shard-char"
+                      style={{
+                        left: `${sd.leftPct}%`,
+                        top: `${sd.topPx}px`,
+                        color: sd.color,
+                        ['--sx' as string]: `${sd.sx}px`,
+                        ['--sy' as string]: `${sd.sy}px`,
+                        ['--sr' as string]: `${sd.sr}deg`,
+                      }}
+                    >
+                      {sd.ch}
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="relative z-[1]">
                 {renderKatanaGroups(renderedSpans)}
                 {isMidTypewriter && <span aria-hidden="true" className="shiro-type-cursor" />}
               </div>
             </div>
           </div>
+
+          {/* RESPOND bar temporarily hidden per user request; keep clean normal reaction buttons */}
+          {onPlayerReaction && (
+            <div className="pt-0.5 grid grid-cols-3 gap-1">
+              {([
+                { id: 'pat', vi: 'Xoa đầu', en: 'Pat' },
+                { id: 'tease', vi: 'Chọc quê', en: 'Tease' },
+                { id: 'offer_draw', vi: 'Xin hòa', en: 'Draw' },
+              ] as const).map((btn) => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  onClick={() => onPlayerReaction(btn.id)}
+                  className="h-6 rounded-md text-[10px] font-medium bg-[#18181b] hover:bg-[#27272a] border border-[#27272a] text-[#e4e4e7] cursor-pointer transition-colors"
+                >
+                  {lang === 'en' ? btn.en : btn.vi}
+                </button>
+              ))}
+            </div>
+          )}
 
           {reaction?.badgeSym && (
             <div className="pt-0.5">
